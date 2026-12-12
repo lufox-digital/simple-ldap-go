@@ -182,6 +182,17 @@ func followAttributeRanges(ctx context.Context, search searchFunc, dn, name stri
 	}
 }
 
+// completeGroupMemberRanges completes the member ranges of every entry of a
+// FindGroupByDN result, on the connection c that returned it.
+func (l *LDAP) completeGroupMemberRanges(ctx context.Context, c *ldap.Conn, r *ldap.SearchResult) error {
+	for _, entry := range r.Entries {
+		if err := l.completeMemberRanges(ctx, "FindGroupByDN", c.Search, entry); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // completeMemberRanges fetches the members Active Directory left out of entry
 // because of MaxValRange, using search, and rewrites the entry so that it
 // carries the complete list as a plain "member" attribute. An entry that

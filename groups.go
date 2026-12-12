@@ -246,14 +246,7 @@ func (l *LDAP) FindGroupByDNContext(ctx context.Context, dn string) (group *Grou
 		attributes:  groupFields,
 		notFoundErr: ErrGroupNotFound,
 		logPrefix:   "group_",
-		complete: func(ctx context.Context, c *ldap.Conn, r *ldap.SearchResult) error {
-			for _, entry := range r.Entries {
-				if err := l.completeMemberRanges(ctx, "FindGroupByDN", c.Search, entry); err != nil {
-					return err
-				}
-			}
-			return nil
-		},
+		complete:    l.completeGroupMemberRanges,
 	}
 
 	r, err := l.findByDNContext(ctx, dn, params)
