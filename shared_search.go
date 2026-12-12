@@ -80,7 +80,7 @@ func (l *LDAP) findByDNContext(ctx context.Context, dn string, params dnSearchPa
 
 	if params.complete != nil {
 		if err := params.complete(ctx, c, r); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s search failed for DN %s: %w", params.logPrefix[:len(params.logPrefix)-1], dn, WrapLDAPError(params.operation, l.config.Server, err))
 		}
 	}
 

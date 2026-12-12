@@ -228,7 +228,9 @@ func (d adDirectory) entry(dn string, attributes []string) fakeEntry {
 				e.attrs = append(e.attrs, fakeAttr{name: "member", values: members})
 				continue
 			}
-			e.attrs = append(e.attrs, d.chunk(members, 0))
+			// MS-ADTS 3.1.1.3.1.3.3: the attribute without the range option and
+			// with no values, followed by the first range.
+			e.attrs = append(e.attrs, fakeAttr{name: "member"}, d.chunk(members, 0))
 		case strings.EqualFold(base, "member") && strings.HasPrefix(options, "range="):
 			lowText, _, _ := strings.Cut(strings.TrimPrefix(options, "range="), "-")
 			low, _ := strconv.Atoi(lowText)
@@ -477,6 +479,14 @@ func TestReadAttributeRange(t *testing.T) {
 			want:  attributeRange{values: []string{"c"}, ranged: true, low: 2},
 		},
 		{
+			name: "empty plain attribute before the first range",
+			attrs: []*ldap.EntryAttribute{
+				{Name: "member"},
+				{Name: "member;range=0-1", Values: []string{"a", "b"}},
+			},
+			want: attributeRange{values: []string{"a", "b"}, ranged: true, next: 2, more: true},
+		},
+		{
 			name:  "empty final range",
 			attrs: []*ldap.EntryAttribute{{Name: "member;range=4-*"}},
 			want:  attributeRange{ranged: true, low: 4},
@@ -635,4 +645,24 @@ func TestMemberRanges_StayOnOneConnection(t *testing.T) {
 		assert.Len(t, server.recorded(), 3)
 		assert.Len(t, searchConns(server, bigGroupDN), 1)
 	})
+}
+
+func TestFindGroupByDN_RangeErrorIsWrapped(t *testing.T) {
+	t.Parallel()
+
+	dir := adDirectory{maxValRange: 10, groups: map[string][]string{bigGroupDN: memberDNs(25)}}
+	server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+		if len(req.attributes) == 1 && req.attributes[0] == "member;range=10-*" {
+			return fakeResult{entries: []fakeEntry{{dn: bigGroupDN, attrs: []fakeAttr{
+				{name: "member;range=5-*", values: []string{"x"}},
+			}}}}
+		}
+		return dir.handle(req)
+	})
+	client := newFakeClient(t, server, nil)
+
+	group, err := client.FindGroupByDN(bigGroupDN)
+	assert.Nil(t, group)
+	require.ErrorIs(t, err, errAttributeRange)
+	assert.Contains(t, err.Error(), "group search failed for DN "+bigGroupDN)
 }
