@@ -146,13 +146,17 @@ func bitsReinterpretInt32(v int32) uint32 {
 // groupFromEntry maps an LDAP entry to a Group, including the extended
 // metadata (groupType, managedBy, whenCreated, whenChanged). Shared by
 // FindGroupByDN and FindGroups so the mapping logic lives in one place.
+//
+// Members holds what the entry itself carries. For an Active Directory group
+// above MaxValRange that is only the first range of members; the callers
+// complete it with completeGroupMembers.
 func groupFromEntry(entry *ldap.Entry) Group {
 	gt := parseGroupType(entry.GetAttributeValue("groupType"))
 
 	return Group{
 		Object:      objectFromEntry(entry),
 		Description: entry.GetAttributeValue("description"),
-		Members:     entry.GetAttributeValues("member"),
+		Members:     memberValues(entry),
 		MemberOf:    entry.GetAttributeValues("memberOf"),
 		GroupType:   gt,
 		ManagedByDN: entry.GetAttributeValue("managedBy"),
@@ -268,6 +272,14 @@ func (l *LDAP) FindGroupByDNContext(ctx context.Context, dn string) (group *Grou
 	}
 
 	g := groupFromEntry(r.Entries[0])
+	if err := l.completeGroupMembers(ctx, nil, r.Entries[0], &g); err != nil {
+		l.logger.Error("group_members_range_failed",
+			slog.String("operation", "FindGroupByDN"),
+			slog.String("dn", dn),
+			slog.String("error", err.Error()),
+			slog.Duration("duration", time.Since(start)))
+		return nil, err
+	}
 	group = &g
 
 	// Store in cache if enabled
@@ -379,6 +391,14 @@ func (l *LDAP) FindGroupsContext(ctx context.Context) (groups []Group, err error
 		}
 
 		group := groupFromEntry(entry)
+		if err := l.completeGroupMembers(ctx, c, entry, &group); err != nil {
+			l.logger.Error("group_members_range_failed",
+				slog.String("operation", "FindGroups"),
+				slog.String("dn", entry.DN),
+				slog.String("error", err.Error()),
+				slog.Duration("duration", time.Since(start)))
+			return nil, err
+		}
 
 		groups = append(groups, group)
 		processed++

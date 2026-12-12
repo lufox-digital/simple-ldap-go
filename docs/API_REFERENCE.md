@@ -304,7 +304,7 @@ As `SearchIter`, but pages server-side so a large subtree never has to fit in me
 ```go
 func (l *LDAP) GroupMembersIter(ctx context.Context, groupDN string) iter.Seq2[string, error]
 ```
-Streams the DNs of a group's members.
+Streams the DNs of a group's members. On Active Directory, a group with more members than the server's `MaxValRange` (1500 by default) is read range by range; the iterator requests the next range only when the previous one has been consumed.
 
 See [ITERATOR_PATTERNS_GUIDE.md](ITERATOR_PATTERNS_GUIDE.md) for the full patterns.
 
@@ -669,6 +669,8 @@ type Group struct {
     // Additional fields...
 }
 ```
+
+`FindGroupByDN` and `FindGroups` return the complete `Members` list also for Active Directory groups above `MaxValRange`: they follow the server's ranged retrieval (`member;range=0-1499`, then `member;range=1500-*`, …) until the last range. A failed follow-up request is returned as an error, not as a shorter list.
 
 #### Computer
 ```go

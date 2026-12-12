@@ -127,8 +127,18 @@ func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRe
 
 // GroupMembersIter returns an iterator over group members.
 // This efficiently handles large groups without loading all members into memory.
+//
+// For an Active Directory group above MaxValRange the server returns the
+// members in ranges; the iterator yields the first range, then requests and
+// yields the following ones until the last.
 func (l *LDAP) GroupMembersIter(ctx context.Context, groupDN string) iter.Seq2[string, error] {
 	return func(yield func(string, error) bool) {
+		var (
+			rangedDN  string
+			nextRange int
+			moreRange bool
+		)
+
 		searchRequest := ldap.NewSearchRequest(
 			groupDN,
 			ldap.ScopeBaseObject,
@@ -144,9 +154,18 @@ func (l *LDAP) GroupMembersIter(ctx context.Context, groupDN string) iter.Seq2[s
 				return
 			}
 
+			memberRange, err := readAttributeRange(entry, "member")
+			if err != nil {
+				yield("", err)
+				return
+			}
+			if memberRange.more {
+				rangedDN, nextRange, moreRange = entry.DN, memberRange.next, true
+			}
+
 			// Yield each member
 			members := append(
-				entry.GetAttributeValues("member"),
+				memberRange.values,
 				entry.GetAttributeValues("memberUid")...,
 			)
 			members = append(members, entry.GetAttributeValues("uniqueMember")...)
@@ -164,6 +183,47 @@ func (l *LDAP) GroupMembersIter(ctx context.Context, groupDN string) iter.Seq2[s
 					return
 				}
 			}
+		}
+
+		if !moreRange {
+			return
+		}
+
+		// SearchIter has released its connection by now, so taking one here
+		// cannot wait on a pool whose only connection this iterator holds.
+		conn, err := l.GetConnectionProtectedContext(ctx)
+		if err != nil {
+			yield("", err)
+			return
+		}
+		defer func() {
+			if releaseErr := l.ReleaseConnection(conn); releaseErr != nil {
+				l.logger.Debug("connection_release_error",
+					slog.String("operation", "GroupMembersIter"),
+					slog.String("error", releaseErr.Error()))
+			}
+		}()
+
+		stopped := false
+		var cancelled error
+		err = followAttributeRanges(ctx, conn.Search, rangedDN, "member", nextRange, func(values []string) bool {
+			for _, member := range values {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					cancelled = ctxErr
+					return false
+				}
+				if !yield(member, nil) {
+					stopped = true
+					return false
+				}
+			}
+			return true
+		})
+		if err == nil {
+			err = cancelled
+		}
+		if err != nil && !stopped {
+			yield("", err)
 		}
 	}
 }
