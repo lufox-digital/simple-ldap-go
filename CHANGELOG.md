@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **BEHAVIOUR: a search now ends when its context ends, not when the server answers.** `Conn.Search` waits on the response channel until the answer arrives or the connection breaks, and the library never called `Conn.SetTimeout`, so once a request was on the wire the caller's deadline was ignored: `FindGroupByDNContext` with a context that expired after 200 ms against a server that accepts the search and never answers was still blocked five seconds later. `searchWithContext` runs the request through `Conn.SearchAsync`, which selects on the context while it waits, and ends the call with `context.DeadlineExceeded` (or `context.Canceled`) when the deadline passes. It is used by the DN search path (`FindUserByDN`, `FindGroupByDN`) and the user, group and computer list searches; the remaining searches still go through `Conn.Search` ([#286](https://github.com/lufox-digital/simple-ldap-go/issues/286)).
+
 ## [v1.18.1] - 2026-09-21
 
 ### Fixed
