@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/go-ldap/ldap/v3"
 	"github.com/stretchr/testify/assert"
@@ -412,6 +413,47 @@ func listRanged(t *testing.T, client *LDAP, finder string) (memberOf, members []
 		require.NoError(t, err)
 		require.Len(t, computers, 25)
 		return computers[12].Groups, nil
+	}
+}
+
+// A server that never answers the abandon request must not keep the finder
+// from returning: the wait for that answer is bounded. Not parallel, because
+// it sets abandonTimeout.
+func TestPagedList_AbandonWaitIsBounded(t *testing.T) {
+	old := abandonTimeout
+	abandonTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { abandonTimeout = old })
+
+	for _, f := range finderCases() {
+		t.Run(f.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+
+			block := make(chan struct{})
+			p := &pagedDirectory{dir: f.directory(25, 100), maxPageSize: 10}
+			p.onPage = func(fakeSearch) { cancel() }
+			server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+				if req.paging != nil && req.paging.PagingSize == 0 {
+					<-block // the abandon request is never answered
+				}
+				return p.handle(req)
+			})
+			client := newPagedClient(t, server, 10)
+			t.Cleanup(func() { close(block) })
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := f.list(ctx, client)
+				done <- err
+			}()
+
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the finder waited for the answer to the abandon request")
+			}
+		})
 	}
 }
 
