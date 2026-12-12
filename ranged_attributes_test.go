@@ -528,8 +528,7 @@ func TestFollowAttributeRanges_Misbehaviour(t *testing.T) {
 		{name: "plain values end retrieval", answer: entry(&ldap.EntryAttribute{Name: "member", Values: []string{"p"}}), want: []string{"p"}},
 		{name: "entry missing", answer: &ldap.SearchResult{}, wantErr: nil},
 		{name: "search error", err: errors.New("boom")},
-		{name: "range does not advance", answer: entry(&ldap.EntryAttribute{Name: "member;range=2-1"}), wantErr: errAttributeRange},
-	}
+		{name: "upper bound below lower bound", answer: entry(&ldap.EntryAttribute{Name: "member;range=2-1"}), wantErr: errAttributeRange}}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

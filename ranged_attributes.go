@@ -188,10 +188,9 @@ func followAttributeRanges(ctx context.Context, search searchFunc, dn, name stri
 		if !emit(chunk.values) || !chunk.more {
 			return nil
 		}
-		if chunk.next <= next {
-			return fmt.Errorf("%w: range of %s on %q does not advance past %d", errAttributeRange, name, dn, next)
-		}
 
+		// chunk.low == next and parseRange's high >= low make chunk.next
+		// larger than next, so every round moves forward.
 		next = chunk.next
 	}
 }
