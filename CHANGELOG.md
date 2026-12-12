@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.20.0] - 2026-12-12
+
+### Added
+
+- **`Config.SearchPageSize` sets the page size of the list searches.** The new field applies to `FindUsers`, `FindGroups` and `FindComputers` and their `Context` variants. Zero means 1000, Active Directory's default `MaxPageSize`. No existing signature changes ([#294](https://github.com/lufox-digital/simple-ldap-go/pull/294)).
+
+### Fixed
+
+- **The list searches failed with `sizeLimitExceeded` on directories with more than 1000 entries.** `FindUsers`, `FindGroups` and `FindComputers` (and their `Context` variants) used an unpaged search, which Active Directory ends after `MaxPageSize` entries (1000 by default) with `sizeLimitExceeded`. They now use the paged results control (RFC 2696) and follow the server's cookie to the last page, so the whole list is returned. An Active Directory attribute range (`member;range=…`, `memberOf;range=…`) of an entry is completed on the connection that returned its page, before the next page is requested ([#294](https://github.com/lufox-digital/simple-ldap-go/pull/294)).
+- **A paged search that ends early is abandoned on the server.** When the context ends between two pages, or a range follow-up fails, the library sends the same request with a page size of zero and the last cookie, so the server can release the search. The call waits at most 5 seconds for the answer to that request ([#294](https://github.com/lufox-digital/simple-ldap-go/pull/294)).
+
+### Notes
+
+- Paging does not lift a limit on the whole search. OpenLDAP applies its size limits (`size.hard`, `size.prtotal`) to the total of a paged search for a bind other than the rootdn, so a list longer than that limit still ends in `sizeLimitExceeded`. The call returns that error, never the entries read so far as a shorter list. Raise the limit on the server.
+
 ## [v1.19.0] - 2026-12-12
 
 ### Changed
