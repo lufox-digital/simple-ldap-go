@@ -36,6 +36,7 @@ type fakeEntry struct {
 
 // fakeSearch is one search request as the fake server received it.
 type fakeSearch struct {
+	conn       int // which accepted connection carried the search
 	base       string
 	scope      int64
 	attributes []string
@@ -54,6 +55,7 @@ type fakeLDAPServer struct {
 	done     chan struct{}
 
 	mu       sync.Mutex
+	conns    int
 	searches []fakeSearch
 	wg       sync.WaitGroup
 }
@@ -93,12 +95,16 @@ func (s *fakeLDAPServer) serve() {
 		if err != nil {
 			return
 		}
+		s.mu.Lock()
+		s.conns++
+		id := s.conns
+		s.mu.Unlock()
 		s.wg.Add(1)
-		go s.serveConn(conn)
+		go s.serveConn(conn, id)
 	}
 }
 
-func (s *fakeLDAPServer) serveConn(conn net.Conn) {
+func (s *fakeLDAPServer) serveConn(conn net.Conn, id int) {
 	defer s.wg.Done()
 	defer func() { _ = conn.Close() }()
 	// Close the connection when the test ends, so serveConn returns even if
@@ -125,7 +131,7 @@ func (s *fakeLDAPServer) serveConn(conn net.Conn) {
 		case ldap.ApplicationUnbindRequest:
 			return
 		case ldap.ApplicationSearchRequest:
-			req := fakeSearch{}
+			req := fakeSearch{conn: id}
 			req.base, _ = op.Children[0].Value.(string)
 			req.scope, _ = op.Children[1].Value.(int64)
 			for _, a := range op.Children[7].Children {
@@ -565,4 +571,68 @@ func TestFollowAttributeRanges_CancelledContext(t *testing.T) {
 		return nil, nil
 	}, "CN=g", "member", 2, func([]string) bool { return true })
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// searchConns returns the connections that carried a search on dn.
+func searchConns(server *fakeLDAPServer, dn string) map[int]bool {
+	conns := map[int]bool{}
+	for _, s := range server.recorded() {
+		if s.base == dn {
+			conns[s.conn] = true
+		}
+	}
+	return conns
+}
+
+// Active Directory keeps the order of the values consistent only across
+// range requests on one connection, so every range of a group must be read on
+// the connection that returned the first one. Without a pool each new
+// connection is a new dial, which the fake server counts.
+func TestMemberRanges_StayOnOneConnection(t *testing.T) {
+	t.Parallel()
+
+	newServer := func(t *testing.T) *fakeLDAPServer {
+		return newFakeLDAPServer(t, adDirectory{
+			maxValRange: 10,
+			groups:      map[string][]string{bigGroupDN: memberDNs(25)},
+		}.handle)
+	}
+
+	t.Run("FindGroupByDN", func(t *testing.T) {
+		t.Parallel()
+		server := newServer(t)
+		client := newFakeClient(t, server, nil)
+
+		_, err := client.FindGroupByDN(bigGroupDN)
+		require.NoError(t, err)
+		assert.Len(t, server.recorded(), 3)
+		assert.Len(t, searchConns(server, bigGroupDN), 1)
+	})
+
+	t.Run("FindGroups", func(t *testing.T) {
+		t.Parallel()
+		server := newServer(t)
+		client := newFakeClient(t, server, nil)
+
+		_, err := client.FindGroups()
+		require.NoError(t, err)
+		conns := map[int]bool{}
+		for _, s := range server.recorded() {
+			conns[s.conn] = true
+		}
+		assert.Len(t, server.recorded(), 3)
+		assert.Len(t, conns, 1)
+	})
+
+	t.Run("GroupMembersIter", func(t *testing.T) {
+		t.Parallel()
+		server := newServer(t)
+		client := newFakeClient(t, server, nil)
+
+		for _, err := range client.GroupMembersIter(context.Background(), bigGroupDN) {
+			require.NoError(t, err)
+		}
+		assert.Len(t, server.recorded(), 3)
+		assert.Len(t, searchConns(server, bigGroupDN), 1)
+	})
 }

@@ -126,19 +126,6 @@ func parseRange(spec string) (low, high int, final bool, err error) {
 	return low, high, false, nil
 }
 
-// memberValues returns the member values an entry carries, plain or as the
-// first Active Directory range. A malformed range yields what could be read;
-// completeGroupMembers reports the error.
-func memberValues(entry *ldap.Entry) []string {
-	r, _ := readAttributeRange(entry, "member")
-	if r.values == nil {
-		// Entry.GetAttributeValues, which this replaces, returns an empty
-		// slice rather than nil for an absent attribute.
-		return []string{}
-	}
-	return r.values
-}
-
 // searchFunc runs one search; (*ldap.Conn).Search satisfies it.
 type searchFunc func(*ldap.SearchRequest) (*ldap.SearchResult, error)
 
@@ -195,14 +182,15 @@ func followAttributeRanges(ctx context.Context, search searchFunc, dn, name stri
 	}
 }
 
-// completeGroupMembers fetches the members Active Directory left out of entry
-// because of MaxValRange and appends them to g.Members. It does nothing, and
-// takes no connection, when the entry held the plain member attribute.
+// completeMemberRanges fetches the members Active Directory left out of entry
+// because of MaxValRange, using search, and rewrites the entry so that it
+// carries the complete list as a plain "member" attribute. An entry that
+// already holds the plain attribute is left as it is, without a request.
 //
-// conn is used for the follow-up searches when it is not nil; otherwise a
-// connection is taken from the client only if a follow-up is needed. operation
-// names the caller in the error log.
-func (l *LDAP) completeGroupMembers(ctx context.Context, operation string, conn *ldap.Conn, entry *ldap.Entry, g *Group) (err error) {
+// search must run on the connection that returned entry: Active Directory
+// keeps the order of the values consistent only across range requests on
+// one connection. operation names the caller in the error log.
+func (l *LDAP) completeMemberRanges(ctx context.Context, operation string, search searchFunc, entry *ldap.Entry) (err error) {
 	defer func() {
 		if err != nil {
 			l.logger.Error("group_members_range_failed",
@@ -213,30 +201,31 @@ func (l *LDAP) completeGroupMembers(ctx context.Context, operation string, conn 
 	}()
 
 	r, err := readAttributeRange(entry, "member")
-	if err != nil {
+	if err != nil || !r.ranged {
 		return err
 	}
-	if !r.more {
-		return nil
-	}
 
-	if conn == nil {
-		c, err := l.GetConnectionContext(ctx)
+	members := r.values
+	if r.more {
+		err = followAttributeRanges(ctx, search, entry.DN, "member", r.next, func(values []string) bool {
+			members = append(members, values...)
+			return true
+		})
 		if err != nil {
 			return err
 		}
-		defer func() {
-			if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
-				l.logger.Debug("connection_release_error",
-					slog.String("operation", operation),
-					slog.String("error", releaseErr.Error()))
-			}
-		}()
-		conn = c
 	}
 
-	return followAttributeRanges(ctx, conn.Search, entry.DN, "member", r.next, func(values []string) bool {
-		g.Members = append(g.Members, values...)
-		return true
-	})
+	attributes := make([]*ldap.EntryAttribute, 0, len(entry.Attributes))
+	for _, attr := range entry.Attributes {
+		base, options, hasOptions := strings.Cut(attr.Name, ";")
+		if strings.EqualFold(base, "member") {
+			if _, ranged := rangeOption(options); ranged || !hasOptions {
+				continue
+			}
+		}
+		attributes = append(attributes, attr)
+	}
+	entry.Attributes = append(attributes, ldap.NewEntryAttribute("member", members))
+	return nil
 }

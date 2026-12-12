@@ -17,6 +17,10 @@ type dnSearchParams struct {
 	attributes  []string // Attributes to retrieve
 	notFoundErr error    // Error to return when object not found
 	logPrefix   string   // Prefix for log messages (e.g., "user_", "group_")
+	// complete, when set, runs on the result while the connection that
+	// produced it is still held, for follow-up requests that must use the
+	// same connection (Active Directory ranged retrieval).
+	complete func(ctx context.Context, c *ldap.Conn, r *ldap.SearchResult) error
 }
 
 // findByDNContext is a generic function for DN-based searches
@@ -72,6 +76,12 @@ func (l *LDAP) findByDNContext(ctx context.Context, dn string, params dnSearchPa
 			slog.String("error", err.Error()),
 			slog.Duration("duration", time.Since(start)))
 		return nil, fmt.Errorf("%s search failed for DN %s: %w", params.logPrefix[:len(params.logPrefix)-1], dn, WrapLDAPError(params.operation, l.config.Server, err))
+	}
+
+	if params.complete != nil {
+		if err := params.complete(ctx, c, r); err != nil {
+			return nil, err
+		}
 	}
 
 	return r, nil

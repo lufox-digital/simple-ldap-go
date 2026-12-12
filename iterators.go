@@ -130,103 +130,85 @@ func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRe
 //
 // For an Active Directory group above MaxValRange the server returns the
 // members in ranges; the iterator yields the first range, then requests and
-// yields the following ones until the last.
+// yields the following ones on the same connection until the last.
 func (l *LDAP) GroupMembersIter(ctx context.Context, groupDN string) iter.Seq2[string, error] {
 	return func(yield func(string, error) bool) {
-		var (
-			rangedDN  string
-			nextRange int
-			moreRange bool
-		)
+		// The connection is held until the last member range has been read:
+		// Active Directory keeps the order of the values consistent only
+		// across range requests on one connection.
+		conn, err := l.GetConnectionProtectedContext(ctx)
+		if err != nil {
+			yield("", err)
+			return
+		}
+		defer func() {
+			if releaseErr := l.ReleaseConnection(conn); releaseErr != nil {
+				l.logger.Debug("connection_release_error",
+					slog.String("operation", "GroupMembersIter"),
+					slog.String("error", releaseErr.Error()))
+			}
+		}()
 
-		searchRequest := ldap.NewSearchRequest(
+		result, err := conn.Search(ldap.NewSearchRequest(
 			groupDN,
 			ldap.ScopeBaseObject,
 			ldap.NeverDerefAliases, 0, 0, false,
 			"(objectClass=*)",
 			[]string{"member", "memberUid", "uniqueMember"},
 			nil,
-		)
-
-		for entry, err := range l.SearchIter(ctx, searchRequest) {
-			if err != nil {
-				yield("", err)
-				return
-			}
-
-			memberRange, err := readAttributeRange(entry, "member")
-			if err != nil {
-				yield("", err)
-				return
-			}
-			if memberRange.more {
-				rangedDN, nextRange, moreRange = entry.DN, memberRange.next, true
-			}
-
-			// Yield each member
-			members := append(
-				memberRange.values,
-				entry.GetAttributeValues("memberUid")...,
-			)
-			members = append(members, entry.GetAttributeValues("uniqueMember")...)
-
-			for _, member := range members {
-				// Check for context cancellation
-				select {
-				case <-ctx.Done():
-					yield("", ctx.Err())
-					return
-				default:
-				}
-
-				if !yield(member, nil) {
-					return
-				}
-			}
+		))
+		if err != nil {
+			yield("", err)
+			return
 		}
 
-		if moreRange {
-			l.yieldMemberRanges(ctx, rangedDN, nextRange, yield)
+		for _, entry := range result.Entries {
+			if !yieldGroupMembers(ctx, conn.Search, entry, yield) {
+				return
+			}
 		}
 	}
 }
 
-// yieldMemberRanges requests the member ranges of dn from next on and yields
-// each member, for GroupMembersIter. It is called after SearchIter has
-// released its connection, so taking one here cannot wait on a pool whose
-// only connection the iterator still holds.
-func (l *LDAP) yieldMemberRanges(ctx context.Context, dn string, next int, yield func(string, error) bool) {
-	conn, err := l.GetConnectionProtectedContext(ctx)
-	if err != nil {
-		yield("", err)
-		return
-	}
-	defer func() {
-		if releaseErr := l.ReleaseConnection(conn); releaseErr != nil {
-			l.logger.Debug("connection_release_error",
-				slog.String("operation", "GroupMembersIter"),
-				slog.String("error", releaseErr.Error()))
-		}
-	}()
-
+// yieldGroupMembers yields the member, memberUid and uniqueMember values of
+// entry for GroupMembersIter, following Active Directory member ranges with
+// search. It returns false when iteration has to stop: the caller broke out
+// of the loop, the context ended, or an error was yielded.
+func yieldGroupMembers(ctx context.Context, search searchFunc, entry *ldap.Entry, yield func(string, error) bool) bool {
 	stopped := false
-	var cancelled error
-	err = followAttributeRanges(ctx, conn.Search, dn, "member", next, func(values []string) bool {
-		for _, member := range values {
-			if cancelled = ctx.Err(); cancelled != nil {
+	emit := func(values []string) bool {
+		for _, value := range values {
+			if err := ctx.Err(); err != nil {
+				yield("", err)
+				stopped = true
 				return false
 			}
-			if !yield(member, nil) {
+			if !yield(value, nil) {
 				stopped = true
 				return false
 			}
 		}
 		return true
-	})
-	if err == nil {
-		err = cancelled
 	}
-	if err != nil && !stopped {
+
+	members, err := readAttributeRange(entry, "member")
+	if err != nil {
 		yield("", err)
+		return false
 	}
+	if !emit(members.values) {
+		return false
+	}
+	if members.more {
+		err := followAttributeRanges(ctx, search, entry.DN, "member", members.next, emit)
+		if stopped {
+			return false
+		}
+		if err != nil {
+			yield("", err)
+			return false
+		}
+	}
+
+	return emit(entry.GetAttributeValues("memberUid")) && emit(entry.GetAttributeValues("uniqueMember"))
 }
