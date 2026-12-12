@@ -297,25 +297,52 @@ func (p *ConnectionPool) Put(conn *ldap.Conn) error {
 		// and usageCount, so touching it after the send is a data race.
 		usageCount := atomic.LoadInt64(&pooledConn.usageCount)
 
-		select {
-		case p.available <- pooledConn:
+		returned, err := p.offer(pooledConn)
+		if err != nil {
+			// Close ran during the health check and has already closed
+			// every pool connection, this one included.
+			return err
+		}
+		if returned {
 			atomic.AddInt32(&p.stats.ActiveConnections, -1)
 			atomic.AddInt32(&p.stats.IdleConnections, 1)
 			p.logger.Debug("connection_returned_to_pool",
 				slog.Time("last_used", lastUsed),
 				slog.Int64("usage_count", usageCount))
 			return nil
-		default:
-			// Pool is full, close the connection
-			p.closeConnection(pooledConn)
-			atomic.AddInt32(&p.stats.ActiveConnections, -1)
-			return nil
 		}
+		// Pool is full, close the connection
+		p.closeConnection(pooledConn)
+		atomic.AddInt32(&p.stats.ActiveConnections, -1)
+		return nil
 	} else {
 		// Connection is unhealthy, close it
 		p.closeConnection(pooledConn)
 		atomic.AddInt32(&p.stats.ActiveConnections, -1)
 		return nil
+	}
+}
+
+// offer puts conn on p.available. It reports false when the channel is full
+// and ErrPoolClosed when the pool is closed.
+//
+// Close closes p.available while it holds p.mu, so the closed check and the
+// send happen under one read lock: a send can then never meet a closed
+// channel. The send does not wait, so the lock is never held while the
+// channel is full.
+func (p *ConnectionPool) offer(conn *pooledConnection) (bool, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	if p.closed {
+		return false, ErrPoolClosed
+	}
+
+	select {
+	case p.available <- conn:
+		return true, nil
+	default:
+		return false, nil
 	}
 }
 
@@ -619,7 +646,7 @@ func (p *ConnectionPool) Close() error {
 		select {
 		case conn := <-p.available:
 			if conn != nil {
-				p.closeConnection(conn)
+				p.closeConnectionLocked(conn)
 			}
 		default:
 			goto closeDirect
@@ -630,7 +657,7 @@ closeDirect:
 	// Close any remaining connections
 	for _, conn := range p.connections {
 		if conn != nil && conn.conn != nil {
-			p.closeConnection(conn)
+			p.closeConnectionLocked(conn)
 		}
 	}
 
@@ -831,8 +858,21 @@ func (p *ConnectionPool) isConnectionHealthy(conn *pooledConnection) bool {
 	}
 }
 
-// closeConnection safely closes a pooled connection and updates statistics
+// closeConnection safely closes a pooled connection and updates statistics.
+// The caller must not hold p.mu; closeConnectionLocked is for callers that do.
 func (p *ConnectionPool) closeConnection(conn *pooledConnection) {
+	if conn == nil || conn.conn == nil {
+		return
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.closeConnectionLocked(conn)
+}
+
+// closeConnectionLocked is closeConnection for a caller that holds p.mu,
+// which guards p.connections.
+func (p *ConnectionPool) closeConnectionLocked(conn *pooledConnection) {
 	if conn == nil || conn.conn == nil {
 		return
 	}
@@ -938,7 +978,7 @@ func (p *ConnectionPool) performHealthChecks() {
 				case p.available <- conn:
 				default:
 					// Pool is full, close connection
-					p.closeConnection(conn)
+					p.closeConnectionLocked(conn)
 				}
 			}
 		default:
@@ -947,7 +987,7 @@ func (p *ConnectionPool) performHealthChecks() {
 
 	// Close unhealthy connections
 	for _, conn := range unhealthyConnections {
-		p.closeConnection(conn)
+		p.closeConnectionLocked(conn)
 		atomic.AddInt32(&p.stats.IdleConnections, -1)
 
 		// Try to maintain minimum connections
@@ -992,7 +1032,7 @@ func (p *ConnectionPool) cleanupIdleConnections() {
 		select {
 		case conn := <-p.available:
 			if conn != nil && time.Since(conn.lastUsed) > p.config.MaxIdleTime {
-				p.closeConnection(conn)
+				p.closeConnectionLocked(conn)
 				atomic.AddInt32(&p.stats.IdleConnections, -1)
 				cleanedUp++
 				currentTotal--
@@ -1002,7 +1042,7 @@ func (p *ConnectionPool) cleanupIdleConnections() {
 				case p.available <- conn:
 				default:
 					// Pool is full, this shouldn't happen but handle it
-					p.closeConnection(conn)
+					p.closeConnectionLocked(conn)
 					atomic.AddInt32(&p.stats.IdleConnections, -1)
 				}
 			}
