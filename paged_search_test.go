@@ -377,6 +377,44 @@ func TestPagedList_CancelSendsAbandon(t *testing.T) {
 	}
 }
 
+// countFollowUps returns the number of searches that are not pages, asserting
+// that each names dn and that all searches ran on one connection.
+func countFollowUps(t *testing.T, searches []fakeSearch, dn string) int {
+	t.Helper()
+	followUps := 0
+	for _, s := range searches {
+		assert.Equal(t, searches[0].conn, s.conn, "all searches of the list ran on one connection")
+		if s.paging == nil {
+			followUps++
+			assert.Equal(t, dn, s.base)
+		}
+	}
+	return followUps
+}
+
+// listRanged calls the finder and returns memberOf, and for groups member, of
+// the 13th entry, the one the test ranges.
+func listRanged(t *testing.T, client *LDAP, finder string) (memberOf, members []string) {
+	t.Helper()
+	switch finder {
+	case "FindUsers":
+		users, err := client.FindUsers()
+		require.NoError(t, err)
+		require.Len(t, users, 25)
+		return users[12].Groups, nil
+	case "FindGroups":
+		groups, err := client.FindGroups()
+		require.NoError(t, err)
+		require.Len(t, groups, 25)
+		return groups[12].MemberOf, groups[12].Members
+	default:
+		computers, err := client.FindComputers()
+		require.NoError(t, err)
+		require.Len(t, computers, 25)
+		return computers[12].Groups, nil
+	}
+}
+
 // Active Directory ranges memberOf and member of an entry on a later page; the
 // follow-up requests run on the connection of that page.
 func TestPagedList_RangesOnLaterPages(t *testing.T) {
@@ -398,46 +436,13 @@ func TestPagedList_RangesOnLaterPages(t *testing.T) {
 			server := newFakeLDAPServer(t, p.handle)
 			client := newPagedClient(t, server, 10)
 
-			var memberOf, members []string
-			switch f.name {
-			case "FindUsers":
-				users, err := client.FindUsers()
-				require.NoError(t, err)
-				require.Len(t, users, 25)
-				memberOf = users[12].Groups
-			case "FindGroups":
-				groups, err := client.FindGroups()
-				require.NoError(t, err)
-				require.Len(t, groups, 25)
-				memberOf, members = groups[12].MemberOf, groups[12].Members
+			memberOf, members := listRanged(t, client, f.name)
+			if f.name == "FindGroups" {
 				assert.Equal(t, memberDNs(25), members)
-			case "FindComputers":
-				computers, err := client.FindComputers()
-				require.NoError(t, err)
-				require.Len(t, computers, 25)
-				memberOf = computers[12].Groups
 			}
 			assert.Equal(t, groupDNs(25), memberOf)
 
-			// Searches 0 to 2 are the pages; every follow-up names the entry on
-			// page 2 and ran on the connection of that page.
-			searches := server.recorded()
-			var pageConn int
-			var followUps int
-			for _, s := range searches {
-				switch {
-				case s.paging != nil && string(s.paging.Cookie) == "10":
-					pageConn = s.conn
-				case s.paging == nil:
-					followUps++
-					assert.Equal(t, late, s.base)
-				}
-			}
-			require.NotZero(t, pageConn)
-			assert.Positive(t, followUps)
-			for _, s := range searches {
-				assert.Equal(t, pageConn, s.conn, "all searches of the list ran on one connection")
-			}
+			assert.Positive(t, countFollowUps(t, server.recorded(), late))
 		})
 	}
 }
