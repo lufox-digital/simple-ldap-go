@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.19.0] - 2026-12-12
+
+### Changed
+
+- **BEHAVIOUR: a failed or inconsistent Active Directory range retrieval is an error, not a short list.** The ranged retrieval added in this release (see Fixed) returns an error when a follow-up range request fails or when the server answers it inconsistently: malformed range bounds, a first range that does not start at 0, a follow-up that does not start where it was requested, a value count that does not match the bounds, or an answer that carries no form of the attribute at all. Before, the caller got the values read so far as if they were complete. List calls (`FindUsers`, `FindGroups`, `FindComputers` and their `Context` variants) fail as a whole when the follow-up for one entry fails; they do not skip that entry, because a skipped user would be missing from the result without notice ([#285](https://github.com/lufox-digital/simple-ldap-go/pull/285), [#288](https://github.com/lufox-digital/simple-ldap-go/pull/288), [#290](https://github.com/lufox-digital/simple-ldap-go/pull/290)).
+
+  **What to check before upgrading:** code that treated a returned member or group list as complete keeps doing so; code that ignored errors from these calls should expect an error where it previously received a shortened list. No public signature changes.
+
+### Fixed
+
+- **Members of Active Directory groups above `MaxValRange` were empty.** Above the server's `MaxValRange` (1500 by default) Active Directory omits `member` and returns `member;range=0-1499`; the library read only the exact attribute name, so `Group.Members` was empty for such groups. `FindGroupByDN`, `FindGroups` and `GroupMembersIter` now request the remaining ranges, all on the connection that returned the first one, and return the complete list. Groups that carry the plain attribute (OpenLDAP, smaller AD groups) need no additional request ([#284](https://github.com/lufox-digital/simple-ldap-go/issues/284), [#285](https://github.com/lufox-digital/simple-ldap-go/pull/285)).
+- **`memberOf` was empty for Active Directory objects in more than `MaxValRange` groups.** `User.Groups`, `Computer.Groups` and `Group.MemberOf` are now complete on all nine read paths that map `memberOf` (the `Find…ByDN`, `Find…BySAMAccountName`, `FindUserByMail` and list methods, with their `Context` variants) ([#288](https://github.com/lufox-digital/simple-ldap-go/pull/288)).
+- **The password-expiry policy look-up closed its pooled connection instead of returning it.** A closed pooled connection keeps its slot, so with `MaxConnections: 1` the next uncached policy look-up waited until its context expired. It now releases the connection to the pool ([#290](https://github.com/lufox-digital/simple-ldap-go/pull/290)).
+- **Releasing a connection while the pool closed could panic.** `ConnectionPool.Put` checked the closed flag, ran the health check and then sent on the pool's channel, which `Close` could have closed in between ("send on closed channel"). `closeConnection` also changed the pool's connection list without its lock. Both are now ordered against `Close` ([#291](https://github.com/lufox-digital/simple-ldap-go/pull/291)).
+- **A `Get` waiting for a connection when the pool closed dialled a new one.** `Get` added that connection to the closed pool, where nothing closes it, and returned it; `GetWithCredentials` looped until `GetTimeout` and then dialled as well. Both now return `ErrPoolClosed` as soon as the pool closes, and no connection is created for a closed pool ([#292](https://github.com/lufox-digital/simple-ldap-go/pull/292)).
+
+### Dependencies
+
+- `github.com/go-ldap/ldap/v3` v3.4.15, `golang.org/x/text` v0.44.0, toolchain directive go1.27.5; the `go` directive stays at 1.26.0.
+
+### Repository
+
+- The repository moved to [lufox-digital/simple-ldap-go](https://github.com/lufox-digital/simple-ldap-go). The module path is unchanged: `github.com/netresearch/simple-ldap-go`.
+
 ## [v1.18.1] - 2026-09-21
 
 ### Fixed
