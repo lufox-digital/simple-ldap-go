@@ -146,6 +146,9 @@ func bitsReinterpretInt32(v int32) uint32 {
 // groupFromEntry maps an LDAP entry to a Group, including the extended
 // metadata (groupType, managedBy, whenCreated, whenChanged). Shared by
 // FindGroupByDN and FindGroups so the mapping logic lives in one place.
+//
+// An Active Directory group above MaxValRange carries its members as ranges;
+// the callers complete the entry with completeMemberRanges first.
 func groupFromEntry(entry *ldap.Entry) Group {
 	gt := parseGroupType(entry.GetAttributeValue("groupType"))
 
@@ -243,6 +246,7 @@ func (l *LDAP) FindGroupByDNContext(ctx context.Context, dn string) (group *Grou
 		attributes:  groupFields,
 		notFoundErr: ErrGroupNotFound,
 		logPrefix:   "group_",
+		complete:    l.completeGroupMemberRanges,
 	}
 
 	r, err := l.findByDNContext(ctx, dn, params)
@@ -378,6 +382,9 @@ func (l *LDAP) FindGroupsContext(ctx context.Context) (groups []Group, err error
 		default:
 		}
 
+		if err := l.completeMemberRanges(ctx, "FindGroups", c.Search, entry); err != nil {
+			return nil, err
+		}
 		group := groupFromEntry(entry)
 
 		groups = append(groups, group)

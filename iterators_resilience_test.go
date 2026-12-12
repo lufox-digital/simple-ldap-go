@@ -206,7 +206,7 @@ func TestIteratorsWithCircuitBreaker(t *testing.T) {
 		elapsed := time.Since(start)
 
 		assert.Error(t, iterErr)
-		// GroupMembersIter uses SearchIter internally, so should get circuit breaker protection
+		// GroupMembersIter takes its connection through GetConnectionProtectedContext, so it gets circuit breaker protection
 		assert.Contains(t, iterErr.Error(), "circuit breaker")
 		assert.Less(t, elapsed, 10*time.Millisecond)
 	})
