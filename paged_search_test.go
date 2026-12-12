@@ -33,6 +33,9 @@ type pagedDirectory struct {
 	// trailingEmptyPage makes a full last page carry a cookie, so that one
 	// more, empty, page ends the search.
 	trailingEmptyPage bool
+	// omitPagingControl makes the server answer without a paging control, as a
+	// server that does not support paging does.
+	omitPagingControl bool
 	// onPage runs when a page, not an abandon request, is served.
 	onPage func(fakeSearch)
 }
@@ -89,6 +92,9 @@ func (p *pagedDirectory) handle(req fakeSearch) fakeResult {
 	done := ldap.NewControlPaging(0)
 	if to < len(dns) || (p.trailingEmptyPage && to > from) {
 		done.SetCookie([]byte(strconv.Itoa(to)))
+	}
+	if p.omitPagingControl {
+		done = nil
 	}
 	return fakeResult{entries: entries(from, to), paging: done}
 }
@@ -267,6 +273,27 @@ func TestPagedList_Empty(t *testing.T) {
 			dns, err := f.list(context.Background(), client)
 			require.NoError(t, err)
 			assert.Empty(t, dns)
+			assert.Len(t, server.recorded(), 1)
+		})
+	}
+}
+
+// A server that does not support paging ignores the control and answers with
+// everything and no paging control: that is one page, and the call ends.
+func TestPagedList_ServerWithoutPagingSupport(t *testing.T) {
+	t.Parallel()
+
+	for _, f := range finderCases() {
+		t.Run(f.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := &pagedDirectory{dir: f.directory(5, 100), maxPageSize: 10, omitPagingControl: true}
+			server := newFakeLDAPServer(t, p.handle)
+			client := newPagedClient(t, server, 10)
+
+			dns, err := f.list(context.Background(), client)
+			require.NoError(t, err)
+			assert.Equal(t, f.dns(5), dns)
 			assert.Len(t, server.recorded(), 1)
 		})
 	}
