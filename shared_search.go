@@ -54,7 +54,7 @@ func (l *LDAP) findByDNContext(ctx context.Context, dn string, params dnSearchPa
 	default:
 	}
 
-	r, err := c.Search(&ldap.SearchRequest{
+	r, err := searchWithContext(ctx, c, &ldap.SearchRequest{
 		BaseDN:       dn,
 		Scope:        ldap.ScopeBaseObject,
 		DerefAliases: ldap.NeverDerefAliases,

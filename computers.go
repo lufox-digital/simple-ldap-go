@@ -184,7 +184,7 @@ func (l *LDAP) FindComputerByDNContext(ctx context.Context, dn string) (computer
 		slog.String("filter", filter),
 		slog.String("dn", dn))
 
-	r, err := c.Search(&ldap.SearchRequest{
+	r, err := searchWithContext(ctx, c, &ldap.SearchRequest{
 		BaseDN:       dn,
 		Scope:        ldap.ScopeBaseObject,
 		DerefAliases: ldap.NeverDerefAliases,
