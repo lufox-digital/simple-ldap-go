@@ -434,7 +434,7 @@ func (l *LDAP) FindComputersContext(ctx context.Context) (computers []Computer, 
 		slog.String("filter", filter),
 		slog.String("base_dn", l.config.BaseDN))
 
-	r, err := l.searchWithRanges(ctx, "FindComputers", c, &ldap.SearchRequest{
+	r, err := l.searchPagedWithRanges(ctx, "FindComputers", c, &ldap.SearchRequest{
 		BaseDN:       l.config.BaseDN,
 		Scope:        ldap.ScopeWholeSubtree,
 		DerefAliases: ldap.NeverDerefAliases,
