@@ -366,7 +366,7 @@ func (l *LDAP) FindGroupsContext(ctx context.Context) (groups []Group, err error
 		slog.String("filter", filter),
 		slog.String("base_dn", l.config.BaseDN))
 
-	r, err := l.searchWithRanges(ctx, "FindGroups", c, &ldap.SearchRequest{
+	r, err := l.searchPagedWithRanges(ctx, "FindGroups", c, &ldap.SearchRequest{
 		BaseDN:       l.config.BaseDN,
 		Scope:        ldap.ScopeWholeSubtree,
 		DerefAliases: ldap.NeverDerefAliases,

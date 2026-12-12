@@ -70,6 +70,19 @@ type Config struct {
 	Logger      *slog.Logger
 	DialOptions []ldap.DialOpt
 
+	// SearchPageSize is the page size of the paged searches behind
+	// FindUsers, FindGroups and FindComputers and their Context variants,
+	// which read every page until the last. Zero means 1000.
+	//
+	// Active Directory answers an unpaged search with at most MaxPageSize
+	// entries (1000 by default) and sizeLimitExceeded, and clamps a larger
+	// page to MaxPageSize; paging is what lets these calls return longer
+	// lists. It does not lift a limit on the whole search: OpenLDAP applies
+	// its size limits (size.hard, size.prtotal) to the total of a paged search
+	// for a bind other than the rootdn, and a list above that limit is
+	// returned as an error, not as a shorter list.
+	SearchPageSize uint32
+
 	// SkipConnectionCheck stops New from dialling the server to verify it is
 	// reachable. The client is returned without that round trip, and the first
 	// real operation is what finds out whether the directory answers.

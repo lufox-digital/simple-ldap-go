@@ -40,12 +40,14 @@ type fakeSearch struct {
 	base       string
 	scope      int64
 	attributes []string
+	paging     *ldap.ControlPaging // the request's paging control, nil without one
 }
 
 // fakeResult is the fake server's answer to one search.
 type fakeResult struct {
 	entries    []fakeEntry
 	resultCode int64
+	paging     *ldap.ControlPaging // sent with SearchResultDone when not nil
 }
 
 // fakeLDAPServer answers Bind, Search and Unbind on a loopback listener.
@@ -138,6 +140,7 @@ func (s *fakeLDAPServer) serveConn(conn net.Conn, id int) {
 				name, _ := a.Value.(string)
 				req.attributes = append(req.attributes, name)
 			}
+			req.paging = pagingControlOf(packet)
 			s.mu.Lock()
 			s.searches = append(s.searches, req)
 			s.mu.Unlock()
@@ -146,14 +149,45 @@ func (s *fakeLDAPServer) serveConn(conn net.Conn, id int) {
 			for _, e := range result.entries {
 				s.write(conn, messageID, ldap.ApplicationSearchResultEntry, &e, 0)
 			}
-			s.write(conn, messageID, ldap.ApplicationSearchResultDone, nil, result.resultCode)
+			s.writeDone(conn, messageID, result)
 		default:
 			// Abandon and anything else: no response.
 		}
 	}
 }
 
+// pagingControlOf returns the paging control of an LDAP request packet, or
+// nil when the request carries none.
+func pagingControlOf(packet *ber.Packet) *ldap.ControlPaging {
+	if len(packet.Children) < 3 {
+		return nil
+	}
+	for _, child := range packet.Children[2].Children {
+		if control, err := ldap.DecodeControl(child); err == nil {
+			if paging, ok := control.(*ldap.ControlPaging); ok {
+				return paging
+			}
+		}
+	}
+	return nil
+}
+
+// writeDone ends a search with result's code and, when it has one, its
+// paging control.
+func (s *fakeLDAPServer) writeDone(conn net.Conn, messageID int64, result fakeResult) {
+	var controls *ber.Packet
+	if result.paging != nil {
+		controls = ber.Encode(ber.ClassContext, ber.TypeConstructed, 0, nil, "Controls")
+		controls.AppendChild(result.paging.Encode())
+	}
+	s.writeWithControls(conn, messageID, ldap.ApplicationSearchResultDone, nil, result.resultCode, controls)
+}
+
 func (s *fakeLDAPServer) write(conn net.Conn, messageID int64, tag ber.Tag, entry *fakeEntry, resultCode int64) {
+	s.writeWithControls(conn, messageID, tag, entry, resultCode, nil)
+}
+
+func (s *fakeLDAPServer) writeWithControls(conn net.Conn, messageID int64, tag ber.Tag, entry *fakeEntry, resultCode int64, controls *ber.Packet) {
 	envelope := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "LDAP Response")
 	envelope.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, messageID, "MessageID"))
 
@@ -178,6 +212,9 @@ func (s *fakeLDAPServer) write(conn net.Conn, messageID int64, tag ber.Tag, entr
 		op.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "diagnosticMessage"))
 	}
 	envelope.AppendChild(op)
+	if controls != nil {
+		envelope.AppendChild(controls)
+	}
 
 	// A write error means the client went away; serveConn's next read ends.
 	_, _ = conn.Write(envelope.Bytes())

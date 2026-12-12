@@ -171,7 +171,7 @@ Finds a user by their email address.
 func (l *LDAP) FindUsers() ([]User, error)
 func (l *LDAP) FindUsersContext(ctx context.Context) ([]User, error)
 ```
-Retrieves all users from the directory.
+Retrieves all users from the directory, page by page (see `Config.SearchPageSize`).
 
 #### `BulkFindUsersBySAMAccountName`
 ```go
@@ -342,7 +342,7 @@ Finds a group by its distinguished name.
 func (l *LDAP) FindGroups() ([]Group, error)
 func (l *LDAP) FindGroupsContext(ctx context.Context) ([]Group, error)
 ```
-Retrieves all groups from the directory. A user's own memberships come back on the user entry as `User.Groups`.
+Retrieves all groups from the directory, page by page (see `Config.SearchPageSize`). A user's own memberships come back on the user entry as `User.Groups`.
 
 ---
 
@@ -369,7 +369,7 @@ Finds a computer by its SAM account name (typically ends with $).
 func (l *LDAP) FindComputers() ([]Computer, error)
 func (l *LDAP) FindComputersContext(ctx context.Context) ([]Computer, error)
 ```
-Retrieves all computers from the directory.
+Retrieves all computers from the directory, page by page (see `Config.SearchPageSize`).
 
 #### `EnableComputer` / `EnableComputerContext`
 ```go
@@ -646,8 +646,13 @@ type Config struct {
     UsersOU           string
     GroupsOU          string
     ComputersOU       string
+    SearchPageSize    uint32
 }
 ```
+
+`SearchPageSize` is the page size of the paged searches (RFC 2696) behind `FindUsers`, `FindGroups` and `FindComputers` and their `Context` variants. Zero means 1000, Active Directory's default `MaxPageSize`. These calls follow the server's cookie until the last page and return every entry, so a directory with more than 1000 users no longer fails with `sizeLimitExceeded`. An Active Directory attribute range (`member;range=…`, `memberOf;range=…`) of an entry is completed on the connection that returned the page, before the next page is requested. When the context ends between two pages, or a range follow-up fails, the paged search is abandoned with a page request for zero entries and the cookie.
+
+Paging does not lift a limit on the whole search. OpenLDAP applies its size limits (`size.hard`, `size.prtotal`) to the total of a paged search for a bind other than the rootdn, so a list longer than that limit still ends in the server's `sizeLimitExceeded`. The call returns that error; it never returns the entries read so far as a shorter list. Raise the limit on the server.
 
 #### User
 ```go
