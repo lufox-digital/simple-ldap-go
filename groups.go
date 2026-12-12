@@ -23,6 +23,10 @@ var groupFields = []string{
 	"whenCreated", "whenChanged",
 }
 
+// groupRangedFields are the attributes of groupFields that Active Directory
+// can split into ranges, which every Group search completes.
+var groupRangedFields = []string{"member", "memberOf"}
+
 // Group represents an LDAP group object with its members.
 type Group struct {
 	Object
@@ -147,8 +151,8 @@ func bitsReinterpretInt32(v int32) uint32 {
 // metadata (groupType, managedBy, whenCreated, whenChanged). Shared by
 // FindGroupByDN and FindGroups so the mapping logic lives in one place.
 //
-// An Active Directory group above MaxValRange carries its members as ranges;
-// the callers complete the entry with completeMemberRanges first.
+// An Active Directory group above MaxValRange carries member or memberOf as
+// ranges; the callers complete the entry with searchWithRanges first.
 func groupFromEntry(entry *ldap.Entry) Group {
 	gt := parseGroupType(entry.GetAttributeValue("groupType"))
 
@@ -244,7 +248,7 @@ func (l *LDAP) FindGroupByDNContext(ctx context.Context, dn string) (group *Grou
 		attributes:  groupFields,
 		notFoundErr: ErrGroupNotFound,
 		logPrefix:   "group_",
-		complete:    l.completeGroupMemberRanges,
+		ranged:      groupRangedFields,
 	}
 
 	r, err := l.findByDNContext(ctx, dn, params)
@@ -362,13 +366,13 @@ func (l *LDAP) FindGroupsContext(ctx context.Context) (groups []Group, err error
 		slog.String("filter", filter),
 		slog.String("base_dn", l.config.BaseDN))
 
-	r, err := c.Search(&ldap.SearchRequest{
+	r, err := l.searchWithRanges(ctx, "FindGroups", c, &ldap.SearchRequest{
 		BaseDN:       l.config.BaseDN,
 		Scope:        ldap.ScopeWholeSubtree,
 		DerefAliases: ldap.NeverDerefAliases,
 		Filter:       filter,
 		Attributes:   groupFields,
-	})
+	}, groupRangedFields...)
 	if err != nil {
 		l.logger.Error("group_list_search_failed",
 			slog.String("operation", "FindGroups"),
@@ -391,9 +395,6 @@ func (l *LDAP) FindGroupsContext(ctx context.Context) (groups []Group, err error
 		default:
 		}
 
-		if err := l.completeMemberRanges(ctx, "FindGroups", c.Search, entry); err != nil {
-			return nil, err
-		}
 		group := groupFromEntry(entry)
 
 		groups = append(groups, group)

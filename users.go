@@ -143,6 +143,9 @@ type User struct {
 	Groups []string
 }
 
+// userFromEntry maps an LDAP entry to a User. An Active Directory user in more
+// groups than MaxValRange carries memberOf as ranges; the callers complete the
+// entry with searchWithRanges first.
 func userFromEntry(entry *ldap.Entry) (*User, error) {
 	var enabled bool
 	var err error
@@ -326,6 +329,7 @@ func (l *LDAP) FindUserByDNContext(ctx context.Context, dn string) (user *User, 
 		attributes:  userFields,
 		notFoundErr: ErrUserNotFound,
 		logPrefix:   "user_",
+		ranged:      []string{"memberOf"},
 	}
 
 	r, err := l.findByDNContext(ctx, dn, params)
@@ -487,13 +491,13 @@ func (l *LDAP) FindUserBySAMAccountNameContext(ctx context.Context, sAMAccountNa
 		slog.String("filter", filter),
 		slog.String("base_dn", l.config.BaseDN))
 
-	r, err := c.Search(&ldap.SearchRequest{
+	r, err := l.searchWithRanges(ctx, "FindUserBySAMAccountName", c, &ldap.SearchRequest{
 		BaseDN:       l.config.BaseDN,
 		Scope:        ldap.ScopeWholeSubtree,
 		DerefAliases: ldap.NeverDerefAliases,
 		Filter:       filter,
 		Attributes:   userFields,
-	})
+	}, "memberOf")
 	if err != nil {
 		l.logger.Error("user_search_by_sam_account_failed",
 			slog.String("operation", "FindUserBySAMAccountName"),
@@ -517,13 +521,13 @@ func (l *LDAP) FindUserBySAMAccountNameContext(ctx context.Context, sAMAccountNa
 		// Performance optimization: Use direct string concatenation instead of fmt.Sprintf
 		escapedUID := ldap.EscapeFilter(sAMAccountName)
 		filter = "(&(|(objectClass=inetOrgPerson)(objectClass=person))(uid=" + escapedUID + "))"
-		r, err = c.Search(&ldap.SearchRequest{
+		r, err = l.searchWithRanges(ctx, "FindUserBySAMAccountName", c, &ldap.SearchRequest{
 			BaseDN:       l.config.BaseDN,
 			Scope:        ldap.ScopeWholeSubtree,
 			DerefAliases: ldap.NeverDerefAliases,
 			Filter:       filter,
 			Attributes:   userFields, // shared AD + OpenLDAP attribute list (unknown attrs are ignored by the server)
-		})
+		}, "memberOf")
 		if err != nil {
 			l.logger.Error("user_search_openldap_failed",
 				slog.String("username_masked", maskedUsername),
@@ -785,13 +789,13 @@ func (l *LDAP) FindUserByMailContext(ctx context.Context, mail string) (user *Us
 		slog.String("filter", filter),
 		slog.String("base_dn", l.config.BaseDN))
 
-	r, err := c.Search(&ldap.SearchRequest{
+	r, err := l.searchWithRanges(ctx, "FindUserByMail", c, &ldap.SearchRequest{
 		BaseDN:       l.config.BaseDN,
 		Scope:        ldap.ScopeWholeSubtree,
 		DerefAliases: ldap.NeverDerefAliases,
 		Filter:       filter,
 		Attributes:   userFields, // shared AD + OpenLDAP attribute list
-	})
+	}, "memberOf")
 	if err != nil {
 		l.logger.Error("user_search_by_mail_failed",
 			slog.String("operation", "FindUserByMail"),
@@ -913,13 +917,13 @@ func (l *LDAP) FindUsersContext(ctx context.Context) (users []User, err error) {
 		slog.String("filter", filter),
 		slog.String("base_dn", l.config.BaseDN))
 
-	r, err := c.Search(&ldap.SearchRequest{
+	r, err := l.searchWithRanges(ctx, "FindUsers", c, &ldap.SearchRequest{
 		BaseDN:       l.config.BaseDN,
 		Scope:        ldap.ScopeWholeSubtree,
 		DerefAliases: ldap.NeverDerefAliases,
 		Filter:       filter,
 		Attributes:   userFields, // shared AD + OpenLDAP attribute list
-	})
+	}, "memberOf")
 	if err != nil {
 		l.logger.Error("user_list_search_failed",
 			slog.String("operation", "FindUsers"),
@@ -1701,37 +1705,7 @@ func (l *LDAP) BulkModifyUsersContext(ctx context.Context, modifications []UserM
 		item := WorkItem[UserModification]{
 			ID:   fmt.Sprintf("mod_%d_%s", i, mod.DN),
 			Data: mod,
-			Fn: func(ctx context.Context, client *LDAP, data UserModification) error {
-				conn, err := client.GetConnection()
-				if err != nil {
-					return err
-				}
-				defer func() {
-					if releaseErr := client.ReleaseConnection(conn); releaseErr != nil {
-						client.logger.Debug("connection_close_error",
-							slog.String("operation", "BulkModifyUsers"),
-							slog.String("dn", data.DN),
-							slog.String("error", releaseErr.Error()))
-					}
-				}()
-
-				modReq := ldap.NewModifyRequest(data.DN, nil)
-				for attr, values := range data.Attributes {
-					modReq.Replace(attr, values)
-				}
-
-				err = conn.Modify(modReq)
-
-				// Clear cache for modified user using DN as primary key
-				if err == nil && client.cacheEnabled() {
-					deleted := client.cache.InvalidateByPrimaryKey(data.DN)
-					client.logger.Debug("user_cache_invalidated_on_modify",
-						slog.String("dn", data.DN),
-						slog.Int("keys_deleted", deleted))
-				}
-
-				return err
-			},
+			Fn:   bulkModifyUser,
 		}
 		if err := pool.Submit(item); err != nil {
 			// Track submission failure but continue processing
@@ -1754,6 +1728,40 @@ func (l *LDAP) BulkModifyUsersContext(ctx context.Context, modifications []UserM
 	}
 
 	return results, nil
+}
+
+// bulkModifyUser is the work function of BulkModifyUsersContext: it replaces
+// the attributes of one user and drops the user's cache entries on success.
+func bulkModifyUser(_ context.Context, client *LDAP, data UserModification) error {
+	conn, err := client.GetConnection()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if releaseErr := client.ReleaseConnection(conn); releaseErr != nil {
+			client.logger.Debug("connection_close_error",
+				slog.String("operation", "BulkModifyUsers"),
+				slog.String("dn", data.DN),
+				slog.String("error", releaseErr.Error()))
+		}
+	}()
+
+	modReq := ldap.NewModifyRequest(data.DN, nil)
+	for attr, values := range data.Attributes {
+		modReq.Replace(attr, values)
+	}
+
+	err = conn.Modify(modReq)
+
+	// Clear cache for modified user using DN as primary key
+	if err == nil && client.cacheEnabled() {
+		deleted := client.cache.InvalidateByPrimaryKey(data.DN)
+		client.logger.Debug("user_cache_invalidated_on_modify",
+			slog.String("dn", data.DN),
+			slog.Int("keys_deleted", deleted))
+	}
+
+	return err
 }
 
 // BulkDeleteUsers deletes multiple users from LDAP using concurrent operations.
