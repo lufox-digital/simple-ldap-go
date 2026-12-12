@@ -670,7 +670,13 @@ type Group struct {
 }
 ```
 
-`FindGroupByDN` and `FindGroups` return the complete `Members` and `MemberOf` lists also for Active Directory groups that have more members, or belong to more groups, than `MaxValRange`: they follow the server's ranged retrieval (`member;range=0-1499`, then `member;range=1500-*`, …) until the last range. The same holds for `User.Groups` (`FindUserByDN`, `FindUserBySAMAccountName`, `FindUserByMail`, `FindUsers`) and `Computer.Groups` (`FindComputerByDN`, `FindComputerBySAMAccountName`, `FindComputers`), which come from the ranged `memberOf` attribute. A failed follow-up request is returned as an error, not as a shorter list.
+`FindGroupByDN` and `FindGroups` return the complete `Members` and `MemberOf` lists also for Active
+Directory groups that have more members, or belong to more groups, than `MaxValRange`: they follow the
+server's ranged retrieval (`member;range=0-1499`, then `member;range=1500-*`, …) until the last range.
+The same holds for `User.Groups` (`FindUserByDN`, `FindUserBySAMAccountName`, `FindUserByMail`,
+`FindUsers`) and `Computer.Groups` (`FindComputerByDN`, `FindComputerBySAMAccountName`, `FindComputers`),
+which come from the ranged `memberOf` attribute. A failed follow-up request is returned as an error, not
+as a shorter list.
 
 #### Computer
 ```go
