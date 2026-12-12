@@ -272,12 +272,7 @@ func (l *LDAP) FindGroupByDNContext(ctx context.Context, dn string) (group *Grou
 	}
 
 	g := groupFromEntry(r.Entries[0])
-	if err := l.completeGroupMembers(ctx, nil, r.Entries[0], &g); err != nil {
-		l.logger.Error("group_members_range_failed",
-			slog.String("operation", "FindGroupByDN"),
-			slog.String("dn", dn),
-			slog.String("error", err.Error()),
-			slog.Duration("duration", time.Since(start)))
+	if err := l.completeGroupMembers(ctx, "FindGroupByDN", nil, r.Entries[0], &g); err != nil {
 		return nil, err
 	}
 	group = &g
@@ -391,12 +386,7 @@ func (l *LDAP) FindGroupsContext(ctx context.Context) (groups []Group, err error
 		}
 
 		group := groupFromEntry(entry)
-		if err := l.completeGroupMembers(ctx, c, entry, &group); err != nil {
-			l.logger.Error("group_members_range_failed",
-				slog.String("operation", "FindGroups"),
-				slog.String("dn", entry.DN),
-				slog.String("error", err.Error()),
-				slog.Duration("duration", time.Since(start)))
+		if err := l.completeGroupMembers(ctx, "FindGroups", c, entry, &group); err != nil {
 			return nil, err
 		}
 

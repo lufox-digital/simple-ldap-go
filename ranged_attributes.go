@@ -200,8 +200,18 @@ func followAttributeRanges(ctx context.Context, search searchFunc, dn, name stri
 // takes no connection, when the entry held the plain member attribute.
 //
 // conn is used for the follow-up searches when it is not nil; otherwise a
-// connection is taken from the client only if a follow-up is needed.
-func (l *LDAP) completeGroupMembers(ctx context.Context, conn *ldap.Conn, entry *ldap.Entry, g *Group) error {
+// connection is taken from the client only if a follow-up is needed. operation
+// names the caller in the error log.
+func (l *LDAP) completeGroupMembers(ctx context.Context, operation string, conn *ldap.Conn, entry *ldap.Entry, g *Group) (err error) {
+	defer func() {
+		if err != nil {
+			l.logger.Error("group_members_range_failed",
+				slog.String("operation", operation),
+				slog.String("dn", entry.DN),
+				slog.String("error", err.Error()))
+		}
+	}()
+
 	r, err := readAttributeRange(entry, "member")
 	if err != nil {
 		return err
@@ -218,7 +228,7 @@ func (l *LDAP) completeGroupMembers(ctx context.Context, conn *ldap.Conn, entry 
 		defer func() {
 			if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
 				l.logger.Debug("connection_release_error",
-					slog.String("operation", "completeGroupMembers"),
+					slog.String("operation", operation),
 					slog.String("error", releaseErr.Error()))
 			}
 		}()

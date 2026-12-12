@@ -185,45 +185,48 @@ func (l *LDAP) GroupMembersIter(ctx context.Context, groupDN string) iter.Seq2[s
 			}
 		}
 
-		if !moreRange {
-			return
+		if moreRange {
+			l.yieldMemberRanges(ctx, rangedDN, nextRange, yield)
 		}
+	}
+}
 
-		// SearchIter has released its connection by now, so taking one here
-		// cannot wait on a pool whose only connection this iterator holds.
-		conn, err := l.GetConnectionProtectedContext(ctx)
-		if err != nil {
-			yield("", err)
-			return
+// yieldMemberRanges requests the member ranges of dn from next on and yields
+// each member, for GroupMembersIter. It is called after SearchIter has
+// released its connection, so taking one here cannot wait on a pool whose
+// only connection the iterator still holds.
+func (l *LDAP) yieldMemberRanges(ctx context.Context, dn string, next int, yield func(string, error) bool) {
+	conn, err := l.GetConnectionProtectedContext(ctx)
+	if err != nil {
+		yield("", err)
+		return
+	}
+	defer func() {
+		if releaseErr := l.ReleaseConnection(conn); releaseErr != nil {
+			l.logger.Debug("connection_release_error",
+				slog.String("operation", "GroupMembersIter"),
+				slog.String("error", releaseErr.Error()))
 		}
-		defer func() {
-			if releaseErr := l.ReleaseConnection(conn); releaseErr != nil {
-				l.logger.Debug("connection_release_error",
-					slog.String("operation", "GroupMembersIter"),
-					slog.String("error", releaseErr.Error()))
-			}
-		}()
+	}()
 
-		stopped := false
-		var cancelled error
-		err = followAttributeRanges(ctx, conn.Search, rangedDN, "member", nextRange, func(values []string) bool {
-			for _, member := range values {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					cancelled = ctxErr
-					return false
-				}
-				if !yield(member, nil) {
-					stopped = true
-					return false
-				}
+	stopped := false
+	var cancelled error
+	err = followAttributeRanges(ctx, conn.Search, dn, "member", next, func(values []string) bool {
+		for _, member := range values {
+			if cancelled = ctx.Err(); cancelled != nil {
+				return false
 			}
-			return true
-		})
-		if err == nil {
-			err = cancelled
+			if !yield(member, nil) {
+				stopped = true
+				return false
+			}
 		}
-		if err != nil && !stopped {
-			yield("", err)
-		}
+		return true
+	})
+	if err == nil {
+		err = cancelled
+	}
+	if err != nil && !stopped {
+		yield("", err)
 	}
 }
