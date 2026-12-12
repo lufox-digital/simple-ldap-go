@@ -247,26 +247,33 @@ func TestMemberOfRanges_PlainNeedsNoFollowUp(t *testing.T) {
 func TestMemberOfRanges_ErrorFailsTheCall(t *testing.T) {
 	t.Parallel()
 
-	for _, path := range memberOfPaths() {
-		t.Run(path.name, func(t *testing.T) {
-			t.Parallel()
+	answers := []struct {
+		name  string
+		attrs []fakeAttr
+	}{
+		{name: "range starts elsewhere", attrs: []fakeAttr{{name: "memberOf;range=5-*", values: []string{"x"}}}},
+		{name: "no form of the attribute"},
+	}
 
-			dir := directoryWith(path.dn, 25)
-			server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
-				if len(req.attributes) == 1 && req.attributes[0] == "memberOf;range=10-*" {
-					// Answer with a range that starts somewhere else.
-					return fakeResult{entries: []fakeEntry{{dn: path.dn, attrs: []fakeAttr{
-						{name: "memberOf;range=5-*", values: []string{"x"}},
-					}}}}
-				}
-				return dir.handle(req)
+	for _, answer := range answers {
+		for _, path := range memberOfPaths() {
+			t.Run(answer.name+"/"+path.name, func(t *testing.T) {
+				t.Parallel()
+
+				dir := directoryWith(path.dn, 25)
+				server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+					if len(req.attributes) == 1 && req.attributes[0] == "memberOf;range=10-*" {
+						return fakeResult{entries: []fakeEntry{{dn: path.dn, attrs: answer.attrs}}}
+					}
+					return dir.handle(req)
+				})
+				client := newFakeClient(t, server, nil)
+
+				result, _, err := path.call(client)
+				require.ErrorIs(t, err, errAttributeRange, "a failed follow-up must not come back as a short group list")
+				assert.Nil(t, result)
 			})
-			client := newFakeClient(t, server, nil)
-
-			result, _, err := path.call(client)
-			require.ErrorIs(t, err, errAttributeRange, "a failed follow-up must not come back as a short group list")
-			assert.Nil(t, result)
-		})
+		}
 	}
 }
 

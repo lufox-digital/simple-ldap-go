@@ -149,10 +149,12 @@ type searchFunc func(*ldap.SearchRequest) (*ldap.SearchResult, error)
 // answers with a final range, passing each chunk's values to emit. emit
 // returning false stops the retrieval without an error.
 //
-// A follow-up that holds no range of the attribute at all ends the retrieval:
-// there is nothing more to read. A range that starts somewhere other than
-// where it was asked for, or that does not move forward, is an error, so a
-// misbehaving server can neither leave a gap in the list nor loop forever.
+// A follow-up that holds plain values of the attribute ends the retrieval with
+// those values. A follow-up that holds no form of the attribute at all is an
+// error: it does not say the list is complete, and ending there would return a
+// short list. A range that starts somewhere other than where it was asked for,
+// or that does not move forward, is an error too, so a misbehaving server can
+// neither leave a gap in the list nor loop forever.
 func followAttributeRanges(ctx context.Context, search searchFunc, dn, name string, next int, emit func([]string) bool) error {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -180,6 +182,9 @@ func followAttributeRanges(ctx context.Context, search searchFunc, dn, name stri
 			return err
 		}
 		if !chunk.ranged {
+			if len(chunk.values) == 0 {
+				return fmt.Errorf("%w: asked for %s on %q, got no %s values", errAttributeRange, attribute, dn, name)
+			}
 			// Plain values here would be a server that stopped ranging; take
 			// them and stop, as there is no range left to continue from.
 			emit(chunk.values)
