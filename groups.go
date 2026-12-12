@@ -227,15 +227,13 @@ func (l *LDAP) FindGroupByDNContext(ctx context.Context, dn string) (group *Grou
 	var cacheKey string
 	if l.cacheEnabled() {
 		cacheKey = fmt.Sprintf("group:dn:%s", dn)
-		if cached, found := l.cache.Get(cacheKey); found {
-			if cachedGroup, ok := cached.(*Group); ok {
-				cacheHit = true
-				l.logger.Debug("group_cache_hit",
-					slog.String("operation", "FindGroupByDN"),
-					slog.String("dn", dn),
-					slog.Duration("duration", time.Since(start)))
-				return cachedGroup, nil
-			}
+		if cachedGroup, ok := l.cachedGroup(cacheKey); ok {
+			cacheHit = true
+			l.logger.Debug("group_cache_hit",
+				slog.String("operation", "FindGroupByDN"),
+				slog.String("dn", dn),
+				slog.Duration("duration", time.Since(start)))
+			return cachedGroup, nil
 		}
 	}
 
@@ -292,6 +290,17 @@ func (l *LDAP) FindGroupByDNContext(ctx context.Context, dn string) (group *Grou
 		slog.Duration("duration", time.Since(start)))
 
 	return
+}
+
+// cachedGroup returns the group cached under key, if the cache holds a *Group
+// there.
+func (l *LDAP) cachedGroup(key string) (*Group, bool) {
+	cached, found := l.cache.Get(key)
+	if !found {
+		return nil, false
+	}
+	group, ok := cached.(*Group)
+	return group, ok
 }
 
 // FindGroups retrieves all group objects from the directory.

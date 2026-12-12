@@ -118,6 +118,17 @@ func TestFindUserByDN_CacheHitNoPanicOnWrongType(t *testing.T) {
 	assert.Error(t, err) // falls through to LDAP, which cannot reach the address
 }
 
+func TestFindGroupByDN_CacheHitFallsThroughOnWrongType(t *testing.T) {
+	client := newOfflineClientWithCache(t)
+	dn := "cn=g,dc=example,dc=com"
+	// A value that is not a *Group is no cache hit: the look-up goes on to
+	// the LDAP path, which cannot reach the address.
+	require.NoError(t, client.cache.Set("group:dn:"+dn, "not a group", client.getCacheTTL()))
+	got, err := client.FindGroupByDN(dn)
+	assert.Nil(t, got)
+	assert.Error(t, err)
+}
+
 func TestFindUserBySAMAccountName_UsesCache(t *testing.T) {
 	// Calling twice should hit cache second time.
 	client := newOfflineClientWithCache(t)
