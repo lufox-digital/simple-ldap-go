@@ -1705,37 +1705,7 @@ func (l *LDAP) BulkModifyUsersContext(ctx context.Context, modifications []UserM
 		item := WorkItem[UserModification]{
 			ID:   fmt.Sprintf("mod_%d_%s", i, mod.DN),
 			Data: mod,
-			Fn: func(ctx context.Context, client *LDAP, data UserModification) error {
-				conn, err := client.GetConnection()
-				if err != nil {
-					return err
-				}
-				defer func() {
-					if releaseErr := client.ReleaseConnection(conn); releaseErr != nil {
-						client.logger.Debug("connection_close_error",
-							slog.String("operation", "BulkModifyUsers"),
-							slog.String("dn", data.DN),
-							slog.String("error", releaseErr.Error()))
-					}
-				}()
-
-				modReq := ldap.NewModifyRequest(data.DN, nil)
-				for attr, values := range data.Attributes {
-					modReq.Replace(attr, values)
-				}
-
-				err = conn.Modify(modReq)
-
-				// Clear cache for modified user using DN as primary key
-				if err == nil && client.cacheEnabled() {
-					deleted := client.cache.InvalidateByPrimaryKey(data.DN)
-					client.logger.Debug("user_cache_invalidated_on_modify",
-						slog.String("dn", data.DN),
-						slog.Int("keys_deleted", deleted))
-				}
-
-				return err
-			},
+			Fn:   bulkModifyUser,
 		}
 		if err := pool.Submit(item); err != nil {
 			// Track submission failure but continue processing
@@ -1758,6 +1728,40 @@ func (l *LDAP) BulkModifyUsersContext(ctx context.Context, modifications []UserM
 	}
 
 	return results, nil
+}
+
+// bulkModifyUser is the work function of BulkModifyUsersContext: it replaces
+// the attributes of one user and drops the user's cache entries on success.
+func bulkModifyUser(_ context.Context, client *LDAP, data UserModification) error {
+	conn, err := client.GetConnection()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if releaseErr := client.ReleaseConnection(conn); releaseErr != nil {
+			client.logger.Debug("connection_close_error",
+				slog.String("operation", "BulkModifyUsers"),
+				slog.String("dn", data.DN),
+				slog.String("error", releaseErr.Error()))
+		}
+	}()
+
+	modReq := ldap.NewModifyRequest(data.DN, nil)
+	for attr, values := range data.Attributes {
+		modReq.Replace(attr, values)
+	}
+
+	err = conn.Modify(modReq)
+
+	// Clear cache for modified user using DN as primary key
+	if err == nil && client.cacheEnabled() {
+		deleted := client.cache.InvalidateByPrimaryKey(data.DN)
+		client.logger.Debug("user_cache_invalidated_on_modify",
+			slog.String("dn", data.DN),
+			slog.Int("keys_deleted", deleted))
+	}
+
+	return err
 }
 
 // BulkDeleteUsers deletes multiple users from LDAP using concurrent operations.

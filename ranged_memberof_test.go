@@ -112,70 +112,79 @@ type memberOfPath struct {
 	call func(*LDAP) (result any, memberOf []string, err error)
 }
 
+// memberOfOf returns result and err as the finder returned them, with the
+// memberOf values get reads from result when err is nil.
+func memberOfOf[T any](result T, err error, get func(T) []string) (any, []string, error) {
+	if err != nil {
+		return result, nil, err
+	}
+	return result, get(result), nil
+}
+
+// soleGroup, soleUser and soleComputer read memberOf from a list result that
+// must hold exactly the one directory entry.
+func soleGroup(groups []Group) []string {
+	if len(groups) != 1 {
+		return nil
+	}
+	return groups[0].MemberOf
+}
+
+func soleUser(users []User) []string {
+	if len(users) != 1 {
+		return nil
+	}
+	return users[0].Groups
+}
+
+func soleComputer(computers []Computer) []string {
+	if len(computers) != 1 {
+		return nil
+	}
+	return computers[0].Groups
+}
+
+func groupMemberOf(g *Group) []string     { return g.MemberOf }
+func userGroups(u *User) []string         { return u.Groups }
+func computerGroups(c *Computer) []string { return c.Groups }
+
 func memberOfPaths() []memberOfPath {
 	return []memberOfPath{
 		{name: "FindGroupByDN", dn: bigGroupDN, call: func(c *LDAP) (any, []string, error) {
 			g, err := c.FindGroupByDN(bigGroupDN)
-			if err != nil {
-				return g, nil, err
-			}
-			return g, g.MemberOf, nil
+			return memberOfOf(g, err, groupMemberOf)
 		}},
 		{name: "FindGroups", dn: bigGroupDN, call: func(c *LDAP) (any, []string, error) {
 			groups, err := c.FindGroups()
-			if err != nil || len(groups) != 1 {
-				return groups, nil, err
-			}
-			return groups, groups[0].MemberOf, nil
+			return memberOfOf(groups, err, soleGroup)
 		}},
 		{name: "FindUserByDN", dn: aliceDN, call: func(c *LDAP) (any, []string, error) {
 			u, err := c.FindUserByDN(aliceDN)
-			if err != nil {
-				return u, nil, err
-			}
-			return u, u.Groups, nil
+			return memberOfOf(u, err, userGroups)
 		}},
 		{name: "FindUserBySAMAccountName", dn: aliceDN, call: func(c *LDAP) (any, []string, error) {
 			u, err := c.FindUserBySAMAccountName("alice")
-			if err != nil {
-				return u, nil, err
-			}
-			return u, u.Groups, nil
+			return memberOfOf(u, err, userGroups)
 		}},
 		{name: "FindUserByMail", dn: aliceDN, call: func(c *LDAP) (any, []string, error) {
 			u, err := c.FindUserByMail("alice@example.com")
-			if err != nil {
-				return u, nil, err
-			}
-			return u, u.Groups, nil
+			return memberOfOf(u, err, userGroups)
 		}},
 		{name: "FindUsers", dn: aliceDN, call: func(c *LDAP) (any, []string, error) {
 			users, err := c.FindUsers()
-			if err != nil || len(users) != 1 {
-				return users, nil, err
-			}
-			return users, users[0].Groups, nil
+			return memberOfOf(users, err, soleUser)
 		}},
 		{name: "FindComputerByDN", dn: serverDN, call: func(c *LDAP) (any, []string, error) {
 			cm, err := c.FindComputerByDN(serverDN)
-			if err != nil {
-				return cm, nil, err
-			}
-			return cm, cm.Groups, nil
+			return memberOfOf(cm, err, computerGroups)
 		}},
 		{name: "FindComputerBySAMAccountName", dn: serverDN, call: func(c *LDAP) (any, []string, error) {
 			cm, err := c.FindComputerBySAMAccountName("srv01")
-			if err != nil {
-				return cm, nil, err
-			}
-			return cm, cm.Groups, nil
+			return memberOfOf(cm, err, computerGroups)
 		}},
 		{name: "FindComputers", dn: serverDN, call: func(c *LDAP) (any, []string, error) {
 			computers, err := c.FindComputers()
-			if err != nil || len(computers) != 1 {
-				return computers, nil, err
-			}
-			return computers, computers[0].Groups, nil
+			return memberOfOf(computers, err, soleComputer)
 		}},
 	}
 }
