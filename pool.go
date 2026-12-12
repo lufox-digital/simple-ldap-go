@@ -212,7 +212,11 @@ func (p *ConnectionPool) Get(ctx context.Context) (*ldap.Conn, error) {
 	defer cancel()
 
 	select {
-	case conn := <-p.available:
+	case conn, ok := <-p.available:
+		if !ok {
+			// Close closed the channel while this call waited.
+			return nil, ErrPoolClosed
+		}
 		if conn != nil && p.isConnectionHealthy(conn) {
 			now := time.Now()
 			conn.inUse = true
@@ -395,7 +399,11 @@ func (p *ConnectionPool) GetWithCredentials(ctx context.Context, dn, password st
 	// Try to find an available connection with matching credentials
 	for {
 		select {
-		case conn := <-p.available:
+		case conn, ok := <-p.available:
+			if !ok {
+				// Close closed the channel while this call waited.
+				return nil, ErrPoolClosed
+			}
 			if conn != nil && p.canReuseConnection(conn, creds) {
 				now := time.Now()
 				conn.inUse = true
@@ -502,8 +510,13 @@ func (p *ConnectionPool) canReuseConnection(conn *pooledConnection, creds *Conne
 func (p *ConnectionPool) createConnectionWithCredentials(ctx context.Context, creds *ConnectionCredentials) (*ldap.Conn, error) {
 	// Check if we've reached max connections
 	p.mu.RLock()
+	closed := p.closed
 	currentTotal := len(p.connections)
 	p.mu.RUnlock()
+
+	if closed {
+		return nil, ErrPoolClosed
+	}
 
 	if currentTotal >= p.config.MaxConnections {
 		atomic.AddInt64(&p.stats.PoolMisses, 1)
@@ -586,9 +599,9 @@ func (p *ConnectionPool) createConnectionWithCredentials(ctx context.Context, cr
 	}
 
 	// Track connection
-	p.mu.Lock()
-	p.connections = append(p.connections, pooledConn)
-	p.mu.Unlock()
+	if !p.track(pooledConn) {
+		return nil, ErrPoolClosed
+	}
 
 	atomic.AddInt32(&p.stats.TotalConnections, 1)
 	atomic.AddInt32(&p.stats.ActiveConnections, 1)
@@ -703,8 +716,13 @@ func (p *ConnectionPool) warmPool(ctx context.Context) error {
 func (p *ConnectionPool) createConnection(ctx context.Context) (*ldap.Conn, error) {
 	// Check if we've reached max connections
 	p.mu.RLock()
+	closed := p.closed
 	currentTotal := len(p.connections)
 	p.mu.RUnlock()
+
+	if closed {
+		return nil, ErrPoolClosed
+	}
 
 	if currentTotal >= p.config.MaxConnections {
 		atomic.AddInt64(&p.stats.PoolMisses, 1)
@@ -776,9 +794,9 @@ func (p *ConnectionPool) createConnection(ctx context.Context) (*ldap.Conn, erro
 	}
 
 	// Add to pool
-	p.mu.Lock()
-	p.connections = append(p.connections, pooledConn)
-	p.mu.Unlock()
+	if !p.track(pooledConn) {
+		return nil, ErrPoolClosed
+	}
 
 	// Add to connection map for tracking
 	p.connMapMu.Lock()
@@ -856,6 +874,27 @@ func (p *ConnectionPool) isConnectionHealthy(conn *pooledConnection) bool {
 		conn.isHealthy = false
 		return false
 	}
+}
+
+// track adds a connection the pool has just created to p.connections. When
+// Close ran while the connection was being dialled, it closes the connection
+// instead and returns false: Close has already closed every connection it
+// knew of, so nothing would close this one.
+func (p *ConnectionPool) track(conn *pooledConnection) bool {
+	p.mu.Lock()
+	if !p.closed {
+		p.connections = append(p.connections, conn)
+		p.mu.Unlock()
+		return true
+	}
+	p.mu.Unlock()
+
+	if err := conn.conn.Close(); err != nil {
+		p.logger.Debug("connection_close_error",
+			slog.String("operation", "track"),
+			slog.String("error", err.Error()))
+	}
+	return false
 }
 
 // closeConnection safely closes a pooled connection and updates statistics.
