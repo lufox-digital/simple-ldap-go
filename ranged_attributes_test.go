@@ -542,7 +542,8 @@ func TestFollowAttributeRanges_Misbehaviour(t *testing.T) {
 		want    []string
 		wantErr error
 	}{
-		{name: "no ranged attribute ends retrieval", answer: entry(), want: nil},
+		{name: "no form of the attribute", answer: entry(), wantErr: errAttributeRange},
+		{name: "only another option of the attribute", answer: entry(&ldap.EntryAttribute{Name: "member;binary", Values: []string{"x"}}), wantErr: errAttributeRange},
 		{name: "plain values end retrieval", answer: entry(&ldap.EntryAttribute{Name: "member", Values: []string{"p"}}), want: []string{"p"}},
 		{name: "entry missing", answer: &ldap.SearchResult{}, wantErr: nil},
 		{name: "search error", err: errors.New("boom")},
@@ -667,6 +668,26 @@ func TestFindGroupByDN_RangeErrorIsWrapped(t *testing.T) {
 	assert.Nil(t, group)
 	require.ErrorIs(t, err, errAttributeRange)
 	assert.Contains(t, err.Error(), "group search failed for DN "+bigGroupDN)
+}
+
+// A follow-up answer that carries neither a range nor plain values of the
+// attribute does not say the list is complete. Ending there would hand back
+// the first range as if it were every member.
+func TestFindGroupByDN_FollowUpWithoutTheAttributeFails(t *testing.T) {
+	t.Parallel()
+
+	dir := adDirectory{maxValRange: 10, groups: map[string][]string{bigGroupDN: memberDNs(25)}}
+	server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+		if len(req.attributes) == 1 && req.attributes[0] == "member;range=10-*" {
+			return fakeResult{entries: []fakeEntry{{dn: bigGroupDN}}}
+		}
+		return dir.handle(req)
+	})
+	client := newFakeClient(t, server, nil)
+
+	group, err := client.FindGroupByDN(bigGroupDN)
+	assert.Nil(t, group)
+	require.ErrorIs(t, err, errAttributeRange)
 }
 
 func TestInitialRangeMustStartAtZero(t *testing.T) {

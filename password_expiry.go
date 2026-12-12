@@ -186,7 +186,9 @@ func (l *LDAP) passwordMaxAge(ctx context.Context, policyDN string) (time.Durati
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = conn.Close() }()
+	defer func() {
+		l.logConnectionReleaseError("passwordMaxAge", l.ReleaseConnection(conn))
+	}()
 
 	req := ldap.NewSearchRequest(
 		policyDN,
