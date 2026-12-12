@@ -62,7 +62,9 @@ type Computer struct {
 // error only when AD's userAccountControl is present but malformed;
 // OpenLDAP entries never produce an error. Callers can choose to
 // propagate the error (FindComputerByDN) or skip the entry
-// (FindComputers).
+// (FindComputers). An Active Directory computer in more groups than
+// MaxValRange carries memberOf as ranges; the callers complete the entry with
+// searchWithRanges first.
 func computerFromEntry(entry *ldap.Entry) (Computer, error) {
 	var (
 		enabled        bool
@@ -184,13 +186,13 @@ func (l *LDAP) FindComputerByDNContext(ctx context.Context, dn string) (computer
 		slog.String("filter", filter),
 		slog.String("dn", dn))
 
-	r, err := c.Search(&ldap.SearchRequest{
+	r, err := l.searchWithRanges(ctx, "FindComputerByDN", c, &ldap.SearchRequest{
 		BaseDN:       dn,
 		Scope:        ldap.ScopeBaseObject,
 		DerefAliases: ldap.NeverDerefAliases,
 		Filter:       filter,
 		Attributes:   computerFields,
-	})
+	}, "memberOf")
 	if err != nil {
 		// If LDAP error indicates object not found, return ErrComputerNotFound
 		if ldapErr, ok := err.(*ldap.Error); ok && ldapErr.ResultCode == ldap.LDAPResultNoSuchObject {
@@ -317,13 +319,13 @@ func (l *LDAP) FindComputerBySAMAccountNameContext(ctx context.Context, sAMAccou
 		slog.String("filter", filter),
 		slog.String("base_dn", l.config.BaseDN))
 
-	r, err := c.Search(&ldap.SearchRequest{
+	r, err := l.searchWithRanges(ctx, "FindComputerBySAMAccountName", c, &ldap.SearchRequest{
 		BaseDN:       l.config.BaseDN,
 		Scope:        ldap.ScopeWholeSubtree,
 		DerefAliases: ldap.NeverDerefAliases,
 		Filter:       filter,
 		Attributes:   computerFields,
-	})
+	}, "memberOf")
 	if err != nil {
 		l.logger.Error("computer_search_by_sam_account_failed",
 			slog.String("operation", "FindComputerBySAMAccountName"),
@@ -432,13 +434,13 @@ func (l *LDAP) FindComputersContext(ctx context.Context) (computers []Computer, 
 		slog.String("filter", filter),
 		slog.String("base_dn", l.config.BaseDN))
 
-	r, err := c.Search(&ldap.SearchRequest{
+	r, err := l.searchWithRanges(ctx, "FindComputers", c, &ldap.SearchRequest{
 		BaseDN:       l.config.BaseDN,
 		Scope:        ldap.ScopeWholeSubtree,
 		DerefAliases: ldap.NeverDerefAliases,
 		Filter:       filter,
 		Attributes:   computerFields,
-	})
+	}, "memberOf")
 	if err != nil {
 		l.logger.Error("computer_list_search_failed",
 			slog.String("operation", "FindComputers"),

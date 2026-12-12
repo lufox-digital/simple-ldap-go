@@ -143,6 +143,9 @@ type User struct {
 	Groups []string
 }
 
+// userFromEntry maps an LDAP entry to a User. An Active Directory user in more
+// groups than MaxValRange carries memberOf as ranges; the callers complete the
+// entry with searchWithRanges first.
 func userFromEntry(entry *ldap.Entry) (*User, error) {
 	var enabled bool
 	var err error
@@ -326,6 +329,7 @@ func (l *LDAP) FindUserByDNContext(ctx context.Context, dn string) (user *User, 
 		attributes:  userFields,
 		notFoundErr: ErrUserNotFound,
 		logPrefix:   "user_",
+		ranged:      []string{"memberOf"},
 	}
 
 	r, err := l.findByDNContext(ctx, dn, params)
@@ -487,13 +491,13 @@ func (l *LDAP) FindUserBySAMAccountNameContext(ctx context.Context, sAMAccountNa
 		slog.String("filter", filter),
 		slog.String("base_dn", l.config.BaseDN))
 
-	r, err := c.Search(&ldap.SearchRequest{
+	r, err := l.searchWithRanges(ctx, "FindUserBySAMAccountName", c, &ldap.SearchRequest{
 		BaseDN:       l.config.BaseDN,
 		Scope:        ldap.ScopeWholeSubtree,
 		DerefAliases: ldap.NeverDerefAliases,
 		Filter:       filter,
 		Attributes:   userFields,
-	})
+	}, "memberOf")
 	if err != nil {
 		l.logger.Error("user_search_by_sam_account_failed",
 			slog.String("operation", "FindUserBySAMAccountName"),
@@ -517,13 +521,13 @@ func (l *LDAP) FindUserBySAMAccountNameContext(ctx context.Context, sAMAccountNa
 		// Performance optimization: Use direct string concatenation instead of fmt.Sprintf
 		escapedUID := ldap.EscapeFilter(sAMAccountName)
 		filter = "(&(|(objectClass=inetOrgPerson)(objectClass=person))(uid=" + escapedUID + "))"
-		r, err = c.Search(&ldap.SearchRequest{
+		r, err = l.searchWithRanges(ctx, "FindUserBySAMAccountName", c, &ldap.SearchRequest{
 			BaseDN:       l.config.BaseDN,
 			Scope:        ldap.ScopeWholeSubtree,
 			DerefAliases: ldap.NeverDerefAliases,
 			Filter:       filter,
 			Attributes:   userFields, // shared AD + OpenLDAP attribute list (unknown attrs are ignored by the server)
-		})
+		}, "memberOf")
 		if err != nil {
 			l.logger.Error("user_search_openldap_failed",
 				slog.String("username_masked", maskedUsername),
@@ -785,13 +789,13 @@ func (l *LDAP) FindUserByMailContext(ctx context.Context, mail string) (user *Us
 		slog.String("filter", filter),
 		slog.String("base_dn", l.config.BaseDN))
 
-	r, err := c.Search(&ldap.SearchRequest{
+	r, err := l.searchWithRanges(ctx, "FindUserByMail", c, &ldap.SearchRequest{
 		BaseDN:       l.config.BaseDN,
 		Scope:        ldap.ScopeWholeSubtree,
 		DerefAliases: ldap.NeverDerefAliases,
 		Filter:       filter,
 		Attributes:   userFields, // shared AD + OpenLDAP attribute list
-	})
+	}, "memberOf")
 	if err != nil {
 		l.logger.Error("user_search_by_mail_failed",
 			slog.String("operation", "FindUserByMail"),
@@ -913,13 +917,13 @@ func (l *LDAP) FindUsersContext(ctx context.Context) (users []User, err error) {
 		slog.String("filter", filter),
 		slog.String("base_dn", l.config.BaseDN))
 
-	r, err := c.Search(&ldap.SearchRequest{
+	r, err := l.searchWithRanges(ctx, "FindUsers", c, &ldap.SearchRequest{
 		BaseDN:       l.config.BaseDN,
 		Scope:        ldap.ScopeWholeSubtree,
 		DerefAliases: ldap.NeverDerefAliases,
 		Filter:       filter,
 		Attributes:   userFields, // shared AD + OpenLDAP attribute list
-	})
+	}, "memberOf")
 	if err != nil {
 		l.logger.Error("user_list_search_failed",
 			slog.String("operation", "FindUsers"),

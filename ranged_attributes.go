@@ -96,12 +96,12 @@ func readAttributeRange(entry *ldap.Entry, name string) (attributeRange, error) 
 	return r, nil
 }
 
-// readInitialMemberRange reads the member attribute of an entry returned by
-// the first search for a group, where a range must start at the first value.
-func readInitialMemberRange(entry *ldap.Entry) (attributeRange, error) {
-	r, err := readAttributeRange(entry, "member")
+// readInitialRange reads the attribute name of an entry returned by the first
+// search for it, where a range must start at the first value.
+func readInitialRange(entry *ldap.Entry, name string) (attributeRange, error) {
+	r, err := readAttributeRange(entry, name)
 	if err == nil && r.ranged && r.low != 0 {
-		return attributeRange{}, fmt.Errorf("%w: first member range of %q starts at %d", errAttributeRange, entry.DN, r.low)
+		return attributeRange{}, fmt.Errorf("%w: first %s range of %q starts at %d", errAttributeRange, name, entry.DN, r.low)
 	}
 	return r, err
 }
@@ -198,44 +198,57 @@ func followAttributeRanges(ctx context.Context, search searchFunc, dn, name stri
 	}
 }
 
-// completeGroupMemberRanges completes the member ranges of every entry of a
-// FindGroupByDN result, on the connection c that returned it.
-func (l *LDAP) completeGroupMemberRanges(ctx context.Context, c *ldap.Conn, r *ldap.SearchResult) error {
+// searchWithRanges runs req on c and completes, in every entry it returns,
+// each attribute in ranged that Active Directory split into ranges (see
+// completeRanges). A search error is returned as c.Search returned it, so
+// callers keep telling "no such object" apart from other failures.
+//
+// The follow-up requests run on c: Active Directory keeps the order of the
+// values consistent only across range requests on one connection.
+func (l *LDAP) searchWithRanges(ctx context.Context, operation string, c *ldap.Conn, req *ldap.SearchRequest, ranged ...string) (*ldap.SearchResult, error) {
+	r, err := c.Search(req)
+	if err != nil {
+		return r, err
+	}
 	for _, entry := range r.Entries {
-		if err := l.completeMemberRanges(ctx, "FindGroupByDN", c.Search, entry); err != nil {
-			return err
+		for _, name := range ranged {
+			if err := l.completeRanges(ctx, operation, c.Search, entry, name); err != nil {
+				return nil, err
+			}
 		}
 	}
-	return nil
+	return r, nil
 }
 
-// completeMemberRanges fetches the members Active Directory left out of entry
-// because of MaxValRange, using search, and rewrites the entry so that it
-// carries the complete list as a plain "member" attribute. An entry that
-// already holds the plain attribute is left as it is, without a request.
+// completeRanges fetches the values of the attribute name that Active
+// Directory left out of entry because of MaxValRange, using search, and
+// rewrites the entry so that it carries the complete list as a plain
+// attribute. An entry that already holds the plain attribute is left as it
+// is, without a request.
 //
 // search must run on the connection that returned entry: Active Directory
 // keeps the order of the values consistent only across range requests on
 // one connection. operation names the caller in the error log.
-func (l *LDAP) completeMemberRanges(ctx context.Context, operation string, search searchFunc, entry *ldap.Entry) (err error) {
+func (l *LDAP) completeRanges(ctx context.Context, operation string, search searchFunc, entry *ldap.Entry, name string) (err error) {
 	defer func() {
 		if err != nil {
-			l.logger.Error("group_members_range_failed",
+			l.logger.Error("attribute_range_failed",
 				slog.String("operation", operation),
 				slog.String("dn", entry.DN),
+				slog.String("attribute", name),
 				slog.String("error", err.Error()))
 		}
 	}()
 
-	r, err := readInitialMemberRange(entry)
+	r, err := readInitialRange(entry, name)
 	if err != nil || !r.ranged {
 		return err
 	}
 
-	members := r.values
+	values := r.values
 	if r.more {
-		err = followAttributeRanges(ctx, search, entry.DN, "member", r.next, func(values []string) bool {
-			members = append(members, values...)
+		err = followAttributeRanges(ctx, search, entry.DN, name, r.next, func(chunk []string) bool {
+			values = append(values, chunk...)
 			return true
 		})
 		if err != nil {
@@ -246,13 +259,13 @@ func (l *LDAP) completeMemberRanges(ctx context.Context, operation string, searc
 	attributes := make([]*ldap.EntryAttribute, 0, len(entry.Attributes))
 	for _, attr := range entry.Attributes {
 		base, options, hasOptions := strings.Cut(attr.Name, ";")
-		if strings.EqualFold(base, "member") {
+		if strings.EqualFold(base, name) {
 			if _, ranged := rangeOption(options); ranged || !hasOptions {
 				continue
 			}
 		}
 		attributes = append(attributes, attr)
 	}
-	entry.Attributes = append(attributes, ldap.NewEntryAttribute("member", members))
+	entry.Attributes = append(attributes, ldap.NewEntryAttribute(name, values))
 	return nil
 }
