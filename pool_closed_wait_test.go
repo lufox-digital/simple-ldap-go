@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,9 +49,29 @@ type getResult struct {
 	elapsed time.Duration
 }
 
-// closeWhileWaiting runs get in a goroutine, closes the pool once get is
-// waiting, and returns what get returned and how long it took after Close.
-func closeWhileWaiting(t *testing.T, pool *ConnectionPool, get func() error) getResult {
+// waitBlockedIn waits until some goroutine is blocked in a select inside the
+// function named fn, which places it after that function's entry check.
+func waitBlockedIn(t *testing.T, fn string) {
+	t.Helper()
+
+	buf := make([]byte, 1<<20)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		stacks := string(buf[:runtime.Stack(buf, true)])
+		for g := range strings.SplitSeq(stacks, "\n\n") {
+			if strings.Contains(g, "[select") && strings.Contains(g, fn+"(") {
+				return
+			}
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("no goroutine blocked in %s within 5s", fn)
+}
+
+// closeWhileWaiting runs get in a goroutine, closes the pool once get waits in
+// the function named waitsIn, and returns what get returned and how long it
+// took after Close.
+func closeWhileWaiting(t *testing.T, pool *ConnectionPool, waitsIn string, get func() error) getResult {
 	t.Helper()
 
 	results := make(chan getResult, 1)
@@ -60,8 +82,8 @@ func closeWhileWaiting(t *testing.T, pool *ConnectionPool, get func() error) get
 		results <- getResult{err: err, elapsed: time.Since(closedAt)}
 	}()
 
-	// Let get reach its wait for a free connection.
-	time.Sleep(100 * time.Millisecond)
+	// Close only once get waits for a free connection, past its entry check.
+	waitBlockedIn(t, waitsIn)
 	closed <- time.Now()
 	require.NoError(t, pool.Close())
 
@@ -79,7 +101,7 @@ func closeWhileWaiting(t *testing.T, pool *ConnectionPool, get func() error) get
 func TestPool_GetWaitingDuringCloseCreatesNoConnection(t *testing.T) {
 	pool, server := exhaustedPool(t, 5*time.Second)
 
-	r := closeWhileWaiting(t, pool, func() error {
+	r := closeWhileWaiting(t, pool, "(*ConnectionPool).Get", func() error {
 		conn, err := pool.Get(context.Background())
 		if conn != nil {
 			_ = conn.Close()
@@ -98,7 +120,7 @@ func TestPool_GetWaitingDuringCloseCreatesNoConnection(t *testing.T) {
 func TestPool_GetWithCredentialsWaitingDuringCloseReturnsPromptly(t *testing.T) {
 	pool, server := exhaustedPool(t, 3*time.Second)
 
-	r := closeWhileWaiting(t, pool, func() error {
+	r := closeWhileWaiting(t, pool, "(*ConnectionPool).GetWithCredentials", func() error {
 		conn, err := pool.GetWithCredentials(context.Background(), "CN=alice,DC=example,DC=com", "pw")
 		if conn != nil {
 			_ = conn.Close()
