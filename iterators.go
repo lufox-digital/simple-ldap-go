@@ -191,7 +191,7 @@ func yieldGroupMembers(ctx context.Context, search searchFunc, entry *ldap.Entry
 		return true
 	}
 
-	members, err := readAttributeRange(entry, "member")
+	members, err := readInitialMemberRange(entry)
 	if err != nil {
 		yield("", err)
 		return false

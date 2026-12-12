@@ -501,6 +501,8 @@ func TestReadAttributeRange(t *testing.T) {
 			attrs: []*ldap.EntryAttribute{{Name: "member;binary", Values: []string{"x"}}},
 			want:  attributeRange{},
 		},
+		{name: "fewer values than the range names", attrs: []*ldap.EntryAttribute{{Name: "member;range=0-9", Values: []string{"a"}}}, wantErr: true},
+		{name: "more values than the range names", attrs: []*ldap.EntryAttribute{{Name: "member;range=0-0", Values: []string{"a", "b"}}}, wantErr: true},
 		{name: "no upper bound", attrs: []*ldap.EntryAttribute{{Name: "member;range=0"}}, wantErr: true},
 		{name: "bad lower bound", attrs: []*ldap.EntryAttribute{{Name: "member;range=x-*"}}, wantErr: true},
 		{name: "negative lower bound", attrs: []*ldap.EntryAttribute{{Name: "member;range=-1-*"}}, wantErr: true},
@@ -665,4 +667,35 @@ func TestFindGroupByDN_RangeErrorIsWrapped(t *testing.T) {
 	assert.Nil(t, group)
 	require.ErrorIs(t, err, errAttributeRange)
 	assert.Contains(t, err.Error(), "group search failed for DN "+bigGroupDN)
+}
+
+func TestInitialMemberRangeMustStartAtZero(t *testing.T) {
+	t.Parallel()
+
+	_, err := readInitialMemberRange(&ldap.Entry{DN: "CN=g", Attributes: []*ldap.EntryAttribute{
+		{Name: "member;range=2-*", Values: []string{"c"}},
+	}})
+	require.ErrorIs(t, err, errAttributeRange)
+
+	r, err := readInitialMemberRange(&ldap.Entry{DN: "CN=g", Attributes: []*ldap.EntryAttribute{
+		{Name: "member", Values: []string{"a"}},
+	}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a"}, r.values)
+
+	server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+		return fakeResult{entries: []fakeEntry{{dn: bigGroupDN, attrs: []fakeAttr{
+			{name: "member;range=2-*", values: []string{"c"}},
+		}}}}
+	})
+	client := newFakeClient(t, server, nil)
+
+	_, err = client.FindGroupByDN(bigGroupDN)
+	require.ErrorIs(t, err, errAttributeRange)
+
+	var iterErr error
+	for _, err := range client.GroupMembersIter(context.Background(), bigGroupDN) {
+		iterErr = err
+	}
+	require.ErrorIs(t, iterErr, errAttributeRange)
 }

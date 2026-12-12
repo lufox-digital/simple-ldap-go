@@ -78,6 +78,12 @@ func readAttributeRange(entry *ldap.Entry, name string) (attributeRange, error) 
 			return attributeRange{}, fmt.Errorf("%w: %s on %q: %w", errAttributeRange, attr.Name, entry.DN, err)
 		}
 
+		if !final && len(attr.Values) != high-low+1 {
+			// The bounds name the first and the last value returned, so a
+			// different count would leave a gap or an overlap.
+			return attributeRange{}, fmt.Errorf("%w: %s on %q holds %d values", errAttributeRange, attr.Name, entry.DN, len(attr.Values))
+		}
+
 		r.ranged = true
 		r.low = low
 		r.values = append(r.values, attr.Values...)
@@ -88,6 +94,16 @@ func readAttributeRange(entry *ldap.Entry, name string) (attributeRange, error) 
 	}
 
 	return r, nil
+}
+
+// readInitialMemberRange reads the member attribute of an entry returned by
+// the first search for a group, where a range must start at the first value.
+func readInitialMemberRange(entry *ldap.Entry) (attributeRange, error) {
+	r, err := readAttributeRange(entry, "member")
+	if err == nil && r.ranged && r.low != 0 {
+		return attributeRange{}, fmt.Errorf("%w: first member range of %q starts at %d", errAttributeRange, entry.DN, r.low)
+	}
+	return r, err
 }
 
 // rangeOption returns the "<low>-<high>" part of a "range=" option among the
@@ -211,7 +227,7 @@ func (l *LDAP) completeMemberRanges(ctx context.Context, operation string, searc
 		}
 	}()
 
-	r, err := readAttributeRange(entry, "member")
+	r, err := readInitialMemberRange(entry)
 	if err != nil || !r.ranged {
 		return err
 	}
