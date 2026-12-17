@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -274,4 +275,55 @@ func (l *LDAP) completeRanges(ctx context.Context, operation string, search sear
 	}
 	entry.Attributes = append(attributes, ldap.NewEntryAttribute(name, values))
 	return nil
+}
+
+// completeEntryRanges completes, with completeRanges, every attribute that
+// Active Directory returned in ranges in entry, for the generic searches that
+// do not know in advance which attributes a server ranges.
+//
+// An attribute that req itself requests with a range option is left as the
+// server returned it: such a caller reads the ranges on its own, and its first
+// range need not start at 0. A types-only search carries no values to
+// complete.
+func (l *LDAP) completeEntryRanges(ctx context.Context, operation string, search searchFunc, req *ldap.SearchRequest, entry *ldap.Entry) error {
+	if req.TypesOnly {
+		return nil
+	}
+
+	// Collect the names first: completeRanges rewrites entry.Attributes.
+	var names []string
+	for _, attr := range entry.Attributes {
+		name, options, hasOptions := strings.Cut(attr.Name, ";")
+		if !hasOptions {
+			continue
+		}
+		if _, ranged := rangeOption(options); !ranged || requestsRange(req, name) {
+			continue
+		}
+		if !slices.ContainsFunc(names, func(n string) bool { return strings.EqualFold(n, name) }) {
+			names = append(names, name)
+		}
+	}
+
+	for _, name := range names {
+		if err := l.completeRanges(ctx, operation, search, entry, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// requestsRange reports whether req asks for the attribute name with a range
+// option.
+func requestsRange(req *ldap.SearchRequest, name string) bool {
+	for _, requested := range req.Attributes {
+		base, options, hasOptions := strings.Cut(requested, ";")
+		if !hasOptions || !strings.EqualFold(base, name) {
+			continue
+		}
+		if _, ranged := rangeOption(options); ranged {
+			return true
+		}
+	}
+	return false
 }

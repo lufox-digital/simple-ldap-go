@@ -1,0 +1,312 @@
+package ldap
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-ldap/ldap/v3"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// The tests below cover SearchIter, SearchPagedIter and GroupMembersIter
+// against the fake server of ranged_attributes_test.go: a search that is on
+// the wire must end with the caller's context, and an Active Directory
+// attribute range must come back complete or as an error, never cut.
+
+// drainEntries collects what an entry iterator yields until it ends.
+func drainEntries(seq func(func(*ldap.Entry, error) bool)) ([]*ldap.Entry, error) {
+	var entries []*ldap.Entry
+	var lastErr error
+	for entry, err := range seq {
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	return entries, lastErr
+}
+
+func subtreeRequest(attributes ...string) *ldap.SearchRequest {
+	return ldap.NewSearchRequest(
+		"DC=example,DC=com",
+		ldap.ScopeWholeSubtree,
+		ldap.NeverDerefAliases, 0, 0, false,
+		"(objectClass=*)",
+		attributes,
+		nil,
+	)
+}
+
+func baseRequest(dn string, attributes ...string) *ldap.SearchRequest {
+	return ldap.NewSearchRequest(
+		dn,
+		ldap.ScopeBaseObject,
+		ldap.NeverDerefAliases, 0, 0, false,
+		"(objectClass=*)",
+		attributes,
+		nil,
+	)
+}
+
+// assertIteratorObeysDeadline runs iterate with a context that expires after
+// 200ms against a server that never answers.
+func assertIteratorObeysDeadline(t *testing.T, name string, iterate func(ctx context.Context, client *LDAP) error) {
+	t.Helper()
+
+	client := silentClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { done <- iterate(ctx, client) }()
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Less(t, time.Since(start), 3*time.Second,
+			"the search should end near its 200ms deadline, not when the server closes")
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s ignored its context deadline: the call was still blocked 5s after the 200ms context expired", name)
+	}
+}
+
+func TestSearchIter_DeadlineBoundsTheSearch(t *testing.T) {
+	t.Parallel()
+
+	assertIteratorObeysDeadline(t, "SearchIter", func(ctx context.Context, client *LDAP) error {
+		_, err := drainEntries(client.SearchIter(ctx, subtreeRequest("cn")))
+		return err
+	})
+}
+
+func TestSearchPagedIter_DeadlineBoundsTheSearch(t *testing.T) {
+	t.Parallel()
+
+	assertIteratorObeysDeadline(t, "SearchPagedIter", func(ctx context.Context, client *LDAP) error {
+		_, err := drainEntries(client.SearchPagedIter(ctx, subtreeRequest("cn"), 10))
+		return err
+	})
+}
+
+func TestGroupMembersIter_DeadlineBoundsTheSearch(t *testing.T) {
+	t.Parallel()
+
+	assertIteratorObeysDeadline(t, "GroupMembersIter", func(ctx context.Context, client *LDAP) error {
+		var lastErr error
+		for _, err := range client.GroupMembersIter(ctx, bigGroupDN) {
+			if err != nil {
+				lastErr = err
+			}
+		}
+		return lastErr
+	})
+}
+
+// rangedEntries is a directory of three groups; the second one holds more
+// members than maxValRange, so it comes back as "member;range=0-9".
+func rangedEntries() rangingDirectory {
+	return rangingDirectory{
+		maxValRange: 10,
+		entries: map[string]map[string][]string{
+			"CN=a,OU=Groups,DC=example,DC=com": {"cn": {"a"}, "member": memberDNs(3)},
+			bigGroupDN:                         {"cn": {"big"}, "member": memberDNs(25)},
+			"CN=c,OU=Groups,DC=example,DC=com": {"cn": {"c"}, "member": memberDNs(2)},
+		},
+	}
+}
+
+// assertCompleteMembers checks that every entry carries its whole member list
+// under the plain name and no ranged attribute is left.
+func assertCompleteMembers(t *testing.T, dir rangingDirectory, entries []*ldap.Entry) {
+	t.Helper()
+	require.Len(t, entries, len(dir.entries))
+	for _, entry := range entries {
+		assert.Equal(t, dir.entries[entry.DN]["member"], entry.GetAttributeValues("member"), entry.DN)
+		for _, attr := range entry.Attributes {
+			assert.NotContains(t, attr.Name, ";range=", "a ranged attribute was returned for %s", entry.DN)
+		}
+	}
+}
+
+func TestSearchIter_CompletesADRanges(t *testing.T) {
+	t.Parallel()
+
+	dir := rangedEntries()
+	server := newFakeLDAPServer(t, dir.handle)
+	client := newFakeClient(t, server, &PoolConfig{MaxConnections: 1, MinConnections: 1})
+
+	entries, err := drainEntries(client.SearchIter(context.Background(), subtreeRequest("cn", "member")))
+	require.NoError(t, err)
+	assertCompleteMembers(t, dir, entries)
+	assert.Equal(t, []string{"member;range=10-*", "member;range=20-*"}, followUpAttributes(server),
+		"only the ranged group needs follow-ups")
+}
+
+func TestSearchPagedIter_CompletesADRanges(t *testing.T) {
+	t.Parallel()
+
+	dir := rangedEntries()
+	p := &pagedDirectory{dir: dir, maxPageSize: 2}
+	server := newFakeLDAPServer(t, p.handle)
+	client := newFakeClient(t, server, &PoolConfig{MaxConnections: 1, MinConnections: 1})
+
+	entries, err := drainEntries(client.SearchPagedIter(context.Background(), subtreeRequest("cn", "member"), 2))
+	require.NoError(t, err)
+	assertCompleteMembers(t, dir, entries)
+	assert.Equal(t, []string{"member;range=10-*", "member;range=20-*"}, followUpAttributes(server))
+}
+
+// followUpAttributes lists the attribute of every base-object search with one
+// ranged attribute, the shape of a range follow-up.
+func followUpAttributes(server *fakeLDAPServer) []string {
+	var out []string
+	for _, s := range server.recorded() {
+		if s.scope == int64(ldap.ScopeBaseObject) && len(s.attributes) == 1 && strings.Contains(s.attributes[0], ";range=") {
+			out = append(out, s.attributes[0])
+		}
+	}
+	return out
+}
+
+// A failed follow-up must not yield the entry with the values read so far.
+func TestSearchIter_RangeErrorIsYielded(t *testing.T) {
+	t.Parallel()
+
+	dir := rangedEntries()
+	server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+		if len(req.attributes) == 1 && req.attributes[0] == "member;range=10-*" {
+			return fakeResult{resultCode: ldap.LDAPResultBusy}
+		}
+		return dir.handle(req)
+	})
+	client := newFakeClient(t, server, nil)
+
+	entries, err := drainEntries(client.SearchIter(context.Background(), subtreeRequest("cn", "member")))
+	require.Error(t, err)
+	assert.True(t, ldap.IsErrorWithCode(err, ldap.LDAPResultBusy), "want the follow-up's error, got %v", err)
+	for _, entry := range entries {
+		assert.NotEqual(t, bigGroupDN, entry.DN, "the entry with the cut member list must not be yielded")
+	}
+}
+
+func TestSearchPagedIter_RangeErrorAbandonsTheSearch(t *testing.T) {
+	t.Parallel()
+
+	p := &pagedDirectory{dir: rangedEntries(), maxPageSize: 2}
+	server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+		if len(req.attributes) == 1 && req.attributes[0] == "member;range=10-*" {
+			return fakeResult{resultCode: ldap.LDAPResultBusy}
+		}
+		return p.handle(req)
+	})
+	client := newFakeClient(t, server, nil)
+
+	entries, err := drainEntries(client.SearchPagedIter(context.Background(), subtreeRequest("cn", "member"), 2))
+	require.Error(t, err)
+	for _, entry := range entries {
+		assert.NotEqual(t, bigGroupDN, entry.DN, "the entry with the cut member list must not be yielded")
+	}
+
+	last := server.recorded()[len(server.recorded())-1]
+	require.NotNil(t, last.paging, "the paged search is abandoned with a request for zero entries")
+	assert.Equal(t, uint32(0), last.paging.PagingSize)
+	assert.Equal(t, "2", string(last.paging.Cookie))
+}
+
+// A caller that asks for a range itself reads ranges on its own: the iterator
+// passes the answer through without a follow-up.
+func TestSearchIter_RequestedRangeIsLeftAlone(t *testing.T) {
+	t.Parallel()
+
+	dir := rangedEntries()
+	server := newFakeLDAPServer(t, dir.handle)
+	client := newFakeClient(t, server, nil)
+
+	entries, err := drainEntries(client.SearchIter(context.Background(), baseRequest(bigGroupDN, "member;range=10-*")))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Len(t, entries[0].Attributes, 1)
+	assert.Equal(t, "member;range=10-19", entries[0].Attributes[0].Name)
+	assert.Len(t, server.recorded(), 1, "no follow-up for a range the caller asked for")
+}
+
+// A types-only search returns names without values; the iterator does not
+// try to complete a range it holds no values of.
+func TestSearchIter_TypesOnlyIsLeftAlone(t *testing.T) {
+	t.Parallel()
+
+	server := newFakeLDAPServer(t, func(fakeSearch) fakeResult {
+		return fakeResult{entries: []fakeEntry{{dn: bigGroupDN, attrs: []fakeAttr{{name: "member;range=0-9"}}}}}
+	})
+	client := newFakeClient(t, server, nil)
+
+	req := baseRequest(bigGroupDN, "member")
+	req.TypesOnly = true
+	entries, err := drainEntries(client.SearchIter(context.Background(), req))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "member;range=0-9", entries[0].Attributes[0].Name)
+	assert.Len(t, server.recorded(), 1)
+}
+
+// Cancelling between two pages tells the server to drop the search, as the
+// list finders do.
+func TestSearchPagedIter_CancelSendsAbandon(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := &pagedDirectory{dir: rangedEntries(), maxPageSize: 2}
+	server := newFakeLDAPServer(t, p.handle)
+	client := newFakeClient(t, server, nil)
+
+	var got []string
+	var lastErr error
+	for entry, err := range client.SearchPagedIter(ctx, subtreeRequest("cn"), 2) {
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		got = append(got, entry.DN)
+		if len(got) == 2 {
+			cancel() // the first page is read, the second not yet requested
+		}
+	}
+	require.ErrorIs(t, lastErr, context.Canceled)
+	assert.Len(t, got, 2)
+
+	var pages []string
+	for _, s := range server.recorded() {
+		if s.paging == nil {
+			continue
+		}
+		kind := "page"
+		if s.paging.PagingSize == 0 {
+			kind = "abandon"
+		}
+		pages = append(pages, string(s.paging.Cookie)+"/"+kind)
+	}
+	assert.Equal(t, []string{"/page", "2/abandon"}, pages)
+}
+
+// SearchIter honours EnforceSizeLimit as Conn.Search does: more entries than
+// SizeLimit end the iteration with ErrSizeLimitExceeded.
+func TestSearchIter_EnforceSizeLimit(t *testing.T) {
+	t.Parallel()
+
+	server := newFakeLDAPServer(t, rangedEntries().handle)
+	client := newFakeClient(t, server, nil)
+
+	req := subtreeRequest("cn")
+	req.SizeLimit = 2
+	req.EnforceSizeLimit = true
+	_, err := drainEntries(client.SearchIter(context.Background(), req))
+	require.True(t, errors.Is(err, ldap.ErrSizeLimitExceeded), "want ErrSizeLimitExceeded, got %v", err)
+}

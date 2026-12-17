@@ -21,10 +21,17 @@ type searchOutcome struct {
 // collectSearchResponse reads all entries, referrals and controls of response.
 // A referral carries no entry, so the nil entries SearchAsync yields for a
 // referral are skipped rather than appended.
-func collectSearchResponse(response ldap.Response) searchOutcome {
+//
+// With req.EnforceSizeLimit, an entry beyond req.SizeLimit ends the reading
+// with ldap.ErrSizeLimitExceeded, as Conn.Search does for a server that
+// ignores the limit.
+func collectSearchResponse(response ldap.Response, req *ldap.SearchRequest) searchOutcome {
 	result := &ldap.SearchResult{}
 	for response.Next() {
 		if entry := response.Entry(); entry != nil {
+			if req.EnforceSizeLimit && req.SizeLimit > 0 && len(result.Entries) >= req.SizeLimit {
+				return searchOutcome{result, ldap.ErrSizeLimitExceeded}
+			}
 			result.Entries = append(result.Entries, entry)
 		}
 		if referral := response.Referral(); referral != "" {
@@ -95,7 +102,8 @@ func boundedSearch(ctx context.Context, c *ldap.Conn) searchFunc {
 // It is used by the DN searches (FindUserByDN, FindGroupByDN), the object
 // searches (FindComputerByDN, FindUserBySAMAccountName,
 // FindComputerBySAMAccountName, FindUserByMail) and the list searches
-// (FindGroups, FindUsers, FindComputers). searchWithRanges and
+// (FindGroups, FindUsers, FindComputers), and by the iterators SearchIter,
+// SearchPagedIter and GroupMembersIter. searchWithRanges and
 // searchPagedWithRanges take it too, so the Active Directory range follow-ups
 // are bounded by the caller's context. The paged-search abandon request keeps
 // its own abandonTimeout bound: searchBounded shares searchWithContext so it
@@ -119,7 +127,7 @@ func searchWithContext(ctx context.Context, c *ldap.Conn, req *ldap.SearchReques
 	response := c.SearchAsync(searchCtx, req, 0)
 	done := make(chan searchOutcome, 1)
 	go func() {
-		done <- collectSearchResponse(response)
+		done <- collectSearchResponse(response, req)
 	}()
 
 	select {
