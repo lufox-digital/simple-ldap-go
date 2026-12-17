@@ -186,18 +186,7 @@ func (s *fakeLDAPServer) serveConn(conn net.Conn, id int) {
 			if handle == nil {
 				continue // no response, as before modify support
 			}
-			req := fakeModify{}
-			req.dn, _ = op.Children[0].Value.(string)
-			for _, change := range op.Children[1].Children {
-				c := fakeChange{}
-				c.operation, _ = change.Children[0].Value.(int64)
-				c.attribute, _ = change.Children[1].Children[0].Value.(string)
-				for _, v := range change.Children[1].Children[1].Children {
-					value, _ := v.Value.(string)
-					c.values = append(c.values, value)
-				}
-				req.changes = append(req.changes, c)
-			}
+			req := parseFakeModify(op)
 			s.mu.Lock()
 			s.modifies = append(s.modifies, req)
 			s.mu.Unlock()
@@ -206,6 +195,23 @@ func (s *fakeLDAPServer) serveConn(conn net.Conn, id int) {
 			// Abandon and anything else: no response.
 		}
 	}
+}
+
+// parseFakeModify reads the DN and the changes of a ModifyRequest.
+func parseFakeModify(op *ber.Packet) fakeModify {
+	req := fakeModify{}
+	req.dn, _ = op.Children[0].Value.(string)
+	for _, change := range op.Children[1].Children {
+		c := fakeChange{}
+		c.operation, _ = change.Children[0].Value.(int64)
+		c.attribute, _ = change.Children[1].Children[0].Value.(string)
+		for _, v := range change.Children[1].Children[1].Children {
+			value, _ := v.Value.(string)
+			c.values = append(c.values, value)
+		}
+		req.changes = append(req.changes, c)
+	}
+	return req
 }
 
 // pagingControlOf returns the paging control of an LDAP request packet, or

@@ -74,6 +74,9 @@ const (
 	ppolicySubentry      = "pwdPolicySubentry"
 )
 
+// anyObject is the filter of the base searches below.
+const anyObject = "(objectClass=*)"
+
 // ppolicyPermanentLock is the pwdAccountLockedTime value that slapo-ppolicy
 // documents as a lock that lasts until an administrator removes it.
 const ppolicyPermanentLock = "000001010000Z"
@@ -109,14 +112,14 @@ func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockS
 	search := boundedSearch(ctx, c)
 
 	if l.config.IsActiveDirectory {
-		entry, err := l.readLockEntry(search, dn, "(objectClass=*)", adComputedAccountControl, "lockoutTime")
+		entry, err := l.readLockEntry(search, dn, anyObject, adComputedAccountControl, "lockoutTime")
 		if err != nil {
 			return AccountLockState{}, err
 		}
 		return activeDirectoryLockState(entry), nil
 	}
 
-	entry, err := l.readLockEntry(search, dn, "(objectClass=*)", ppolicyLockedTime, ppolicyTmpLockoutEnd, ppolicySubentry)
+	entry, err := l.readLockEntry(search, dn, anyObject, ppolicyLockedTime, ppolicyTmpLockoutEnd, ppolicySubentry)
 	if err != nil {
 		return AccountLockState{}, err
 	}
@@ -206,7 +209,7 @@ type lockoutPolicy struct {
 func readLockoutPolicy(search searchFunc, policyDN string) (*lockoutPolicy, error) {
 	res, err := search(ldap.NewSearchRequest(
 		policyDN, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
-		"(objectClass=*)", []string{"pwdAttribute", "pwdLockout", "pwdLockoutDuration"}, nil,
+		anyObject, []string{"pwdAttribute", "pwdLockout", "pwdLockoutDuration"}, nil,
 	))
 	if err != nil {
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
