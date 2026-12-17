@@ -56,7 +56,7 @@ func TestUnlockUser_NonActiveDirectory(t *testing.T) {
 		}},
 		{name: "server without ppolicy", code: ldap.LDAPResultUndefinedAttributeType, check: func(t *testing.T, err error) {
 			require.ErrorIs(t, err, ErrUnlockNotSupported)
-			require.ErrorIs(t, err, ErrUnlockRequiresActiveDirectory)
+			assert.Same(t, ErrUnlockRequiresActiveDirectory, err, "returned bare, so a comparison with == still matches")
 		}},
 		{name: "refused", code: ldap.LDAPResultInsufficientAccessRights, check: func(t *testing.T, err error) {
 			require.Error(t, err)

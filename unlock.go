@@ -89,7 +89,9 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, dn string) error {
 		// The account holds no lock: there is nothing to remove.
 		return nil
 	case ldap.IsErrorWithCode(err, ldap.LDAPResultUndefinedAttributeType):
-		return fmt.Errorf("unlock %s: %w", dn, ErrUnlockNotSupported)
+		// Returned bare, as the old early return was, so callers that
+		// compare with == keep working.
+		return ErrUnlockNotSupported
 	default:
 		return WrapLDAPError("UnlockUser", l.config.Server, err)
 	}
