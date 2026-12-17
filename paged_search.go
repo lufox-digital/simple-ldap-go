@@ -27,8 +27,8 @@ func (l *LDAP) searchPageSize() uint32 {
 	return defaultSearchPageSize
 }
 
-// searchPagedWithRanges runs req on c as a paged search (RFC 2696) and
-// follows the server's cookie until the last page. In every entry it
+// searchPagedWithRanges runs req through search as a paged search (RFC 2696)
+// and follows the server's cookie until the last page. In every entry it
 // completes each attribute in ranged that Active Directory split into ranges
 // (see completeRanges), on c, before it requests the next page.
 //
@@ -42,36 +42,23 @@ func (l *LDAP) searchPageSize() uint32 {
 // paged search is abandoned with a request for zero entries that carries the
 // last cookie, so the server can release it. The call waits at most
 // abandonTimeout for that request's answer.
-func (l *LDAP) searchPagedWithRanges(ctx context.Context, operation string, c *ldap.Conn, req *ldap.SearchRequest, ranged ...string) (*ldap.SearchResult, error) {
+func (l *LDAP) searchPagedWithRanges(ctx context.Context, operation string, c *ldap.Conn, search searchFunc, req *ldap.SearchRequest, ranged ...string) (*ldap.SearchResult, error) {
 	paging := ldap.NewControlPaging(l.searchPageSize())
 	req.Controls = append(req.Controls, paging)
 	abandon := func(req *ldap.SearchRequest) (*ldap.SearchResult, error) {
 		return searchBounded(c, req, abandonTimeout)
 	}
-	return l.searchPages(ctx, operation, c.Search, abandon, req, paging, ranged)
+	return l.searchPages(ctx, operation, search, abandon, req, paging, ranged)
 }
 
 // searchBounded runs req on c and gives up after timeout, returning the
 // context's error; the connection stays usable, and a late answer is
-// discarded. Conn.SearchAsync selects on its context while it waits
-// (go-ldap v3.4.15, response.go), which Conn.Search does not.
+// discarded. It is searchWithContext with a timeout, so it keeps entries,
+// referrals and controls, and reports a closing connection as an error.
 func searchBounded(c *ldap.Conn, req *ldap.SearchRequest, timeout time.Duration) (*ldap.SearchResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-
-	response := c.SearchAsync(ctx, req, 0)
-	result := &ldap.SearchResult{}
-	for response.Next() {
-		result.Entries = append(result.Entries, response.Entry())
-	}
-	if err := response.Err(); err != nil {
-		return nil, err
-	}
-	// SearchAsync ends without an error when its context ends.
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return result, nil
+	return searchWithContext(ctx, c, req)
 }
 
 // searchPages runs the paged search req, whose controls hold paging, through
@@ -81,8 +68,13 @@ func (l *LDAP) searchPages(ctx context.Context, operation string, search, abando
 	for {
 		page, err := search(req)
 		if err != nil {
-			// The server ended the search with this answer, so there is
-			// nothing left to abandon.
+			// If the context ended while this page was on the wire, a page
+			// with its cookie may still have arrived: abandon it as between
+			// two pages. Otherwise the server ended the search with this
+			// answer, so there is nothing left to abandon.
+			if ctx.Err() != nil && page != nil {
+				l.abandonPagedSearch(operation, abandon, req, paging, pagingCookie(page))
+			}
 			return nil, err
 		}
 		cookie := pagingCookie(page)

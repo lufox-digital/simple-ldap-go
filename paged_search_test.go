@@ -350,12 +350,12 @@ func TestPagedList_TotalLimitStaysAnError(t *testing.T) {
 // error and tells the server to drop the search: a request for zero entries
 // that carries the cookie of the page that was not read.
 func TestPagedList_CancelSendsAbandon(t *testing.T) {
-	t.Parallel()
+	old := searchResponseGrace
+	searchResponseGrace = 2 * time.Second
+	t.Cleanup(func() { searchResponseGrace = old })
 
 	for _, f := range finderCases() {
 		t.Run(f.name, func(t *testing.T) {
-			t.Parallel()
-
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(cancel)
 
@@ -374,6 +374,40 @@ func TestPagedList_CancelSendsAbandon(t *testing.T) {
 			assert.Equal(t, uint32(0), searches[1].paging.PagingSize)
 			assert.Equal(t, "10", string(searches[1].paging.Cookie))
 			assert.Equal(t, searches[0].conn, searches[1].conn)
+		})
+	}
+}
+
+// A page slower than searchResponseGrace is not read: the call returns the
+// context error near the deadline and no abandon request is sent, so the
+// server's paged cursor stays open. This is the documented trade-off.
+func TestPagedList_CancelWithSlowPageSendsNoAbandon(t *testing.T) {
+	old := searchResponseGrace
+	searchResponseGrace = 100 * time.Millisecond
+	t.Cleanup(func() { searchResponseGrace = old })
+
+	for _, f := range finderCases() {
+		t.Run(f.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+
+			p := &pagedDirectory{dir: f.directory(25, 100), maxPageSize: 10}
+			p.onPage = func(fakeSearch) {
+				cancel()
+				time.Sleep(400 * time.Millisecond)
+			}
+			server := newFakeLDAPServer(t, p.handle)
+			client := newPagedClient(t, server, 10)
+
+			start := time.Now()
+			_, err := f.list(ctx, client)
+			require.ErrorIs(t, err, context.Canceled)
+			assert.Less(t, time.Since(start), 2*time.Second,
+				"the call should end near the cancellation, not wait for the slow page")
+
+			searches := server.recorded()
+			require.Len(t, searches, 1, "no abandon request when the page misses the grace period")
+			assert.Equal(t, uint32(10), searches[0].paging.PagingSize)
 		})
 	}
 }

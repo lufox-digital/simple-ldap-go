@@ -46,6 +46,7 @@ type fakeSearch struct {
 // fakeResult is the fake server's answer to one search.
 type fakeResult struct {
 	entries    []fakeEntry
+	referrals  []string
 	resultCode int64
 	paging     *ldap.ControlPaging // sent with SearchResultDone when not nil
 }
@@ -146,10 +147,7 @@ func (s *fakeLDAPServer) serveConn(conn net.Conn, id int) {
 			s.mu.Unlock()
 
 			result := s.handle(req)
-			for _, e := range result.entries {
-				s.write(conn, messageID, ldap.ApplicationSearchResultEntry, &e, 0)
-			}
-			s.writeDone(conn, messageID, result)
+			s.writeResult(conn, messageID, result)
 		default:
 			// Abandon and anything else: no response.
 		}
@@ -170,6 +168,28 @@ func pagingControlOf(packet *ber.Packet) *ldap.ControlPaging {
 		}
 	}
 	return nil
+}
+
+// writeResult writes a search's entries, referrals and done message.
+func (s *fakeLDAPServer) writeResult(conn net.Conn, messageID int64, result fakeResult) {
+	for _, e := range result.entries {
+		s.write(conn, messageID, ldap.ApplicationSearchResultEntry, &e, 0)
+	}
+	for _, ref := range result.referrals {
+		s.writeReferral(conn, messageID, ref)
+	}
+	s.writeDone(conn, messageID, result)
+}
+
+// writeReferral sends a SearchResultReference, the answer a server gives when
+// the entries live under another naming context.
+func (s *fakeLDAPServer) writeReferral(conn net.Conn, messageID int64, uri string) {
+	envelope := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "LDAP Response")
+	envelope.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, messageID, "MessageID"))
+	op := ber.Encode(ber.ClassApplication, ber.TypeConstructed, ldap.ApplicationSearchResultReference, nil, "")
+	op.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, uri, "URI"))
+	envelope.AppendChild(op)
+	_, _ = conn.Write(envelope.Bytes())
 }
 
 // writeDone ends a search with result's code and, when it has one, its

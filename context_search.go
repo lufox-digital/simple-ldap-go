@@ -1,0 +1,131 @@
+package ldap
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/go-ldap/ldap/v3"
+)
+
+// searchResponseGrace is how long a response already on its way may take to
+// arrive after ctx ends. A paged search needs the cookie of that response to
+// abandon the search on the server instead of leaving its cursor open.
+var searchResponseGrace = 50 * time.Millisecond
+
+type searchOutcome struct {
+	result *ldap.SearchResult
+	err    error
+}
+
+// collectSearchResponse reads all entries, referrals and controls of response.
+// A referral carries no entry, so the nil entries SearchAsync yields for a
+// referral are skipped rather than appended.
+func collectSearchResponse(response ldap.Response) searchOutcome {
+	result := &ldap.SearchResult{}
+	for response.Next() {
+		if entry := response.Entry(); entry != nil {
+			result.Entries = append(result.Entries, entry)
+		}
+		if referral := response.Referral(); referral != "" {
+			result.Referrals = append(result.Referrals, referral)
+		}
+		if controls := response.Controls(); len(controls) > 0 {
+			result.Controls = append(result.Controls, controls...)
+		}
+	}
+	return searchOutcome{result, response.Err()}
+}
+
+// finishAfterContext waits up to searchResponseGrace for an answer already on
+// its way when ctx ended. A complete answer is returned with ctx.Err() so a
+// paged search can abandon with its cookie; an error wins over ctx.Err().
+func finishAfterContext(ctx context.Context, done <-chan searchOutcome, stop context.CancelFunc) (*ldap.SearchResult, error) {
+	timer := time.NewTimer(searchResponseGrace)
+	defer timer.Stop()
+
+	select {
+	case out := <-done:
+		if out.err != nil {
+			return nil, out.err
+		}
+		return out.result, ctx.Err()
+	case <-timer.C:
+		stop()
+		out := <-done
+		if out.err != nil {
+			return nil, out.err
+		}
+		return out.result, ctx.Err()
+	}
+}
+
+// boundedSearch returns the search function the *Context finders pass to
+// searchWithRanges and searchPagedWithRanges: one search on c that ends when
+// ctx ends.
+func boundedSearch(ctx context.Context, c *ldap.Conn) searchFunc {
+	return func(req *ldap.SearchRequest) (*ldap.SearchResult, error) {
+		return searchWithContext(ctx, c, req)
+	}
+}
+
+// searchWithContext runs one search that ends when ctx ends, not when the
+// server decides to answer.
+//
+// go-ldap's Conn.Search waits on the response channel until the answer arrives
+// or the connection breaks, and only a request timeout set with SetTimeout
+// gives it another way out; the library never set one. Conn.SearchAsync
+// selects on ctx while it waits (v3.4.15, response.go), so the call ends when
+// the deadline passes. A response already on its way gets searchResponseGrace
+// to arrive so a paged search can read its cookie and abandon the search. No
+// AbandonRequest is sent for other searches: the request stays on the wire and
+// a late answer for it is discarded.
+//
+// A request left this way leaves no entry on the dirty read queue: the search
+// goroutine finishes its message and the connection can be reused.
+//
+// A server can answer with a referral instead of, or as well as, entries. A
+// referral carries no entry, so it is collected into Referrals and the caller
+// sees the same result Conn.Search would have returned.
+//
+// The DN finders and the Active Directory lookup in FindUserBySAMAccountName
+// wrap the error as ErrContextDeadlineExceeded through WrapLDAPError; the other
+// finders return the context error unwrapped. Callers should check for both.
+//
+// It is used by the DN searches (FindUserByDN, FindGroupByDN), the object
+// searches (FindComputerByDN, FindUserBySAMAccountName,
+// FindComputerBySAMAccountName, FindUserByMail) and the list searches
+// (FindGroups, FindUsers, FindComputers). searchWithRanges and
+// searchPagedWithRanges take it too, so the Active Directory range follow-ups
+// are bounded by the caller's context. The paged-search abandon request keeps
+// its own abandonTimeout bound: searchBounded shares searchWithContext so it
+// keeps referrals and reports a closing connection, but its wait is not the
+// caller's deadline. A cancellation while a page is in flight sends an abandon
+// only when the page arrives within searchResponseGrace. The other operations
+// that take a ctx still call Conn.Search; issue #286 tracks them.
+func searchWithContext(ctx context.Context, c *ldap.Conn, req *ldap.SearchRequest) (*ldap.SearchResult, error) {
+	// A closing connection answers nothing: SearchAsync's goroutine returns
+	// without a message, so Next is false and Err is nil, which a caller would
+	// read as "no such user" instead of a connection error.
+	if c.IsClosing() {
+		return nil, ldap.NewError(ldap.ErrorNetwork, errors.New("ldap: connection closed"))
+	}
+
+	// The search itself runs on its own context so an answer already on the
+	// wire when ctx ends can still be read. finishAfterContext stops it.
+	searchCtx, stop := context.WithCancel(context.Background())
+	defer stop()
+
+	response := c.SearchAsync(searchCtx, req, 0)
+	done := make(chan searchOutcome, 1)
+	go func() {
+		done <- collectSearchResponse(response)
+	}()
+
+	select {
+	case out := <-done:
+		return out.result, out.err
+	case <-ctx.Done():
+		return finishAfterContext(ctx, done, stop)
+	}
+}

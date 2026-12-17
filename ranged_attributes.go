@@ -203,21 +203,22 @@ func followAttributeRanges(ctx context.Context, search searchFunc, dn, name stri
 	}
 }
 
-// searchWithRanges runs req on c and completes, in every entry it returns,
-// each attribute in ranged that Active Directory split into ranges (see
-// completeRanges). A search error is returned as c.Search returned it, so
+// searchWithRanges runs req through search and completes, in every entry it
+// returns, each attribute in ranged that Active Directory split into ranges
+// (see completeRanges). A search error is returned as search returned it, so
 // callers keep telling "no such object" apart from other failures.
 //
-// The follow-up requests run on c: Active Directory keeps the order of the
-// values consistent only across range requests on one connection.
-func (l *LDAP) searchWithRanges(ctx context.Context, operation string, c *ldap.Conn, req *ldap.SearchRequest, ranged ...string) (*ldap.SearchResult, error) {
-	r, err := c.Search(req)
+// The follow-up requests go through the same search: callers build it on the
+// connection that returned the entries, because Active Directory keeps the
+// order of the values consistent only across range requests on one connection.
+func (l *LDAP) searchWithRanges(ctx context.Context, operation string, search searchFunc, req *ldap.SearchRequest, ranged ...string) (*ldap.SearchResult, error) {
+	r, err := search(req)
 	if err != nil {
 		return r, err
 	}
 	for _, entry := range r.Entries {
 		for _, name := range ranged {
-			if err := l.completeRanges(ctx, operation, c.Search, entry, name); err != nil {
+			if err := l.completeRanges(ctx, operation, search, entry, name); err != nil {
 				return nil, err
 			}
 		}

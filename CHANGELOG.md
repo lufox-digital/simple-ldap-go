@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **BEHAVIOUR: a search now ends when its context ends, not when the server answers.** `Conn.Search` waits on the response channel until the answer arrives or the connection breaks, and the library never called `Conn.SetTimeout`, so once a request was on the wire the caller's deadline was ignored: `FindGroupByDNContext` with a context that expired after 200 ms against a server that accepts the search and never answers was still blocked five seconds later. `searchWithContext` runs the request through `Conn.SearchAsync`, which selects on the context while it waits, and ends the call near its deadline. The DN finders (`FindUserByDNContext`, `FindGroupByDNContext`, `FindComputerByDNContext`) and the Active Directory lookup in `FindUserBySAMAccountNameContext` wrap the error as `ErrContextDeadlineExceeded` through `WrapLDAPError`; the other finders return `context.DeadlineExceeded` (or `context.Canceled`) unwrapped. Callers should check for both. It is used by the DN searches (`FindUserByDN`, `FindGroupByDN`), `FindComputerByDN`, `FindUserBySAMAccountName`, `FindComputerBySAMAccountName`, `FindUserByMail` and the list searches (`FindGroups`, `FindUsers`, `FindComputers`). The Active Directory range follow-ups use the same bounded search. The paged-search abandon request stays bounded by `abandonTimeout` (5 s), not by the caller's deadline: `searchBounded` now shares `searchWithContext`, so it keeps referrals and reports a closing connection, and a cancellation while a page is in flight sends an abandon only when the page arrives within `searchResponseGrace` (50 ms). If the page misses that grace period the call returns the context error and the server's paged cursor is left open ([#286](https://github.com/lufox-digital/simple-ldap-go/issues/286)).
+
 ## [v1.20.0] - 2026-12-12
 
 ### Added
