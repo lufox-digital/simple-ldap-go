@@ -228,14 +228,20 @@ Sets the `ACCOUNTDISABLE` bit. The entry and its group memberships are preserved
 func (l *LDAP) UnlockUser(dn string) error
 func (l *LDAP) UnlockUserContext(ctx context.Context, dn string) error
 ```
-Clears an Active Directory lockout by writing `lockoutTime = 0`. Separate from a password reset, so callers that only reset passwords do not need `lockoutTime` write permission. Returns `ErrUnlockRequiresActiveDirectory` on a non-AD server.
+Clears an account lockout. Separate from a password reset, so callers that only reset passwords do not need the lock attribute's write permission. On Active Directory it writes `lockoutTime = 0`. On OpenLDAP with the password policy overlay (slapo-ppolicy) it deletes `pwdAccountLockedTime`; the overlay then also deletes the account's `pwdFailureTime` values. The bound account needs write access to `pwdAccountLockedTime`, not the Relax control. This also lifts a lock an administrator set on purpose (`000001010000Z`); a temporary lockout from `pwdMinDelay` (`pwdAccountTmpLockoutEnd`) cannot be lifted and ends by itself. Unlocking an account that is not locked succeeds. A server that does not know `pwdAccountLockedTime` gives `ErrUnlockNotSupported`, which `errors.Is` also matches as the deprecated `ErrUnlockRequiresActiveDirectory`; a refusal keeps its LDAP result code.
 
 #### `UnlockUserForSAMAccountName` / `UnlockUserForSAMAccountNameContext`
 ```go
 func (l *LDAP) UnlockUserForSAMAccountName(sAMAccountName string) error
 func (l *LDAP) UnlockUserForSAMAccountNameContext(ctx context.Context, sAMAccountName string) error
 ```
-Resolves the sAMAccountName to a DN and unlocks that account.
+Resolves the sAMAccountName (on OpenLDAP the uid) to a DN and unlocks that account.
+
+#### `AccountLockStateFor`
+```go
+func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockState, error)
+```
+Reports whether an account is locked because of failed sign-ins, read live from the directory. `AccountLockState.Status` is `AccountLocked`, `AccountNotLocked` or `AccountLockUnknown` (the zero value); `LockedAt` and `Until` are set when the directory records them. On Active Directory the answer is the lockout bit of `msDS-User-Account-Control-Computed`, and `Until` stays zero. On OpenLDAP it follows the ppolicy overlay: `pwdAccountLockedTime` and `pwdAccountTmpLockoutEnd` with `pwdLockout` and `pwdLockoutDuration` of the policy named by the entry's `pwdPolicySubentry` or `Config.PasswordPolicyDN`. A lock recorded without a readable policy, and lock attributes the bound account may not read, give `AccountLockUnknown`, never `AccountNotLocked`. `pwdStartTime`, `pwdEndTime` and `pwdMaxIdle` are not evaluated. A missing entry matches `ErrUserNotFound`, a missing policy entry `ErrPasswordPolicyNotFound`.
 
 ### Bulk Operations
 

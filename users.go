@@ -117,8 +117,10 @@ type User struct {
 	// MustChangePassword is true when pwdLastSet is 0 in AD (forces change
 	// on next logon). OpenLDAP servers always report false.
 	MustChangePassword bool
-	// LockoutTime is the Unix-seconds timestamp of the most recent lockout,
-	// 0 when the account is not currently locked.
+	// LockoutTime is the Unix-seconds timestamp of the most recent Active
+	// Directory lockout, 0 when none is recorded. It can stay set after the
+	// domain's lockout duration has ended; AccountLockStateFor reports whether
+	// the account is locked now.
 	LockoutTime int64
 	// AdminCount is true when AD has marked this user as privileged by
 	// setting `adminCount=1`. AD applies this marker to members of its
