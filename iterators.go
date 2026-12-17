@@ -160,6 +160,8 @@ func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRe
 // For an Active Directory group above MaxValRange the server returns the
 // members in ranges; the iterator yields the first range, then requests and
 // yields the following ones on the same connection until the last.
+//
+// Each search ends when ctx ends, also while the server has not answered yet.
 func (l *LDAP) GroupMembersIter(ctx context.Context, groupDN string) iter.Seq2[string, error] {
 	return func(yield func(string, error) bool) {
 		// The connection is held until the last member range has been read:
