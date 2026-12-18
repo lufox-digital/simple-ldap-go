@@ -244,11 +244,6 @@ func (l *LDAP) UnlockUserForSAMAccountNameContext(ctx context.Context, sAMAccoun
 ```
 Resolves the sAMAccountName (on OpenLDAP the uid) to a DN and unlocks that account.
 
-#### `AccountLockStateFor`
-```go
-func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockState, error)
-```
-Reports whether an account is locked because of failed sign-ins, read live from the directory. `AccountLockState.Status` is `AccountLocked`, `AccountNotLocked` or `AccountLockUnknown` (the zero value); `LockedAt` and `Until` are set when the directory records them. On Active Directory the answer is the lockout bit of `msDS-User-Account-Control-Computed`, and `Until` stays zero. On OpenLDAP it follows the ppolicy overlay: `pwdAccountLockedTime` and `pwdAccountTmpLockoutEnd` with `pwdLockout` and `pwdLockoutDuration` of the policy named by the entry's `pwdPolicySubentry` or `Config.PasswordPolicyDN`. An attribute missing from the entry or the policy counts as absent only when a base search with the filter `(!(attribute=*))` matches, which needs a bound account that may search it; otherwise the result is `AccountLockUnknown`, never `AccountNotLocked`. This covers `pwdAccountLockedTime`, `pwdAccountTmpLockoutEnd`, `pwdPolicySubentry` (only an absent one falls back to `Config.PasswordPolicyDN`), `pwdLockout` (absent means `FALSE`) and `pwdLockoutDuration` (absent means 0, a lock until an administrator unlocks). An empty `pwdAccountLockedTime` counts as absent only when, in addition, the subschema defines it. `pwdAccountTmpLockoutEnd` also counts as absent when the subschema can be read and does not define it, as on OpenLDAP 2.4. A root DSE or subschema that cannot be read gives `AccountLockUnknown`, not an error; a context that ends during the read gives its error. A `pwdAccountLockedTime` the overlay reads as time 0 (see `UnlockUser`) is a lock without end. Times are read as the overlay reads them, which differs from the calendar for stamps before 1970 or after February 2100 (see `UnlockUser`). An entry the bound account may not read, and a lock recorded without a readable policy, give `AccountLockUnknown` too. `pwdStartTime`, `pwdEndTime` and `pwdMaxIdle` are not evaluated. A missing entry matches `ErrUserNotFound`, a missing policy entry `ErrPasswordPolicyNotFound`.
 
 ### Bulk Operations
 

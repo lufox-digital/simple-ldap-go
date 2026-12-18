@@ -119,8 +119,7 @@ type User struct {
 	MustChangePassword bool
 	// LockoutTime is the Unix-seconds timestamp of the most recent Active
 	// Directory lockout, 0 when none is recorded. It can stay set after the
-	// domain's lockout duration has ended; AccountLockStateFor reports whether
-	// the account is locked now.
+	// domain's lockout duration has ended.
 	LockoutTime int64
 	// AdminCount is true when AD has marked this user as privileged by
 	// setting `adminCount=1`. AD applies this marker to members of its
