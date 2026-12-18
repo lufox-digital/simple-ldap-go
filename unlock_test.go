@@ -64,10 +64,28 @@ func TestUnlockUser_NonActiveDirectory(t *testing.T) {
 		{name: "administrative lock is lifted on request", includeAdministrative: true,
 			dir:   lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"000001010000Z"}}}},
 			check: func(t *testing.T, err error) { require.NoError(t, err) }, wantDelete: []string{"000001010000Z"}},
-		{name: "account without a lock", dir: lockDirectory{user: []fakeAttr{}},
+		{name: "account without a lock", dir: lockDirectory{user: []fakeAttr{}, schema: ppolicyTypes},
 			check: func(t *testing.T, err error) {
 				require.NoError(t, err, "unlocking an account that is not locked is no error")
 			}},
+		{name: "probe matches, subschema does not define the attribute",
+			dir:   lockDirectory{user: []fakeAttr{}, schema: []string{"cn"}},
+			check: func(t *testing.T, err error) { assert.Same(t, ErrUnlockNotSupported, err) }},
+		{name: "probe matches, subschema not readable",
+			dir:   lockDirectory{user: []fakeAttr{}, rootCode: ldap.LDAPResultBusy},
+			check: func(t *testing.T, err error) { assert.Same(t, ErrUnlockNotSupported, err) }},
+		{name: "administrative lock written as 14 digits",
+			dir:   lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"00000101000000Z"}}}},
+			check: func(t *testing.T, err error) { require.ErrorIs(t, err, ErrAccountAdministrativelyLocked) }},
+		{name: "administrative lock written as the epoch",
+			dir:   lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"19700101010000+0100"}}}},
+			check: func(t *testing.T, err error) { require.ErrorIs(t, err, ErrAccountAdministrativelyLocked) }},
+		{name: "value that is no time is left alone",
+			dir:   lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"yesterday"}}}},
+			check: func(t *testing.T, err error) { require.ErrorIs(t, err, ErrAccountAdministrativelyLocked) }},
+		{name: "value that is no time is removed on request", includeAdministrative: true,
+			dir:   lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"yesterday"}}}},
+			check: func(t *testing.T, err error) { require.NoError(t, err) }, wantDelete: []string{"yesterday"}},
 		{name: "lock attribute not defined or not readable",
 			dir: lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountLockedTime"}},
 			check: func(t *testing.T, err error) {
@@ -116,7 +134,7 @@ func TestUnlockUser_NonActiveDirectory(t *testing.T) {
 func TestUnlockUser_NonActiveDirectoryReadError(t *testing.T) {
 	t.Parallel()
 
-	dir := lockDirectory{user: []fakeAttr{}}
+	dir := lockDirectory{user: []fakeAttr{}, schema: ppolicyTypes}
 	server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
 		if len(req.attributes) == 1 && req.attributes[0] == "pwdAccountLockedTime" {
 			return fakeResult{resultCode: ldap.LDAPResultBusy}
@@ -128,6 +146,46 @@ func TestUnlockUser_NonActiveDirectoryReadError(t *testing.T) {
 
 	err := client.UnlockUser(lockUserDN)
 	assert.True(t, ldap.IsErrorWithCode(err, ldap.LDAPResultBusy), "got %v", err)
+	assert.Empty(t, server.recordedModifies())
+}
+
+// TestUnlockUser_DeadlineBoundsTheModify: a server that reads the lock but
+// never answers the modify does not hold the call past its deadline.
+func TestUnlockUser_DeadlineBoundsTheModify(t *testing.T) {
+	t.Parallel()
+
+	dir := lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"20261218101500Z"}}}}
+	server := newFakeLDAPServer(t, dir.handle) // no modify handler: the modify is never answered
+	client := newFakeOpenLDAPClient(t, server)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- client.UnlockUserContext(ctx, lockUserDN) }()
+	select {
+	case err := <-done:
+		assertDeadlineError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("UnlockUser ignored its context deadline while the modify was unanswered")
+	}
+}
+
+// TestModifyWithContext_EndedContextSendsNothing: a context that ended
+// before the write sends no modify.
+func TestModifyWithContext_EndedContextSendsNothing(t *testing.T) {
+	t.Parallel()
+
+	server := newFakeLDAPServer(t, func(fakeSearch) fakeResult { return fakeResult{} })
+	server.onModify(func(fakeModify) int64 { return ldap.LDAPResultSuccess })
+	conn, err := ldap.DialURL(server.url())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := ldap.NewModifyRequest(lockUserDN, nil)
+	req.Delete("pwdAccountLockedTime", []string{"20261218101500Z"})
+	require.ErrorIs(t, modifyWithContext(ctx, conn, req), context.Canceled)
 	assert.Empty(t, server.recordedModifies())
 }
 

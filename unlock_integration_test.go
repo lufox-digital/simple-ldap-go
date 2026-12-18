@@ -280,24 +280,40 @@ func TestIntegrationAccountLockState_OpenLDAP(t *testing.T) {
 	data := tc.GetTestData()
 	ctx := t.Context()
 
-	t.Run("permanent lock until an administrator unlocks", func(t *testing.T) {
+	// The overlay reads every value that parses to time 0 as a lock until an
+	// administrator removes it (parse_time and lutil_tm2time).
+	for _, value := range []string{"000001010000Z", "00000101000000Z", "19700101000000Z"} {
+		t.Run("permanent lock "+value, func(t *testing.T) {
+			dn := "uid=asmith," + tc.UsersOU
+			setLockedTime(t, tc, dn, value)
+			require.True(t, ldap.IsErrorWithCode(bindAs(t, tc, dn, "password456"), ldap.LDAPResultInvalidCredentials),
+				"the server refuses the right password")
+
+			state, err := client.AccountLockStateFor(ctx, dn)
+			require.NoError(t, err)
+			assert.Equal(t, AccountLockState{Status: AccountLocked}, state)
+
+			require.ErrorIs(t, client.UnlockUserContext(ctx, dn), ErrAccountAdministrativelyLocked)
+			locked, _ := lockAttributes(t, tc, dn)
+			assert.Equal(t, value, locked, "UnlockUser leaves an administrative lock")
+			require.True(t, ldap.IsErrorWithCode(bindAs(t, tc, dn, "password456"), ldap.LDAPResultInvalidCredentials),
+				"the account stays locked")
+
+			require.NoError(t, client.UnlockUserIncludingAdministrativeLockContext(ctx, dn))
+			require.NoError(t, bindAs(t, tc, dn, "password456"), "the opt-in lifts an administrative lock")
+		})
+	}
+
+	t.Run("one second after the epoch is an expired stamp", func(t *testing.T) {
 		dn := "uid=asmith," + tc.UsersOU
-		setLockedTime(t, tc, dn, "000001010000Z")
-		require.True(t, ldap.IsErrorWithCode(bindAs(t, tc, dn, "password456"), ldap.LDAPResultInvalidCredentials),
-			"the server refuses the right password")
+		setLockedTime(t, tc, dn, "19700101000001Z")
+		require.NoError(t, bindAs(t, tc, dn, "password456"), "the server reads it as a lock that ended")
+		setLockedTime(t, tc, dn, "19700101000001Z")
 
 		state, err := client.AccountLockStateFor(ctx, dn)
 		require.NoError(t, err)
-		assert.Equal(t, AccountLockState{Status: AccountLocked}, state)
-
-		require.ErrorIs(t, client.UnlockUserContext(ctx, dn), ErrAccountAdministrativelyLocked)
-		locked, _ := lockAttributes(t, tc, dn)
-		assert.Equal(t, "000001010000Z", locked, "UnlockUser leaves an administrative lock")
-		require.True(t, ldap.IsErrorWithCode(bindAs(t, tc, dn, "password456"), ldap.LDAPResultInvalidCredentials),
-			"the account stays locked")
-
-		require.NoError(t, client.UnlockUserIncludingAdministrativeLockContext(ctx, dn))
-		require.NoError(t, bindAs(t, tc, dn, "password456"), "the opt-in lifts an administrative lock")
+		assert.Equal(t, AccountLockState{Status: AccountNotLocked}, state)
+		require.NoError(t, client.UnlockUserContext(ctx, dn))
 	})
 
 	t.Run("delete of a value that is no longer held", func(t *testing.T) {

@@ -16,6 +16,52 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestParsePpolicyTime(t *testing.T) {
+	t.Parallel()
+
+	at := func(s string) time.Time {
+		v, err := time.Parse(time.RFC3339Nano, s)
+		require.NoError(t, err)
+		return v.UTC()
+	}
+	tests := []struct {
+		value     string
+		want      time.Time
+		permanent bool
+		ok        bool
+	}{
+		{value: "20261218101500Z", want: at("2026-12-18T10:15:00Z"), ok: true},
+		{value: "20261218101500.123456Z", want: at("2026-12-18T10:15:00Z"), ok: true},
+		{value: "20261218101500,5Z", want: at("2026-12-18T10:15:00Z"), ok: true},
+		{value: "202612181015Z", want: at("2026-12-18T10:15:00Z"), ok: true},
+		{value: "2026121810Z", want: at("2026-12-18T10:00:00Z"), ok: true},
+		{value: "2026121810.5Z", want: at("2026-12-18T10:30:00Z"), ok: true},
+		{value: "202612181015.5Z", want: at("2026-12-18T10:15:30Z"), ok: true},
+		{value: "20261218111500+0100", want: at("2026-12-18T10:15:00Z"), ok: true},
+		{value: "20261218091500-01", want: at("2026-12-18T10:15:00Z"), ok: true},
+		{value: "000001010000Z", permanent: true, ok: true},
+		{value: "00000101000000Z", permanent: true, ok: true},
+		{value: "00000101000000.999Z", permanent: true, ok: true},
+		{value: "19700101000000Z", permanent: true, ok: true},
+		{value: "19700101000000.5Z", permanent: true, ok: true},
+		{value: "19700101010000+0100", permanent: true, ok: true},
+		{value: "00000101000001Z", want: time.Date(0, 1, 1, 0, 0, 1, 0, time.UTC), ok: true},
+		{value: ""},
+		{value: "yesterday"},
+		{value: "20261318101500Z"},
+		{value: "20261218241500Z"},
+		{value: "20261218101500"},
+	}
+	for _, tt := range tests {
+		got, permanent, ok := parsePpolicyTime(tt.value)
+		assert.Equal(t, tt.ok, ok, tt.value)
+		assert.Equal(t, tt.permanent, permanent, tt.value)
+		if tt.ok && !tt.permanent {
+			assert.Equal(t, tt.want, got, tt.value)
+		}
+	}
+}
+
 func TestAccountLockStatus_String(t *testing.T) {
 	t.Parallel()
 
@@ -52,6 +98,14 @@ func TestPpolicyLockState(t *testing.T) {
 			want: AccountLockState{Status: AccountLocked, LockedAt: now.Add(-48 * time.Hour)}},
 		{name: "permanent lock", locked: "000001010000Z", policy: hourLock,
 			want: AccountLockState{Status: AccountLocked}},
+		{name: "permanent lock, 14 digits", locked: "00000101000000Z", policy: hourLock,
+			want: AccountLockState{Status: AccountLocked}},
+		{name: "permanent lock, epoch", locked: "19700101000000Z", policy: hourLock,
+			want: AccountLockState{Status: AccountLocked}},
+		{name: "permanent lock, epoch with offset and fraction", locked: "19700101010000.25+0100", policy: hourLock,
+			want: AccountLockState{Status: AccountLocked}},
+		{name: "one second after the epoch is a stamp", locked: "19700101000001Z", policy: &lockoutPolicy{lockout: true},
+			want: AccountLockState{Status: AccountLocked, LockedAt: time.Unix(1, 0).UTC()}},
 		{name: "stamp in the future is not yet in effect", locked: stamp(time.Hour), policy: hourLock,
 			want: AccountLockState{Status: AccountNotLocked}},
 		{name: "policy does not lock", locked: stamp(-time.Minute), tmpEnd: stamp(time.Minute), policy: &lockoutPolicy{},
@@ -196,7 +250,7 @@ func TestAccountLockStateFor_OpenLDAP(t *testing.T) {
 			policyDN: lockPolicyDN,
 			wantErr:  errBusyMatcher},
 		{name: "no lock attributes, probes match",
-			dir:  lockDirectory{user: []fakeAttr{}},
+			dir:  lockDirectory{user: []fakeAttr{}, schema: ppolicyTypes},
 			want: AccountLockState{Status: AccountNotLocked}},
 		{name: "no lock attributes visible, probes do not match",
 			dir:  lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountLockedTime", "pwdAccountTmpLockoutEnd"}},
@@ -205,15 +259,22 @@ func TestAccountLockStateFor_OpenLDAP(t *testing.T) {
 			dir:     lockDirectory{user: []fakeAttr{}, probeCode: ldap.LDAPResultBusy},
 			wantErr: errBusyMatcher},
 		{name: "root DSE read fails",
-			dir:     lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountTmpLockoutEnd"}, rootCode: ldap.LDAPResultBusy},
-			wantErr: errBusyMatcher},
-		{name: "subschema read fails",
-			dir: lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountTmpLockoutEnd"}, schema: []string{"cn"},
-				schemaCode: ldap.LDAPResultBusy},
-			wantErr: errBusyMatcher},
-		{name: "subschema attribute types not readable",
-			dir:  lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountTmpLockoutEnd"}, schema: []string{}},
+			dir:  lockDirectory{user: []fakeAttr{}, rootCode: ldap.LDAPResultBusy},
 			want: AccountLockState{Status: AccountLockUnknown}},
+		{name: "subschema read fails",
+			dir:  lockDirectory{user: []fakeAttr{}, schema: ppolicyTypes, schemaCode: ldap.LDAPResultBusy},
+			want: AccountLockState{Status: AccountLockUnknown}},
+		{name: "lock attribute probe matches, subschema does not define it",
+			dir:  lockDirectory{user: []fakeAttr{}, schema: []string{"cn"}},
+			want: AccountLockState{Status: AccountLockUnknown}},
+		{name: "lock attribute probe matches, subschema not readable",
+			dir:  lockDirectory{user: []fakeAttr{}},
+			want: AccountLockState{Status: AccountLockUnknown}},
+		{name: "subschema attribute types not readable",
+			dir: lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{expiredStamp}}},
+				unreadable: []string{"pwdAccountTmpLockoutEnd"}, schema: []string{}, policy: readablePolicy},
+			policyDN: lockPolicyDN,
+			want:     AccountLockState{Status: AccountLockUnknown}},
 		{name: "entry not readable",
 			dir:  lockDirectory{user: []fakeAttr{}, hidden: true},
 			want: AccountLockState{Status: AccountLockUnknown}},
@@ -222,8 +283,10 @@ func TestAccountLockStateFor_OpenLDAP(t *testing.T) {
 				schema: []string{"pwdAccountLockedTime", "pwdPolicySubentry"}},
 			want: AccountLockState{Status: AccountNotLocked}},
 		{name: "temporary lockout not matched, subschema not readable",
-			dir:  lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountTmpLockoutEnd"}},
-			want: AccountLockState{Status: AccountLockUnknown}},
+			dir: lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{expiredStamp}}},
+				unreadable: []string{"pwdAccountTmpLockoutEnd"}, policy: readablePolicy},
+			policyDN: lockPolicyDN,
+			want:     AccountLockState{Status: AccountLockUnknown}},
 		{name: "lock attribute not defined by the server",
 			dir: lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountLockedTime", "pwdAccountTmpLockoutEnd"},
 				schema: []string{"cn"}},
@@ -297,6 +360,10 @@ func withoutAttr(attrs []fakeAttr, name string) []fakeAttr {
 	}
 	return out
 }
+
+// ppolicyTypes are the attribute types of the ppolicy schema the fake
+// subschema lists.
+var ppolicyTypes = []string{"pwdAccountLockedTime", "pwdAccountTmpLockoutEnd", "pwdPolicySubentry"}
 
 // errBusyMatcher marks a case whose error is checked by its LDAP code.
 var errBusyMatcher = &ldap.Error{ResultCode: ldap.LDAPResultBusy}

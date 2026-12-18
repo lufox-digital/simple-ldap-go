@@ -7,6 +7,9 @@ import (
 	"github.com/go-ldap/ldap/v3"
 )
 
+// anyObject is the filter of a base search that reads one entry.
+const anyObject = "(objectClass=*)"
+
 // attributeProbe tells an attribute an entry does not hold from one the bound
 // account may not read: a search result leaves out both.
 type attributeProbe struct {
@@ -14,13 +17,13 @@ type attributeProbe struct {
 	server string
 }
 
-// absent reports whether the entry dn provably holds no value of attr. A base
-// search with the filter (!(attr=*)) matches only when the bound account may
-// search attr and the entry holds none of it. An attribute that the server
-// does not define makes the filter Undefined, so it never matches; with
-// undefinedIsAbsent such an attribute counts as absent, which the subschema
-// decides. When the subschema cannot be read, the attribute is not absent.
-func (p *attributeProbe) absent(dn, attr string, undefinedIsAbsent bool) (bool, error) {
+// matchesAbsent reports whether a base search on dn with the filter
+// (!(attr=*)) matches. On OpenLDAP it matches only when the bound account may
+// search attr and the entry holds none of it; an attribute the server does not
+// define makes the filter Undefined there, so it does not match. Other servers
+// may evaluate an undefined attribute differently, so a match proves that the
+// attribute is defined only together with defines.
+func (p *attributeProbe) matchesAbsent(dn, attr string) (bool, error) {
 	res, err := p.search(ldap.NewSearchRequest(
 		dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
 		"(!("+attr+"=*))", []string{"1.1"}, nil,
@@ -28,53 +31,39 @@ func (p *attributeProbe) absent(dn, attr string, undefinedIsAbsent bool) (bool, 
 	if err != nil {
 		return false, WrapLDAPError("probe "+attr, p.server, err)
 	}
-	if len(res.Entries) > 0 {
-		return true, nil
-	}
-	if !undefinedIsAbsent {
-		return false, nil
-	}
-	defined, err := p.definedAttributes()
-	if err != nil {
-		return false, err
-	}
-	return defined != nil && !defined[strings.ToLower(attr)], nil
+	return len(res.Entries) > 0, nil
 }
 
-// definedAttributes returns the lower-case names of the attribute types in
-// the subschema the root DSE names, or nil when it cannot be read.
-func (p *attributeProbe) definedAttributes() (map[string]bool, error) {
+// defines reports whether the subschema that the root DSE names lists the
+// attribute type attr. known is false when the root DSE or the subschema
+// cannot be read, whatever the reason; defined is then false too.
+func (p *attributeProbe) defines(attr string) (defined, known bool) {
 	root, err := p.search(ldap.NewSearchRequest(
 		"", ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
 		anyObject, []string{"subschemaSubentry"}, nil,
 	))
-	if err != nil {
-		return nil, WrapLDAPError("read root DSE", p.server, err)
-	}
-	if len(root.Entries) == 0 || root.Entries[0].GetAttributeValue("subschemaSubentry") == "" {
-		return nil, nil
+	if err != nil || len(root.Entries) == 0 || root.Entries[0].GetAttributeValue("subschemaSubentry") == "" {
+		return false, false
 	}
 	res, err := p.search(ldap.NewSearchRequest(
 		root.Entries[0].GetAttributeValue("subschemaSubentry"), ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
 		"(objectClass=subschema)", []string{"attributeTypes"}, nil,
 	))
-	if err != nil {
-		return nil, WrapLDAPError("read subschema", p.server, err)
-	}
-	if len(res.Entries) == 0 {
-		return nil, nil
+	if err != nil || len(res.Entries) == 0 {
+		return false, false
 	}
 	types := res.Entries[0].GetAttributeValues("attributeTypes")
 	if len(types) == 0 {
-		return nil, nil
+		return false, false
 	}
-	defined := make(map[string]bool, len(types))
 	for _, description := range types {
 		for _, name := range attributeTypeNames(description) {
-			defined[strings.ToLower(name)] = true
+			if strings.EqualFold(name, attr) {
+				return true, true
+			}
 		}
 	}
-	return defined, nil
+	return false, true
 }
 
 // attributeTypeNamePattern finds the NAME of an attribute type description

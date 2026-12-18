@@ -74,13 +74,6 @@ const (
 	ppolicySubentry      = "pwdPolicySubentry"
 )
 
-// anyObject is the filter of the base searches below.
-const anyObject = "(objectClass=*)"
-
-// ppolicyPermanentLock is the pwdAccountLockedTime value that slapo-ppolicy
-// documents as a lock that lasts until an administrator removes it.
-const ppolicyPermanentLock = "000001010000Z"
-
 // AccountLockStateFor reports whether the account dn is locked because of
 // failed sign-in attempts. It reads the directory on every call and never
 // answers from the cache.
@@ -103,9 +96,13 @@ const ppolicyPermanentLock = "000001010000Z"
 // AccountLockUnknown, never AccountNotLocked. Only an absent
 // pwdPolicySubentry falls back to Config.PasswordPolicyDN; an absent
 // pwdLockout means FALSE and an absent pwdLockoutDuration 0.
-// pwdAccountTmpLockoutEnd also counts as absent when the subschema does not
-// define it, as on OpenLDAP 2.4. An entry the bound account may not read
-// gives AccountLockUnknown too. A dn that does not exist gives
+// An empty pwdAccountLockedTime counts as absent only when, in addition, the
+// subschema defines it. pwdAccountTmpLockoutEnd also counts as absent when
+// the subschema can be read and does not define it, as on OpenLDAP 2.4. A
+// root DSE or subschema that cannot be read gives AccountLockUnknown, not an
+// error. A pwdAccountLockedTime the overlay reads as time 0 is a lock without
+// end (see UnlockUser). An entry the bound account may not read gives
+// AccountLockUnknown too. A dn that does not exist gives
 // an error that matches ErrUserNotFound; a policy entry that does not exist
 // gives one that matches ErrPasswordPolicyNotFound.
 func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockState, error) {
@@ -144,22 +141,8 @@ func (l *LDAP) ppolicyAccountLockState(search searchFunc, dn string) (AccountLoc
 	probe := &attributeProbe{search: search, server: l.config.Server}
 	lockedTime := entry.GetAttributeValue(ppolicyLockedTime)
 	tmpLockoutEnd := entry.GetAttributeValue(ppolicyTmpLockoutEnd)
-	for _, attr := range []struct {
-		name, value string
-		// OpenLDAP 2.4 has no temporary lockout and does not define
-		// its attribute; an attribute the server does not define holds
-		// nothing.
-		undefinedIsAbsent bool
-	}{
-		{name: ppolicyLockedTime, value: lockedTime},
-		{name: ppolicyTmpLockoutEnd, value: tmpLockoutEnd, undefinedIsAbsent: true},
-	} {
-		if attr.value != "" {
-			continue
-		}
-		if absent, err := probe.absent(dn, attr.name, attr.undefinedIsAbsent); err != nil || !absent {
-			return AccountLockState{Status: AccountLockUnknown}, err
-		}
+	if absent, err := lockAttributesAbsent(probe, dn, lockedTime, tmpLockoutEnd); err != nil || !absent {
+		return AccountLockState{Status: AccountLockUnknown}, err
 	}
 	if lockedTime == "" && tmpLockoutEnd == "" {
 		return AccountLockState{Status: AccountNotLocked}, nil
@@ -180,6 +163,35 @@ func (l *LDAP) ppolicyAccountLockState(search searchFunc, dn string) (AccountLoc
 	return ppolicyLockState(lockedTime, tmpLockoutEnd, policy, time.Now()), nil
 }
 
+// lockAttributesAbsent reports whether each lock attribute the entry shows
+// without a value provably holds none. An empty pwdAccountLockedTime is
+// absent when its probe matches and the subschema defines it, so that a server
+// that lets the filter on an undefined attribute match is not read as "not
+// locked". An empty pwdAccountTmpLockoutEnd is absent when its probe matches,
+// or when the subschema can be read and does not define it: OpenLDAP 2.4 has
+// no temporary lockout, and an attribute the server does not define holds
+// nothing.
+func lockAttributesAbsent(probe *attributeProbe, dn, lockedTime, tmpLockoutEnd string) (bool, error) {
+	if lockedTime == "" {
+		matched, err := probe.matchesAbsent(dn, ppolicyLockedTime)
+		if err != nil || !matched {
+			return false, err
+		}
+		if defined, _ := probe.defines(ppolicyLockedTime); !defined {
+			return false, nil
+		}
+	}
+	if tmpLockoutEnd == "" {
+		matched, err := probe.matchesAbsent(dn, ppolicyTmpLockoutEnd)
+		if err != nil || matched {
+			return matched, err
+		}
+		defined, known := probe.defines(ppolicyTmpLockoutEnd)
+		return known && !defined, nil
+	}
+	return true, nil
+}
+
 // lockPolicyDN returns the entry's pwdPolicySubentry, or
 // Config.PasswordPolicyDN when the probe proves the entry has none. It
 // returns "" when neither applies.
@@ -187,7 +199,7 @@ func (l *LDAP) lockPolicyDN(probe *attributeProbe, dn string, entry *ldap.Entry)
 	if policyDN := entry.GetAttributeValue(ppolicySubentry); policyDN != "" {
 		return policyDN, nil
 	}
-	absent, err := probe.absent(dn, ppolicySubentry, false)
+	absent, err := probe.matchesAbsent(dn, ppolicySubentry)
 	if err != nil || !absent {
 		return "", err
 	}
@@ -266,7 +278,7 @@ func readLockoutPolicy(search searchFunc, probe *attributeProbe, policyDN string
 		if entry.GetAttributeValue(name) != "" {
 			continue
 		}
-		if absent, err := probe.absent(policyDN, name, false); err != nil || !absent {
+		if absent, err := probe.matchesAbsent(policyDN, name); err != nil || !absent {
 			return nil, err
 		}
 	}
@@ -317,26 +329,4 @@ func ppolicyLockState(lockedTime, tmpLockoutEnd string, policy *lockoutPolicy, n
 		}
 	}
 	return state
-}
-
-// parsePpolicyTime parses a GeneralizedTime as the overlay writes it
-// (YYYYMMDDHHMMSSZ, optionally with a fraction) and the documented permanent
-// lock, which has no seconds. ok is false for an empty or unparsable value.
-func parsePpolicyTime(value string) (t time.Time, permanent, ok bool) {
-	if value == "" {
-		return time.Time{}, false, false
-	}
-	if value == ppolicyPermanentLock {
-		return time.Time{}, true, true
-	}
-
-	trimmed := value
-	if len(trimmed) > 15 && trimmed[14] == '.' && strings.HasSuffix(trimmed, "Z") {
-		trimmed = trimmed[:14] + "Z"
-	}
-	parsed, err := time.Parse("20060102150405Z", trimmed)
-	if err != nil {
-		return time.Time{}, false, false
-	}
-	return parsed.UTC(), false, true
 }

@@ -29,8 +29,11 @@ var ErrUnlockRequiresActiveDirectory = ErrUnlockNotSupported
 const ppolicyLockedTime = "pwdAccountLockedTime"
 
 // ErrAccountAdministrativelyLocked is returned by UnlockUser when the account
-// holds the lock an administrator sets on purpose on OpenLDAP: the ppolicy
-// value 000001010000Z, which never expires. UnlockUser leaves it in place;
+// holds the lock an administrator sets on purpose on OpenLDAP, which never
+// expires: a pwdAccountLockedTime the ppolicy overlay reads as time 0, that is
+// 0000-01-01T00:00:00Z (the documented 000001010000Z) or 1970-01-01T00:00:00Z
+// in any GeneralizedTime notation. A value that is no GeneralizedTime gives it
+// too. UnlockUser leaves such a lock in place;
 // UnlockUserIncludingAdministrativeLock removes it.
 var ErrAccountAdministrativelyLocked = errors.New(
 	"account is locked by an administrator (pwdAccountLockedTime 000001010000Z); " +
@@ -48,17 +51,20 @@ var ErrAccountAdministrativelyLocked = errors.New(
 // overlay then also deletes the account's pwdFailureTime values, so the
 // failure count starts again. The bound account needs read and write access
 // to pwdAccountLockedTime; the Relax control is not needed. A lock an
-// administrator set on purpose (the value 000001010000Z) is left in place and
-// gives ErrAccountAdministrativelyLocked; UnlockUserIncludingAdministrativeLock
-// removes it too. When the value changes between the read and the delete,
-// the delete fails with LDAP result code 16 (noSuchAttribute) and nothing is
-// removed. A temporary lockout of the policy's pwdMinDelay
+// administrator set on purpose (a value the overlay reads as time 0, such as
+// 000001010000Z) is left in place and gives ErrAccountAdministrativelyLocked;
+// UnlockUserIncludingAdministrativeLock removes it too. When the value changes
+// between the read and the delete, the delete fails with LDAP result code 16
+// (noSuchAttribute) and nothing is removed. The delete ends when ctx ends;
+// when ctx ends while the server has not answered, the call returns ctx's
+// error and the server may still apply the delete. A temporary lockout of the policy's pwdMinDelay
 // (pwdAccountTmpLockoutEnd) cannot be lifted by a client and ends by itself.
 //
 // Unlocking an account that is not locked succeeds and changes nothing; that
-// needs a server that defines pwdAccountLockedTime and a bound account that
-// may search it, which a base search with the filter
-// (!(pwdAccountLockedTime=*)) proves. Otherwise the result is
+// needs a base search with the filter (!(pwdAccountLockedTime=*)) to match
+// the entry, which needs a bound account that may search the attribute, and
+// a subschema, read from the root DSE, that defines pwdAccountLockedTime.
+// Otherwise, also when the subschema cannot be read, the result is
 // ErrUnlockNotSupported.
 func (l *LDAP) UnlockUser(dn string) error {
 	return l.UnlockUserContext(context.Background(), dn)
@@ -126,27 +132,18 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, dn string, includeAdministrati
 		lockedTime = res.Entries[0].GetAttributeValue(ppolicyLockedTime)
 	}
 
-	switch {
-	case lockedTime == ppolicyPermanentLock && !includeAdministrative:
-		return fmt.Errorf("unlock %q: %w", dn, ErrAccountAdministrativelyLocked)
-	case lockedTime == "":
-		probe := &attributeProbe{search: search, server: l.config.Server}
-		absent, err := probe.absent(dn, ppolicyLockedTime, false)
-		if err != nil {
+	if lockedTime == "" {
+		return l.confirmNotLocked(search, dn)
+	}
+	if !includeAdministrative {
+		if err := administrativeLockError(dn, lockedTime); err != nil {
 			return err
 		}
-		if !absent {
-			// Returned bare, as before, so callers that compare
-			// with == keep working.
-			return ErrUnlockNotSupported
-		}
-		// The account holds no lock: there is nothing to remove.
-		return nil
 	}
 
 	req := ldap.NewModifyRequest(dn, nil)
 	req.Delete(ppolicyLockedTime, []string{lockedTime})
-	if err := c.Modify(req); err != nil {
+	if err := modifyWithContext(ctx, c, req); err != nil {
 		return WrapLDAPError("UnlockUser", l.config.Server, err)
 	}
 
@@ -158,6 +155,43 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, dn string, includeAdministrati
 		l.cache.InvalidateByPrimaryKey(dn)
 	}
 
+	return nil
+}
+
+// confirmNotLocked returns nil when dn provably holds no
+// pwdAccountLockedTime: the probe (!(pwdAccountLockedTime=*)) matches, and the
+// subschema defines the attribute, so a server that lets a filter on an
+// undefined attribute match is not read as "not locked". Otherwise it returns
+// ErrUnlockNotSupported, bare as before, so callers that compare with == keep
+// working.
+func (l *LDAP) confirmNotLocked(search searchFunc, dn string) error {
+	probe := &attributeProbe{search: search, server: l.config.Server}
+	matched, err := probe.matchesAbsent(dn, ppolicyLockedTime)
+	if err != nil {
+		return err
+	}
+	if !matched {
+		return ErrUnlockNotSupported
+	}
+	if defined, _ := probe.defines(ppolicyLockedTime); !defined {
+		return ErrUnlockNotSupported
+	}
+	return nil
+}
+
+// administrativeLockError returns ErrAccountAdministrativelyLocked, wrapped,
+// for a pwdAccountLockedTime value that the overlay reads as a lock until an
+// administrator removes it, and for a value that is no GeneralizedTime, which
+// this library cannot classify.
+func administrativeLockError(dn, lockedTime string) error {
+	_, permanent, ok := parsePpolicyTime(lockedTime)
+	switch {
+	case !ok:
+		return fmt.Errorf("unlock %q: pwdAccountLockedTime %q is no time this library can read, so it may be an administrative lock: %w",
+			dn, lockedTime, ErrAccountAdministrativelyLocked)
+	case permanent:
+		return fmt.Errorf("unlock %q: %w", dn, ErrAccountAdministrativelyLocked)
+	}
 	return nil
 }
 
