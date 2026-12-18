@@ -59,21 +59,23 @@ func (l *LDAP) SearchIter(ctx context.Context, searchRequest *ldap.SearchRequest
 			default:
 			}
 
-			if err := l.completeEntryRanges(ctx, "SearchIter", search, searchRequest, entry); err != nil {
-				// The error names the entry; the iteration goes on with
-				// the next one unless the connection or ctx is gone.
-				if !yield(nil, err) || rangeErrorEndsSearch(ctx, conn, err) {
-					return
-				}
-				continue
-			}
-
-			if !yield(entry, nil) {
-				// Caller terminated iteration early
+			if !l.yieldCompletedEntry(ctx, conn, search, searchRequest, entry, yield) {
 				return
 			}
 		}
 	}
+}
+
+// yieldCompletedEntry completes the ranges of entry and yields it, or yields
+// the follow-up's error, which names the entry, in its place. It reports
+// whether SearchIter goes on: not when the caller stopped, and not after an
+// error when the connection or ctx is gone.
+func (l *LDAP) yieldCompletedEntry(ctx context.Context, conn *ldap.Conn, search searchFunc,
+	req *ldap.SearchRequest, entry *ldap.Entry, yield func(*ldap.Entry, error) bool) bool {
+	if err := l.completeEntryRanges(ctx, "SearchIter", search, req, entry); err != nil {
+		return yield(nil, err) && !rangeErrorEndsSearch(ctx, conn, err)
+	}
+	return yield(entry, nil)
 }
 
 // SearchPagedIter performs a paged LDAP search and returns an iterator.
