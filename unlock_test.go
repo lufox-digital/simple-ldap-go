@@ -7,6 +7,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -311,6 +312,100 @@ func TestUnlockUser_NonActiveDirectoryAudit(t *testing.T) {
 			assert.Equal(t, int64(1), client.perfMonitor.GetStats().OperationsByType[tt.operation])
 		})
 	}
+}
+
+// loggedOpenLDAPClient is newFakeOpenLDAPClient with its log in a buffer.
+func loggedOpenLDAPClient(t *testing.T, server *fakeLDAPServer) (*LDAP, *syncBuffer) {
+	t.Helper()
+	var buf syncBuffer
+	client, err := New(Config{Server: server.url(), BaseDN: "dc=example,dc=com",
+		Logger: slog.New(slog.NewTextHandler(&buf, nil))}, "cn=admin,dc=example,dc=com", "secret")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	return client, &buf
+}
+
+// TestUnlockUser_LockRemovedMeanwhile: the Delete names the value read, so
+// the server refuses it with noSuchAttribute when someone else removed or
+// replaced the lock first. A lock that is gone is no error; a new lock is.
+func TestUnlockUser_LockRemovedMeanwhile(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		after []fakeAttr // the entry once the Delete has been refused
+		check func(t *testing.T, err error)
+	}{
+		{name: "lock removed", after: []fakeAttr{},
+			check: func(t *testing.T, err error) { require.NoError(t, err) }},
+		{name: "lock replaced", after: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"20261218111500Z"}}},
+			check: func(t *testing.T, err error) {
+				assert.True(t, ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchAttribute), "got %v", err)
+			}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var refused atomic.Bool
+			before := lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"20261218101500Z"}}}, schema: ppolicyTypes}
+			after := lockDirectory{user: tt.after, schema: ppolicyTypes}
+			server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+				if refused.Load() {
+					return after.handle(req)
+				}
+				return before.handle(req)
+			})
+			server.onModify(func(fakeModify) int64 {
+				refused.Store(true)
+				return ldap.LDAPResultNoSuchAttribute
+			})
+			client, logs := loggedOpenLDAPClient(t, server)
+
+			tt.check(t, client.UnlockUser(lockUserDN))
+			require.Len(t, server.recordedModifies(), 1, "no second Delete")
+			if len(tt.after) == 0 {
+				assert.Contains(t, logs.String(), "msg=user_not_locked operation=UnlockUser dn=\""+lockUserDN+"\" removed_meanwhile=true")
+			}
+		})
+	}
+}
+
+// TestUnlockUser_LogsEveryOutcome: a refusal is logged with the dn, and a
+// Delete whose answer did not arrive before the context ended is logged as an
+// unknown outcome.
+func TestUnlockUser_LogsEveryOutcome(t *testing.T) {
+	t.Parallel()
+
+	t.Run("administrative lock refused", func(t *testing.T) {
+		t.Parallel()
+		dir := lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"000001010000Z"}}}}
+		server := newFakeLDAPServer(t, dir.handle)
+		client, logs := loggedOpenLDAPClient(t, server)
+
+		require.ErrorIs(t, client.UnlockUser(lockUserDN), ErrAccountAdministrativelyLocked)
+		assert.Contains(t, logs.String(), "level=WARN msg=user_unlock_failed operation=UnlockUser dn=\""+lockUserDN+"\" error=")
+	})
+	t.Run("account not locked", func(t *testing.T) {
+		t.Parallel()
+		dir := lockDirectory{user: []fakeAttr{}, schema: ppolicyTypes}
+		server := newFakeLDAPServer(t, dir.handle)
+		client, logs := loggedOpenLDAPClient(t, server)
+
+		require.NoError(t, client.UnlockUser(lockUserDN))
+		assert.Contains(t, logs.String(), "level=INFO msg=user_not_locked operation=UnlockUser dn=\""+lockUserDN+"\" removed_meanwhile=false")
+	})
+	t.Run("delete unanswered", func(t *testing.T) {
+		t.Parallel()
+		dir := lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"20261218101500Z"}}}}
+		server := newFakeLDAPServer(t, dir.handle) // the modify is never answered
+		client, logs := loggedOpenLDAPClient(t, server)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		assertDeadlineError(t, client.UnlockUserContext(ctx, lockUserDN))
+		assert.Contains(t, logs.String(), "level=WARN msg=user_unlock_outcome_unknown operation=UnlockUser dn=\""+lockUserDN+"\" error=")
+		assert.NotContains(t, logs.String(), "msg=user_unlock_failed")
+	})
 }
 
 func TestUnlockUser_NonActiveDirectoryInvalidatesCache(t *testing.T) {

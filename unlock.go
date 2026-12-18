@@ -57,7 +57,9 @@ var ErrAccountAdministrativelyLocked = errors.New(
 // 000001010000Z) is left in place and gives ErrAccountAdministrativelyLocked;
 // UnlockUserIncludingAdministrativeLock removes it too. When the value changes
 // between the read and the delete, the delete fails with LDAP result code 16
-// (noSuchAttribute) and nothing is removed. The delete ends when ctx ends;
+// (noSuchAttribute) and nothing is removed; the attribute is then read again,
+// and the call returns nil when no value is left and that error when another
+// value is there. The delete ends when ctx ends;
 // when ctx ends while the server has not answered, the call returns ctx's
 // error and the server may still apply the delete. A temporary lockout of the policy's pwdMinDelay
 // (pwdAccountTmpLockoutEnd) cannot be lifted by a client and ends by itself.
@@ -118,8 +120,16 @@ func (l *LDAP) UnlockUserIncludingAdministrativeLockContext(ctx context.Context,
 //
 // operation names the public method in the log, the errors and the
 // performance monitor. A base search that returns no entry, because the entry
-// is missing or hidden from the bound account, gives ErrUserNotFound.
+// is missing or hidden from the bound account, gives ErrUserNotFound. Every
+// outcome is logged with dn (see logUnlockOutcome).
+//
+// When the server refuses the Delete with noSuchAttribute, the value read is
+// gone: the overlay or another administrator removed or replaced it. The
+// attribute is read again; no value left is success, another value is the
+// refusal.
 func (l *LDAP) unlockPpolicy(ctx context.Context, operation, dn string, includeAdministrative bool) (err error) {
+	var outcome unlockOutcome
+	defer func() { l.logUnlockOutcome(operation, dn, outcome, err) }()
 	if l.perfMonitor != nil {
 		start := time.Now()
 		defer func() {
@@ -163,19 +173,73 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, operation, dn string, includeA
 	req := ldap.NewModifyRequest(dn, nil)
 	req.Delete(ppolicyLockedTime, []string{lockedTime})
 	if err := modifyWithContext(ctx, c, req); err != nil {
-		return WrapLDAPError(operation, l.config.Server, err)
+		switch {
+		case ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchAttribute) && lockRemoved(search, dn):
+			outcome.removedMeanwhile = true
+		case ctx.Err() != nil && errors.Is(err, ctx.Err()):
+			outcome.unknown = true
+			return WrapLDAPError(operation, l.config.Server, err)
+		default:
+			return WrapLDAPError(operation, l.config.Server, err)
+		}
+	} else {
+		outcome.removed = true
+		outcome.administrative = lockErr != nil
 	}
-
-	l.logger.Info("user_unlocked",
-		slog.String("operation", operation),
-		slog.String("dn", dn),
-		slog.Bool("administrative_lock_removed", lockErr != nil))
 
 	if l.cacheEnabled() {
 		l.cache.InvalidateByPrimaryKey(dn)
 	}
 
 	return nil
+}
+
+// lockRemoved reports whether dn, read again, holds no pwdAccountLockedTime.
+// It is false when the read fails or returns no entry.
+func lockRemoved(search searchFunc, dn string) bool {
+	res, err := search(ldap.NewSearchRequest(
+		dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
+		anyObject, []string{ppolicyLockedTime}, nil,
+	))
+	return err == nil && len(res.Entries) > 0 && res.Entries[0].GetAttributeValue(ppolicyLockedTime) == ""
+}
+
+// unlockOutcome is what unlockPpolicy did when it returns nil, and whether
+// an error leaves the result open.
+type unlockOutcome struct {
+	removed          bool // the Delete removed the value read
+	administrative   bool // that value was an administrative lock
+	removedMeanwhile bool // the value was gone before the Delete
+	unknown          bool // ctx ended after the Delete was sent
+}
+
+// logUnlockOutcome logs the end of an OpenLDAP unlock with dn: the unlock, an
+// account that was not locked, a failure or refusal at Warn, and a Delete
+// whose answer did not arrive before the context ended as
+// user_unlock_outcome_unknown at Warn, since the server may still apply it.
+func (l *LDAP) logUnlockOutcome(operation, dn string, outcome unlockOutcome, err error) {
+	switch {
+	case outcome.unknown:
+		l.logger.Warn("user_unlock_outcome_unknown",
+			slog.String("operation", operation),
+			slog.String("dn", dn),
+			slog.String("error", err.Error()))
+	case err != nil:
+		l.logger.Warn("user_unlock_failed",
+			slog.String("operation", operation),
+			slog.String("dn", dn),
+			slog.String("error", err.Error()))
+	case outcome.removed:
+		l.logger.Info("user_unlocked",
+			slog.String("operation", operation),
+			slog.String("dn", dn),
+			slog.Bool("administrative_lock_removed", outcome.administrative))
+	default:
+		l.logger.Info("user_not_locked",
+			slog.String("operation", operation),
+			slog.String("dn", dn),
+			slog.Bool("removed_meanwhile", outcome.removedMeanwhile))
+	}
 }
 
 // confirmNotLocked returns nil when dn provably holds no

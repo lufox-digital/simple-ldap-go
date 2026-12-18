@@ -23,7 +23,7 @@ var generalizedTimePattern = regexp.MustCompile(
 // reads as a lock that lasts until an administrator removes it:
 // 0000-01-01T00:00:00Z (the documented 000001010000Z), 1970-01-01T00:00:00Z
 // and every 2^32 seconds from there, in any notation and with any fraction of
-// a second. ok is false for a value that is no GeneralizedTime.
+// a second, also on a value without minutes or seconds. ok is false for a value that is no GeneralizedTime.
 func parsePpolicyTime(value string) (t time.Time, permanent, ok bool) {
 	m := generalizedTimePattern.FindStringSubmatch(value)
 	if m == nil {
@@ -38,19 +38,11 @@ func parsePpolicyTime(value string) (t time.Time, permanent, ok bool) {
 	if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 {
 		return time.Time{}, false, false
 	}
+	// The fraction is dropped whatever it belongs to: slapd's
+	// generalizedTimeNormalize sets missing minutes and seconds to 00 and
+	// writes the fraction behind the seconds, and parse_time reads the
+	// normalized value and drops the fraction.
 	t = time.Date(year, time.Month(month), day, hour, minute, second, 0, time.UTC)
-
-	if m[7] != "" {
-		// A fraction of the hour or the minute adds whole seconds; a
-		// fraction of the second is dropped, as parse_time drops it.
-		fraction, _ := strconv.ParseFloat("0."+m[7], 64)
-		switch {
-		case m[5] == "":
-			t = t.Add(time.Duration(fraction * float64(time.Hour)).Truncate(time.Second))
-		case m[6] == "":
-			t = t.Add(time.Duration(fraction * float64(time.Minute)).Truncate(time.Second))
-		}
-	}
 
 	if zone := m[8]; zone != "Z" {
 		offset := time.Duration(number(zone[1:3])) * time.Hour

@@ -260,7 +260,8 @@ func TestIntegrationUnlock_AdministrativeLock(t *testing.T) {
 	// The overlay reads every value that parses to time 0 as a lock until an
 	// administrator removes it (parse_time and lutil_tm2time, which keeps
 	// the low 32 bits of the seconds and counts 2100 as a leap year).
-	for _, value := range []string{"000001010000Z", "00000101000000Z", "19700101000000Z", "21060206062816Z"} {
+	for _, value := range []string{"000001010000Z", "00000101000000Z", "19700101000000Z", "21060206062816Z",
+		"1970010100.5Z", "197001010000.5Z", "0000010100.5Z"} {
 		t.Run("permanent lock "+value, func(t *testing.T) {
 			dn := "uid=asmith," + tc.UsersOU
 			setLockedTime(t, tc, dn, value)
