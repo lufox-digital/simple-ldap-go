@@ -36,13 +36,7 @@ func (l *LDAP) SearchIter(ctx context.Context, searchRequest *ldap.SearchRequest
 			yield(nil, err)
 			return
 		}
-		defer func() {
-			if releaseErr := l.ReleaseConnection(conn); releaseErr != nil {
-				l.logger.Debug("connection_release_error",
-					slog.String("operation", "SearchIter"),
-					slog.String("error", releaseErr.Error()))
-			}
-		}()
+		defer l.releaseIteratorConnection(ctx, "SearchIter", conn)
 
 		// Perform the search
 		search := boundedSearch(ctx, conn)
@@ -105,13 +99,7 @@ func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRe
 			yield(nil, err)
 			return
 		}
-		defer func() {
-			if releaseErr := l.ReleaseConnection(conn); releaseErr != nil {
-				l.logger.Debug("connection_release_error",
-					slog.String("operation", "SearchPagedIter"),
-					slog.String("error", releaseErr.Error()))
-			}
-		}()
+		defer l.releaseIteratorConnection(ctx, "SearchPagedIter", conn)
 
 		// The pages go out on a copy: the caller's controls followed by the
 		// paging control, which the iterator advances and the abandon sets
@@ -213,13 +201,7 @@ func (l *LDAP) GroupMembersIter(ctx context.Context, groupDN string) iter.Seq2[s
 			yield("", err)
 			return
 		}
-		defer func() {
-			if releaseErr := l.ReleaseConnection(conn); releaseErr != nil {
-				l.logger.Debug("connection_release_error",
-					slog.String("operation", "GroupMembersIter"),
-					slog.String("error", releaseErr.Error()))
-			}
-		}()
+		defer l.releaseIteratorConnection(ctx, "GroupMembersIter", conn)
 
 		search := boundedSearch(ctx, conn)
 		result, err := search(ldap.NewSearchRequest(
@@ -291,4 +273,21 @@ func yieldGroupMembers(ctx context.Context, search searchFunc, entry *ldap.Entry
 // follow-up would fail the same way.
 func rangeErrorEndsSearch(ctx context.Context, conn *ldap.Conn, err error) bool {
 	return ctx.Err() != nil || conn.IsClosing()
+}
+
+// releaseIteratorConnection hands an iterator's connection back. When ctx has
+// ended, a request the server has not answered may still be on the wire, and
+// Put's health check would wait up to its own five seconds on the same
+// server, so the connection is closed first: the pool has no call to drop a
+// connection, but Put drops one whose health check fails, and a closed
+// connection fails it. While ctx is live the connection goes back as usual.
+func (l *LDAP) releaseIteratorConnection(ctx context.Context, operation string, conn *ldap.Conn) {
+	if ctx.Err() != nil {
+		_ = conn.Close()
+	}
+	if releaseErr := l.ReleaseConnection(conn); releaseErr != nil {
+		l.logger.Debug("connection_release_error",
+			slog.String("operation", operation),
+			slog.String("error", releaseErr.Error()))
+	}
 }

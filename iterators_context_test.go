@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -680,4 +681,97 @@ func TestSearchIter_FollowUpOfAnExtendedDN(t *testing.T) {
 	require.Len(t, entries, 1)
 	assert.Equal(t, extended, entries[0].DN)
 	assert.Equal(t, []string{"CN=m0", "CN=m1", "CN=m2"}, entries[0].GetAttributeValues("member"))
+}
+
+// When the context ends while the server has stopped answering, each iterator
+// closes its connection before handing it back, so the pool's health check,
+// which has its own five-second timeout, does not hold the loop on the same
+// silent server; the connection does not go back to the pool.
+func TestIters_EndedContextDoesNotWaitForTheHealthCheck(t *testing.T) {
+	t.Parallel()
+
+	const silentDN = "CN=silent,OU=Groups,DC=example,DC=com"
+	iterators := map[string]func(*LDAP, context.Context) error{
+		"SearchIter": func(l *LDAP, ctx context.Context) error {
+			_, err := drainEntries(l.SearchIter(ctx, ldap.NewSearchRequest(silentDN, ldap.ScopeBaseObject,
+				ldap.NeverDerefAliases, 0, 0, false, "(objectClass=*)", []string{"cn"}, nil)))
+			return err
+		},
+		"SearchPagedIter": func(l *LDAP, ctx context.Context) error {
+			_, err := drainEntries(l.SearchPagedIter(ctx, ldap.NewSearchRequest(silentDN, ldap.ScopeBaseObject,
+				ldap.NeverDerefAliases, 0, 0, false, "(objectClass=*)", []string{"cn"}, nil), 10))
+			return err
+		},
+		"GroupMembersIter": func(l *LDAP, ctx context.Context) error {
+			for _, err := range l.GroupMembersIter(ctx, silentDN) {
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+	for name, iterate := range iterators {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			block := make(chan struct{})
+			var silent atomic.Bool // set by the iterator's search
+			server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+				if req.base == silentDN {
+					silent.Store(true)
+				}
+				if silent.Load() {
+					<-block // the server stops answering
+				}
+				return fakeResult{}
+			})
+			client := newFakeClient(t, server, &PoolConfig{MaxConnections: 1, MinConnections: 1})
+			t.Cleanup(func() { close(block) }) // runs before the client's cleanup
+
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			err := iterate(client, ctx)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.Less(t, time.Since(start), 2*time.Second, "the release waited on a health check")
+			assert.Zero(t, client.connPool.Stats().IdleConnections, "the connection is not back in the pool")
+		})
+	}
+}
+
+// While the context is live, each iterator hands its connection back to the
+// pool, and the next call reuses it.
+func TestIters_LiveContextReusesTheConnection(t *testing.T) {
+	t.Parallel()
+
+	iterators := map[string]func(*LDAP) error{
+		"SearchIter": func(l *LDAP) error {
+			_, err := drainEntries(l.SearchIter(context.Background(), subtreeRequest("cn")))
+			return err
+		},
+		"SearchPagedIter": func(l *LDAP) error {
+			_, err := drainEntries(l.SearchPagedIter(context.Background(), subtreeRequest("cn"), 10))
+			return err
+		},
+		"GroupMembersIter": func(l *LDAP) error {
+			for _, err := range l.GroupMembersIter(context.Background(), bigGroupDN) {
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+	for name, iterate := range iterators {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := rangedEntries()
+			server := newFakeLDAPServer(t, dir.handle)
+			client := newFakeClient(t, server, &PoolConfig{MaxConnections: 1, MinConnections: 1})
+
+			require.NoError(t, iterate(client))
+			require.NoError(t, iterate(client))
+			assert.Equal(t, 1, server.dials(), "both calls ran on the pooled connection")
+		})
+	}
 }

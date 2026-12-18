@@ -306,7 +306,7 @@ Streams a search one entry at a time instead of materialising the whole result. 
 ```go
 func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRequest, pageSize uint32) iter.Seq2[*ldap.Entry, error]
 ```
-As `SearchIter`, but pages server-side so a large subtree never has to fit in memory at once. Each page obeys the context and ranges are completed as in `SearchIter`, including how a failed follow-up is yielded. Each page carries the request's controls followed by the iterator's paging control, which replaces a paging control of the caller's; the pages go out on a copy, so the caller's request is unchanged when the iterator returns. When the context ends, a range follow-up fails because the connection was lost, or the caller stops before the last page, the paged search is abandoned with a page request for zero entries and the cookie.
+As `SearchIter`, but pages server-side so a large subtree never has to fit in memory at once. Each page obeys the context and ranges are completed as in `SearchIter`, including how a failed follow-up is yielded. Each page carries the request's controls followed by the iterator's paging control, which replaces a paging control of the caller's; the pages go out on a copy, so the caller's request is unchanged when the iterator returns. When the context ends, a range follow-up fails because the connection was lost, or the caller stops before the last page, the paged search is abandoned with a page request for zero entries and the cookie. When the context has ended, `SearchIter`, `SearchPagedIter` and `GroupMembersIter` close their connection instead of returning it to the pool.
 
 #### `GroupMembersIter`
 ```go
