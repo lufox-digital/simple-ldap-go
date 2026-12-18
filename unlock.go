@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/go-ldap/ldap/v3"
 )
@@ -88,7 +89,7 @@ func (l *LDAP) UnlockUserContext(ctx context.Context, dn string) error {
 		return l.ModifyUserContext(ctx, dn, unlockAttributes())
 	}
 
-	return l.unlockPpolicy(ctx, dn, false)
+	return l.unlockPpolicy(ctx, "UnlockUser", dn, false)
 }
 
 // UnlockUserIncludingAdministrativeLock is UnlockUser that also removes the
@@ -105,7 +106,7 @@ func (l *LDAP) UnlockUserIncludingAdministrativeLockContext(ctx context.Context,
 		return l.ModifyUserContext(ctx, dn, unlockAttributes())
 	}
 
-	return l.unlockPpolicy(ctx, dn, true)
+	return l.unlockPpolicy(ctx, "UnlockUserIncludingAdministrativeLock", dn, true)
 }
 
 // unlockPpolicy deletes the value of pwdAccountLockedTime it read. A Delete,
@@ -114,13 +115,28 @@ func (l *LDAP) UnlockUserIncludingAdministrativeLockContext(ctx context.Context,
 // pwdFailureTime is a no-user-modification attribute that a client cannot
 // delete itself. Deleting the value read, not the attribute, makes the delete
 // fail instead of removing a lock that was set after the read.
-func (l *LDAP) unlockPpolicy(ctx context.Context, dn string, includeAdministrative bool) error {
+//
+// operation names the public method in the log, the errors and the
+// performance monitor. A base search that returns no entry, because the entry
+// is missing or hidden from the bound account, gives ErrUserNotFound.
+func (l *LDAP) unlockPpolicy(ctx context.Context, operation, dn string, includeAdministrative bool) (err error) {
+	if l.perfMonitor != nil {
+		start := time.Now()
+		defer func() {
+			resultCount := 0
+			if err == nil {
+				resultCount = 1
+			}
+			l.perfMonitor.RecordOperation(ctx, operation, time.Since(start), false, err, resultCount)
+		}()
+	}
+
 	c, err := l.GetConnectionContext(ctx)
 	if err != nil {
 		return connectionError("unlock", "user", err)
 	}
 	defer func() {
-		l.logConnectionReleaseError("UnlockUser", l.ReleaseConnection(c))
+		l.logConnectionReleaseError(operation, l.ReleaseConnection(c))
 	}()
 	search := boundedSearch(ctx, c)
 
@@ -129,31 +145,31 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, dn string, includeAdministrati
 		anyObject, []string{ppolicyLockedTime}, nil,
 	))
 	if err != nil {
-		return WrapLDAPError("UnlockUser", l.config.Server, err)
+		return WrapLDAPError(operation, l.config.Server, err)
 	}
-	var lockedTime string
-	if len(res.Entries) > 0 {
-		lockedTime = res.Entries[0].GetAttributeValue(ppolicyLockedTime)
+	if len(res.Entries) == 0 {
+		return fmt.Errorf("%w: %s", ErrUserNotFound, dn)
 	}
+	lockedTime := res.Entries[0].GetAttributeValue(ppolicyLockedTime)
 
 	if lockedTime == "" {
 		return l.confirmNotLocked(search, dn)
 	}
-	if !includeAdministrative {
-		if err := administrativeLockError(dn, lockedTime); err != nil {
-			return err
-		}
+	lockErr := administrativeLockError(dn, lockedTime)
+	if lockErr != nil && !includeAdministrative {
+		return lockErr
 	}
 
 	req := ldap.NewModifyRequest(dn, nil)
 	req.Delete(ppolicyLockedTime, []string{lockedTime})
 	if err := modifyWithContext(ctx, c, req); err != nil {
-		return WrapLDAPError("UnlockUser", l.config.Server, err)
+		return WrapLDAPError(operation, l.config.Server, err)
 	}
 
 	l.logger.Info("user_unlocked",
-		slog.String("operation", "UnlockUser"),
-		slog.String("dn", dn))
+		slog.String("operation", operation),
+		slog.String("dn", dn),
+		slog.Bool("administrative_lock_removed", lockErr != nil))
 
 	if l.cacheEnabled() {
 		l.cache.InvalidateByPrimaryKey(dn)

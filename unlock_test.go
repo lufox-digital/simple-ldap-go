@@ -3,8 +3,10 @@
 package ldap
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -67,6 +69,11 @@ func TestUnlockUser_NonActiveDirectory(t *testing.T) {
 		{name: "account without a lock", dir: lockDirectory{user: []fakeAttr{}, schema: ppolicyTypes},
 			check: func(t *testing.T, err error) {
 				require.NoError(t, err, "unlocking an account that is not locked is no error")
+			}},
+		{name: "user hidden from the bound account", dir: lockDirectory{user: []fakeAttr{}, hidden: true, schema: ppolicyTypes},
+			check: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, ErrUserNotFound)
+				assert.NotErrorIs(t, err, ErrUnlockNotSupported)
 			}},
 		{name: "probe matches, subschema does not define the attribute",
 			dir:   lockDirectory{user: []fakeAttr{}, schema: []string{"cn"}},
@@ -248,6 +255,64 @@ func TestModifyWithContext_EndedContextSendsNothing(t *testing.T) {
 
 // TestUnlockUser_NonActiveDirectoryInvalidatesCache: a successful unlock
 // drops the cached user, as ModifyUserContext does for Active Directory.
+// syncBuffer is a bytes.Buffer that the client's background goroutines may
+// log into while the test reads it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestUnlockUser_NonActiveDirectoryAudit: the log record and the recorded
+// operation say which method unlocked and whether the removed value was an
+// administrative lock.
+func TestUnlockUser_NonActiveDirectoryAudit(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		value     string
+		unlock    func(l *LDAP) error
+		operation string
+		removed   string
+	}{
+		{name: "routine unlock", value: "20261218101500Z",
+			unlock: func(l *LDAP) error { return l.UnlockUser(lockUserDN) }, operation: "UnlockUser", removed: "false"},
+		{name: "administrative lock removed", value: "000001010000Z",
+			unlock:    func(l *LDAP) error { return l.UnlockUserIncludingAdministrativeLock(lockUserDN) },
+			operation: "UnlockUserIncludingAdministrativeLock", removed: "true"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			dir := lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{tt.value}}}}
+			server := newFakeLDAPServer(t, dir.handle)
+			server.onModify(func(fakeModify) int64 { return ldap.LDAPResultSuccess })
+			var buf syncBuffer
+			client, err := New(Config{Server: server.url(), BaseDN: "dc=example,dc=com", EnableMetrics: true,
+				Logger: slog.New(slog.NewTextHandler(&buf, nil))}, "cn=admin,dc=example,dc=com", "secret")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = client.Close() })
+
+			require.NoError(t, tt.unlock(client))
+			assert.Contains(t, buf.String(),
+				"msg=user_unlocked operation="+tt.operation+" dn=\""+lockUserDN+"\" administrative_lock_removed="+tt.removed)
+			assert.Equal(t, int64(1), client.perfMonitor.GetStats().OperationsByType[tt.operation])
+		})
+	}
+}
+
 func TestUnlockUser_NonActiveDirectoryInvalidatesCache(t *testing.T) {
 	t.Parallel()
 
