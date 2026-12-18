@@ -463,6 +463,52 @@ func TestUnlockUserForSAMAccountName_NonActiveDirectory(t *testing.T) {
 	assert.Equal(t, lockUserDN, server.recordedModifies()[0].dn)
 }
 
+// TestUnlockUser_EndedContextDiscardsTheConnection: when the context ends
+// before the Delete is answered, the Delete stays on the wire and its
+// goroutine waits for the answer, so the connection is closed instead of
+// going back to the pool: the next operation dials a new one.
+func TestUnlockUser_EndedContextDiscardsTheConnection(t *testing.T) {
+	t.Parallel()
+
+	dir := lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"20261218101500Z"}}}}
+	server := newFakeLDAPServer(t, dir.handle) // the modify is never answered
+	client, err := New(Config{
+		Server: server.url(),
+		BaseDN: "dc=example,dc=com",
+		Pool:   &PoolConfig{MaxConnections: 1, MinConnections: 1},
+	}, "cn=admin,dc=example,dc=com", "secret")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	require.Equal(t, 1, server.dials())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	assertDeadlineError(t, client.UnlockUserContext(ctx, lockUserDN))
+	stats := client.connPool.Stats()
+	assert.Zero(t, stats.IdleConnections, "the connection is not back in the pool")
+	assert.Zero(t, stats.ActiveConnections, "the pool no longer counts it")
+
+	_, err = client.FindUserByDN(lockUserDN)
+	require.NoError(t, err)
+	assert.Equal(t, 2, server.dials(), "the next operation needs a new connection")
+}
+
+// TestUnlockUser_InvalidDN: an empty or malformed DN is refused before any
+// request; an empty base DN would read the root DSE, which the probe matches,
+// and the call would report an account that is not locked.
+func TestUnlockUser_InvalidDN(t *testing.T) {
+	t.Parallel()
+
+	for _, dn := range []string{"", "not a dn", "cn=a,,dc=example,dc=com"} {
+		server := newFakeLDAPServer(t, lockDirectory{user: []fakeAttr{}, schema: ppolicyTypes}.handle)
+		client := newFakeOpenLDAPClient(t, server)
+
+		require.ErrorIs(t, client.UnlockUser(dn), ErrInvalidDN, "dn %q", dn)
+		require.ErrorIs(t, client.UnlockUserIncludingAdministrativeLock(dn), ErrInvalidDN, "dn %q", dn)
+		assert.Empty(t, server.recorded(), "dn %q: no search", dn)
+	}
+}
+
 // TestUnlockUser_NoConnection verifies that the unlock methods surface
 // a connection error instead of panicking when no LDAP server is
 // available.

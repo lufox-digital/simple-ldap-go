@@ -61,7 +61,9 @@ var ErrAccountAdministrativelyLocked = errors.New(
 // and the call returns nil when no value is left and that error when another
 // value is there. The delete ends when ctx ends;
 // when ctx ends while the server has not answered, the call returns ctx's
-// error and the server may still apply the delete. A temporary lockout of the policy's pwdMinDelay
+// error and the server may still apply the delete, and the connection is
+// closed rather than returned to the pool. An empty or malformed DN (see
+// ValidateDN) gives ErrInvalidDN before any request. A temporary lockout of the policy's pwdMinDelay
 // (pwdAccountTmpLockoutEnd) cannot be lifted by a client and ends by itself.
 //
 // Unlocking an account that is not locked succeeds and changes nothing; that
@@ -141,11 +143,22 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, operation, dn string, includeA
 		}()
 	}
 
+	if _, err := ValidateDN(dn); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidDN, err)
+	}
+
 	c, err := l.GetConnectionContext(ctx)
 	if err != nil {
 		return connectionError("unlock", "user", err)
 	}
 	defer func() {
+		if outcome.unknown {
+			// The Delete is still on the wire and a goroutine waits for
+			// its answer. Closing the connection ends both; the pool has
+			// no call to drop a connection, but Put drops one whose health
+			// check fails, and a closed connection fails it.
+			_ = c.Close()
+		}
 		l.logConnectionReleaseError(operation, l.ReleaseConnection(c))
 	}()
 	search := boundedSearch(ctx, c)
