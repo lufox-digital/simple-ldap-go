@@ -10,7 +10,7 @@ import (
 	"github.com/go-ldap/ldap/v3"
 )
 
-// lockDirectory answers the searches of UnlockUser:
+// lockDirectory answers the searches of AccountLockStateFor and UnlockUser:
 // the user entry, the policy, the probes for absent attributes (requested as
 // "1.1" with the filter (!(attr=*))), the root DSE and the subschema.
 type lockDirectory struct {
