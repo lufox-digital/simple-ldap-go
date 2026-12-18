@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -147,7 +148,8 @@ type searchFunc func(*ldap.SearchRequest) (*ldap.SearchResult, error)
 
 // followAttributeRanges requests "<name>;range=<next>-*" on dn until the server
 // answers with a final range, passing each chunk's values to emit. emit
-// returning false stops the retrieval without an error.
+// returning false stops the retrieval without an error. Each request carries
+// controls (see followUpControls).
 //
 // A follow-up that holds plain values of the attribute ends the retrieval with
 // those values. A follow-up that holds no form of the attribute at all is an
@@ -155,7 +157,7 @@ type searchFunc func(*ldap.SearchRequest) (*ldap.SearchResult, error)
 // short list. A range that starts somewhere other than where it was asked for,
 // or that does not move forward, is an error too, so a misbehaving server can
 // neither leave a gap in the list nor loop forever.
-func followAttributeRanges(ctx context.Context, search searchFunc, dn, name string, next int, emit func([]string) bool) error {
+func followAttributeRanges(ctx context.Context, search searchFunc, dn, name string, next int, controls []ldap.Control, emit func([]string) bool) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -168,7 +170,7 @@ func followAttributeRanges(ctx context.Context, search searchFunc, dn, name stri
 			ldap.NeverDerefAliases, 0, 0, false,
 			"(objectClass=*)",
 			[]string{attribute},
-			nil,
+			controls,
 		))
 		if err != nil {
 			return fmt.Errorf("ranged retrieval of %s on %q: %w", attribute, dn, err)
@@ -218,7 +220,7 @@ func (l *LDAP) searchWithRanges(ctx context.Context, operation string, search se
 	}
 	for _, entry := range r.Entries {
 		for _, name := range ranged {
-			if err := l.completeRanges(ctx, operation, search, entry, name); err != nil {
+			if err := l.completeRanges(ctx, operation, search, entry, name, nil); err != nil {
 				return nil, err
 			}
 		}
@@ -234,8 +236,9 @@ func (l *LDAP) searchWithRanges(ctx context.Context, operation string, search se
 //
 // search must run on the connection that returned entry: Active Directory
 // keeps the order of the values consistent only across range requests on
-// one connection. operation names the caller in the error log.
-func (l *LDAP) completeRanges(ctx context.Context, operation string, search searchFunc, entry *ldap.Entry, name string) (err error) {
+// one connection. operation names the caller in the error log. controls go
+// with every follow-up request, as in followAttributeRanges.
+func (l *LDAP) completeRanges(ctx context.Context, operation string, search searchFunc, entry *ldap.Entry, name string, controls []ldap.Control) (err error) {
 	defer func() {
 		if err != nil {
 			l.logger.Error("attribute_range_failed",
@@ -253,7 +256,7 @@ func (l *LDAP) completeRanges(ctx context.Context, operation string, search sear
 
 	values := r.values
 	if r.more {
-		err = followAttributeRanges(ctx, search, entry.DN, name, r.next, func(chunk []string) bool {
+		err = followAttributeRanges(ctx, search, plainDN(entry.DN), name, r.next, controls, func(chunk []string) bool {
 			values = append(values, chunk...)
 			return true
 		})
@@ -274,4 +277,103 @@ func (l *LDAP) completeRanges(ctx context.Context, operation string, search sear
 	}
 	entry.Attributes = append(attributes, ldap.NewEntryAttribute(name, values))
 	return nil
+}
+
+// completeEntryRanges completes, with completeRanges, every attribute that
+// Active Directory returned in ranges in entry, for the generic searches that
+// do not know in advance which attributes a server ranges.
+//
+// An attribute that req itself requests with a range option is left as the
+// server returned it: such a caller reads the ranges on its own, and its first
+// range need not start at 0. A types-only search carries no values to
+// complete, and a search with a control that followUpControls does not repeat
+// is left as the server returned it.
+func (l *LDAP) completeEntryRanges(ctx context.Context, operation string, search searchFunc, req *ldap.SearchRequest, entry *ldap.Entry) error {
+	controls, ok := followUpControls(req.Controls)
+	if req.TypesOnly || !ok {
+		return nil
+	}
+
+	// Collect the names first: completeRanges rewrites entry.Attributes.
+	var names []string
+	for _, attr := range entry.Attributes {
+		name, options, hasOptions := strings.Cut(attr.Name, ";")
+		if !hasOptions {
+			continue
+		}
+		if _, ranged := rangeOption(options); !ranged || requestsRange(req, name) {
+			continue
+		}
+		if !slices.ContainsFunc(names, func(n string) bool { return strings.EqualFold(n, name) }) {
+			names = append(names, name)
+		}
+	}
+
+	for _, name := range names {
+		if err := l.completeRanges(ctx, operation, search, entry, name, controls); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rangeFollowUpControlTypes are the controls a range follow-up repeats. Each
+// leaves the target of a base search on the entry unchanged, and without it
+// the later ranges would come back in another form (Extended-DN, SD-Flags)
+// or not at all (Show-Deleted and its relatives on a deleted object).
+var rangeFollowUpControlTypes = []string{
+	ldap.ControlTypeMicrosoftExtendedDN,
+	ldap.ControlTypeMicrosoftShowDeleted,
+	ldap.ControlTypeMicrosoftShowRecycled,
+	ldap.ControlTypeMicrosoftShowDeactivatedLink,
+	ldap.ControlTypeMicrosoftSDFlags,
+	ldap.ControlTypeMicrosoftDomainScope,
+}
+
+// followUpControls returns the controls of the search that returned an entry
+// that its range follow-ups repeat: those in rangeFollowUpControlTypes,
+// without the paging control, which belongs to that search alone. ok is
+// false when the search carries any other control: such a control (ASQ,
+// DirSync, sorting, VLV, an unknown one) can change what a base search on the
+// entry returns, so the ranges are not completed.
+func followUpControls(controls []ldap.Control) (forward []ldap.Control, ok bool) {
+	for _, control := range controls {
+		switch controlType := control.GetControlType(); {
+		case controlType == ldap.ControlTypePaging:
+		case slices.Contains(rangeFollowUpControlTypes, controlType):
+			forward = append(forward, control)
+		default:
+			return nil, false
+		}
+	}
+	return forward, true
+}
+
+// plainDN returns dn without the extended form Active Directory and Samba
+// use for an entry's DN under the Extended-DN control
+// (<GUID=...>;<SID=...>;CN=...): the part after the last ">;". A follow-up
+// searches that DN as its base.
+func plainDN(dn string) string {
+	if !strings.HasPrefix(dn, "<") {
+		return dn
+	}
+	if i := strings.LastIndex(dn, ">;"); i >= 0 {
+		return dn[i+2:]
+	}
+	return dn
+}
+
+// requestsRange reports whether req asks for the attribute name with a range
+// option.
+func requestsRange(req *ldap.SearchRequest, name string) bool {
+	for _, requested := range req.Attributes {
+		base, options, hasOptions := strings.Cut(requested, ";")
+		if !hasOptions || !strings.EqualFold(base, name) {
+			continue
+		}
+		if _, ranged := rangeOption(options); ranged {
+			return true
+		}
+	}
+	return false
 }

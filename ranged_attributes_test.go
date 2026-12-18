@@ -42,6 +42,7 @@ type fakeSearch struct {
 	attributes []string
 	filter     string
 	paging     *ldap.ControlPaging // the request's paging control, nil without one
+	controls   []string            // the control types the request carries, in order
 }
 
 // fakeResult is the fake server's answer to one search.
@@ -175,6 +176,7 @@ func (s *fakeLDAPServer) serveConn(conn net.Conn, id int) {
 				req.attributes = append(req.attributes, name)
 			}
 			req.paging = pagingControlOf(packet)
+			req.controls = controlTypesOf(packet)
 			s.mu.Lock()
 			s.searches = append(s.searches, req)
 			s.mu.Unlock()
@@ -232,8 +234,27 @@ func pagingControlOf(packet *ber.Packet) *ldap.ControlPaging {
 	return nil
 }
 
+// controlTypesOf returns the control types of an LDAP request packet.
+func controlTypesOf(packet *ber.Packet) []string {
+	if len(packet.Children) < 3 {
+		return nil
+	}
+	var types []string
+	for _, child := range packet.Children[2].Children {
+		if len(child.Children) > 0 {
+			controlType, _ := child.Children[0].Value.(string)
+			types = append(types, controlType)
+		}
+	}
+	return types
+}
+
 // writeResult writes a search's entries, referrals and done message.
 func (s *fakeLDAPServer) writeResult(conn net.Conn, messageID int64, result fakeResult) {
+	if result.resultCode == resultCloseConnection {
+		_ = conn.Close()
+		return
+	}
 	for _, e := range result.entries {
 		s.write(conn, messageID, ldap.ApplicationSearchResultEntry, &e, 0)
 	}
@@ -674,7 +695,7 @@ func TestFollowAttributeRanges_Misbehaviour(t *testing.T) {
 			var got []string
 			err := followAttributeRanges(context.Background(), func(*ldap.SearchRequest) (*ldap.SearchResult, error) {
 				return tt.answer, tt.err
-			}, "CN=g", "member", 2, func(v []string) bool {
+			}, "CN=g", "member", 2, nil, func(v []string) bool {
 				got = append(got, v...)
 				return true
 			})
@@ -701,7 +722,7 @@ func TestFollowAttributeRanges_CancelledContext(t *testing.T) {
 	err := followAttributeRanges(ctx, func(*ldap.SearchRequest) (*ldap.SearchResult, error) {
 		t.Fatal("no search after cancellation")
 		return nil, nil
-	}, "CN=g", "member", 2, func([]string) bool { return true })
+	}, "CN=g", "member", 2, nil, func([]string) bool { return true })
 	require.ErrorIs(t, err, context.Canceled)
 }
 

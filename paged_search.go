@@ -81,7 +81,7 @@ func (l *LDAP) searchPages(ctx context.Context, operation string, search, abando
 
 		for _, entry := range page.Entries {
 			for _, name := range ranged {
-				if err := l.completeRanges(ctx, operation, search, entry, name); err != nil {
+				if err := l.completeRanges(ctx, operation, search, entry, name, nil); err != nil {
 					l.abandonPagedSearch(operation, abandon, req, paging, cookie)
 					return nil, err
 				}

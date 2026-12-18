@@ -13,6 +13,12 @@ import (
 // abandon the search on the server instead of leaving its cursor open.
 var searchResponseGrace = 50 * time.Millisecond
 
+// asyncSearcher is the part of *ldap.Conn that searchWithContext uses.
+type asyncSearcher interface {
+	IsClosing() bool
+	SearchAsync(ctx context.Context, searchRequest *ldap.SearchRequest, bufferSize int) ldap.Response
+}
+
 type searchOutcome struct {
 	result *ldap.SearchResult
 	err    error
@@ -21,10 +27,17 @@ type searchOutcome struct {
 // collectSearchResponse reads all entries, referrals and controls of response.
 // A referral carries no entry, so the nil entries SearchAsync yields for a
 // referral are skipped rather than appended.
-func collectSearchResponse(response ldap.Response) searchOutcome {
+//
+// With req.EnforceSizeLimit, an entry beyond req.SizeLimit ends the reading
+// with ldap.ErrSizeLimitExceeded, as Conn.Search does for a server that
+// ignores the limit.
+func collectSearchResponse(response ldap.Response, req *ldap.SearchRequest) searchOutcome {
 	result := &ldap.SearchResult{}
 	for response.Next() {
 		if entry := response.Entry(); entry != nil {
+			if req.EnforceSizeLimit && req.SizeLimit > 0 && len(result.Entries) >= req.SizeLimit {
+				return searchOutcome{result, ldap.ErrSizeLimitExceeded}
+			}
 			result.Entries = append(result.Entries, entry)
 		}
 		if referral := response.Referral(); referral != "" {
@@ -95,7 +108,8 @@ func boundedSearch(ctx context.Context, c *ldap.Conn) searchFunc {
 // It is used by the DN searches (FindUserByDN, FindGroupByDN), the object
 // searches (FindComputerByDN, FindUserBySAMAccountName,
 // FindComputerBySAMAccountName, FindUserByMail) and the list searches
-// (FindGroups, FindUsers, FindComputers). searchWithRanges and
+// (FindGroups, FindUsers, FindComputers), and by the iterators SearchIter,
+// SearchPagedIter and GroupMembersIter. searchWithRanges and
 // searchPagedWithRanges take it too, so the Active Directory range follow-ups
 // are bounded by the caller's context. The paged-search abandon request keeps
 // its own abandonTimeout bound: searchBounded shares searchWithContext so it
@@ -103,10 +117,12 @@ func boundedSearch(ctx context.Context, c *ldap.Conn) searchFunc {
 // caller's deadline. A cancellation while a page is in flight sends an abandon
 // only when the page arrives within searchResponseGrace. The other operations
 // that take a ctx still call Conn.Search; issue #286 tracks them.
-func searchWithContext(ctx context.Context, c *ldap.Conn, req *ldap.SearchRequest) (*ldap.SearchResult, error) {
+func searchWithContext(ctx context.Context, c asyncSearcher, req *ldap.SearchRequest) (*ldap.SearchResult, error) {
 	// A closing connection answers nothing: SearchAsync's goroutine returns
 	// without a message, so Next is false and Err is nil, which a caller would
-	// read as "no such user" instead of a connection error.
+	// read as "no such user" instead of a connection error. The check is
+	// repeated after an empty answer, for a connection that started closing
+	// in between.
 	if c.IsClosing() {
 		return nil, ldap.NewError(ldap.ErrorNetwork, errors.New("ldap: connection closed"))
 	}
@@ -119,11 +135,22 @@ func searchWithContext(ctx context.Context, c *ldap.Conn, req *ldap.SearchReques
 	response := c.SearchAsync(searchCtx, req, 0)
 	done := make(chan searchOutcome, 1)
 	go func() {
-		done <- collectSearchResponse(response)
+		done <- collectSearchResponse(response, req)
 	}()
 
 	select {
 	case out := <-done:
+		if out.err == nil && len(out.result.Entries) == 0 && len(out.result.Referrals) == 0 &&
+			len(out.result.Controls) == 0 && c.IsClosing() {
+			// The connection started closing after the check above, and
+			// SearchAsync's goroutine returned without sending. go-ldap
+			// yields nothing for a SearchResultDone without controls
+			// (v3.4.15, decodeSearchResultDone), so an empty answer the
+			// server completed and then closed the connection after reads
+			// the same and is reported as this error too; a Done with
+			// controls, such as a page's paging control, is a result.
+			return nil, ldap.NewError(ldap.ErrorNetwork, errors.New("ldap: connection closed"))
+		}
 		return out.result, out.err
 	case <-ctx.Done():
 		return finishAfterContext(ctx, done, stop)

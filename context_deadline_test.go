@@ -240,3 +240,92 @@ func TestFinishAfterContextTimerKeepsTheCollectedPage(t *testing.T) {
 	assert.True(t, errors.Is(err, context.Canceled), "want context.Canceled, got %v", err)
 	assert.Same(t, page, got)
 }
+
+// closingConn reports an open connection on its first IsClosing call and a
+// closing one afterwards, and answers SearchAsync as go-ldap does for a
+// connection that started closing before the request was sent: a response
+// with no result and no error.
+type closingConn struct {
+	calls    int
+	open     bool           // never closing: an empty answer on an open connection
+	entry    *ldap.Entry    // answered before the connection started closing
+	controls []ldap.Control // a SearchResultDone's controls, without an entry
+}
+
+func (c *closingConn) IsClosing() bool {
+	c.calls++
+	return !c.open && c.calls > 1
+}
+
+func (c *closingConn) SearchAsync(context.Context, *ldap.SearchRequest, int) ldap.Response {
+	if c.entry != nil || c.controls != nil {
+		return &oneEntryResponse{entry: c.entry, controls: c.controls}
+	}
+	return emptyResponse{}
+}
+
+// oneEntryResponse yields one result, an entry or the controls of a
+// SearchResultDone, and ends without an error.
+type oneEntryResponse struct {
+	entry    *ldap.Entry
+	controls []ldap.Control
+	read     bool
+}
+
+func (r *oneEntryResponse) Entry() *ldap.Entry       { return r.entry }
+func (r *oneEntryResponse) Referral() string         { return "" }
+func (r *oneEntryResponse) Controls() []ldap.Control { return r.controls }
+func (r *oneEntryResponse) Err() error               { return nil }
+func (r *oneEntryResponse) Next() bool {
+	next := !r.read
+	r.read = true
+	return next
+}
+
+type emptyResponse struct{}
+
+func (emptyResponse) Entry() *ldap.Entry       { return nil }
+func (emptyResponse) Referral() string         { return "" }
+func (emptyResponse) Controls() []ldap.Control { return nil }
+func (emptyResponse) Err() error               { return nil }
+func (emptyResponse) Next() bool               { return false }
+
+// A connection that starts closing between the check and the send answers
+// nothing; the search reports the network error Conn.Search reports instead
+// of an empty result.
+func TestSearchWithContext_ConnectionClosingAfterTheCheck(t *testing.T) {
+	t.Parallel()
+
+	result, err := searchWithContext(context.Background(), &closingConn{}, &ldap.SearchRequest{
+		BaseDN: "dc=example,dc=com", Scope: ldap.ScopeBaseObject, Filter: "(objectClass=*)",
+	})
+	require.True(t, ldap.IsErrorWithCode(err, ldap.ErrorNetwork), "got %v", err)
+	assert.Nil(t, result)
+
+	// On a connection that stays open, the same empty answer is an empty
+	// result.
+	result, err = searchWithContext(context.Background(), &closingConn{open: true}, &ldap.SearchRequest{
+		BaseDN: "dc=example,dc=com", Scope: ldap.ScopeBaseObject, Filter: "(objectClass=*)",
+	})
+	require.NoError(t, err)
+	assert.Empty(t, result.Entries)
+
+	// An answer that arrived before the connection started closing is kept.
+	entry := &ldap.Entry{DN: "dc=example,dc=com"}
+	result, err = searchWithContext(context.Background(), &closingConn{entry: entry}, &ldap.SearchRequest{
+		BaseDN: "dc=example,dc=com", Scope: ldap.ScopeBaseObject, Filter: "(objectClass=*)",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []*ldap.Entry{entry}, result.Entries)
+
+	// A SearchResultDone with controls arrived, such as the empty last page
+	// of a paged search, before the server closed the connection: a complete
+	// answer, not a connection that closed before the send.
+	paging := ldap.NewControlPaging(10)
+	result, err = searchWithContext(context.Background(), &closingConn{controls: []ldap.Control{paging}}, &ldap.SearchRequest{
+		BaseDN: "dc=example,dc=com", Scope: ldap.ScopeWholeSubtree, Filter: "(objectClass=*)",
+	})
+	require.NoError(t, err)
+	assert.Empty(t, result.Entries)
+	assert.Equal(t, []ldap.Control{paging}, result.Controls)
+}
