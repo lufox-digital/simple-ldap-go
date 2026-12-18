@@ -105,22 +105,10 @@ const (
 )
 
 func (d lockDirectory) handle(req fakeSearch) fakeResult {
+	if req.base == "" || req.base == lockSchemaDN {
+		return d.handleSchema(req)
+	}
 	switch {
-	case req.base == "" && d.rootCode != 0:
-		return fakeResult{resultCode: d.rootCode}
-	case req.base == lockSchemaDN && d.schemaCode != 0:
-		return fakeResult{resultCode: d.schemaCode}
-	case req.base == "":
-		if d.schema == nil {
-			return fakeResult{entries: []fakeEntry{{dn: ""}}}
-		}
-		return fakeResult{entries: []fakeEntry{{dn: "", attrs: []fakeAttr{{name: "subschemaSubentry", values: []string{lockSchemaDN}}}}}}
-	case req.base == lockSchemaDN:
-		types := make([]string, 0, len(d.schema))
-		for i, name := range d.schema {
-			types = append(types, "( 1.3.6.1.4.1.42."+fmtInt(int64(i))+" NAME '"+name+"' EQUALITY generalizedTimeMatch )")
-		}
-		return fakeResult{entries: []fakeEntry{{dn: lockSchemaDN, attrs: []fakeAttr{{name: "attributeTypes", values: types}}}}}
 	case req.base == lockPolicyDN && d.policyCode != 0:
 		return fakeResult{resultCode: d.policyCode}
 	case req.base == lockPolicyDN && d.policy == nil:
@@ -142,6 +130,25 @@ func (d lockDirectory) handle(req fakeSearch) fakeResult {
 	default:
 		return fakeResult{entries: []fakeEntry{{dn: req.base, attrs: d.user}}}
 	}
+}
+
+// handleSchema answers the root DSE and the subschema.
+func (d lockDirectory) handleSchema(req fakeSearch) fakeResult {
+	switch {
+	case req.base == "" && d.rootCode != 0:
+		return fakeResult{resultCode: d.rootCode}
+	case req.base == lockSchemaDN && d.schemaCode != 0:
+		return fakeResult{resultCode: d.schemaCode}
+	case req.base == "" && d.schema == nil:
+		return fakeResult{entries: []fakeEntry{{dn: ""}}}
+	case req.base == "":
+		return fakeResult{entries: []fakeEntry{{dn: "", attrs: []fakeAttr{{name: "subschemaSubentry", values: []string{lockSchemaDN}}}}}}
+	}
+	types := make([]string, 0, len(d.schema))
+	for i, name := range d.schema {
+		types = append(types, "( 1.3.6.1.4.1.42."+fmtInt(int64(i))+" NAME '"+name+"' EQUALITY generalizedTimeMatch )")
+	}
+	return fakeResult{entries: []fakeEntry{{dn: lockSchemaDN, attrs: []fakeAttr{{name: "attributeTypes", values: types}}}}}
 }
 
 func TestAccountLockStateFor_OpenLDAP(t *testing.T) {

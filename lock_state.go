@@ -126,6 +126,11 @@ func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockS
 		return activeDirectoryLockState(entry), nil
 	}
 
+	return l.ppolicyAccountLockState(search, dn)
+}
+
+// ppolicyAccountLockState is the OpenLDAP branch of AccountLockStateFor.
+func (l *LDAP) ppolicyAccountLockState(search searchFunc, dn string) (AccountLockState, error) {
 	entry, err := l.readLockEntry(search, dn, anyObject, ppolicyLockedTime, ppolicyTmpLockoutEnd, ppolicySubentry)
 	if err != nil {
 		return AccountLockState{}, err
@@ -138,16 +143,21 @@ func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockS
 
 	probe := &attributeProbe{search: search, server: l.config.Server}
 	lockedTime := entry.GetAttributeValue(ppolicyLockedTime)
-	if lockedTime == "" {
-		if absent, err := probe.absent(dn, ppolicyLockedTime, false); err != nil || !absent {
-			return AccountLockState{Status: AccountLockUnknown}, err
-		}
-	}
 	tmpLockoutEnd := entry.GetAttributeValue(ppolicyTmpLockoutEnd)
-	if tmpLockoutEnd == "" {
-		// OpenLDAP 2.4 has no temporary lockout and does not define the
-		// attribute; an attribute the server does not define holds nothing.
-		if absent, err := probe.absent(dn, ppolicyTmpLockoutEnd, true); err != nil || !absent {
+	for _, attr := range []struct {
+		name, value string
+		// OpenLDAP 2.4 has no temporary lockout and does not define
+		// its attribute; an attribute the server does not define holds
+		// nothing.
+		undefinedIsAbsent bool
+	}{
+		{name: ppolicyLockedTime, value: lockedTime},
+		{name: ppolicyTmpLockoutEnd, value: tmpLockoutEnd, undefinedIsAbsent: true},
+	} {
+		if attr.value != "" {
+			continue
+		}
+		if absent, err := probe.absent(dn, attr.name, attr.undefinedIsAbsent); err != nil || !absent {
 			return AccountLockState{Status: AccountLockUnknown}, err
 		}
 	}
@@ -155,15 +165,9 @@ func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockS
 		return AccountLockState{Status: AccountNotLocked}, nil
 	}
 
-	policyDN := entry.GetAttributeValue(ppolicySubentry)
-	if policyDN == "" {
-		absent, err := probe.absent(dn, ppolicySubentry, false)
-		if err != nil {
-			return AccountLockState{}, err
-		}
-		if absent {
-			policyDN = l.config.PasswordPolicyDN
-		}
+	policyDN, err := l.lockPolicyDN(probe, dn, entry)
+	if err != nil {
+		return AccountLockState{}, err
 	}
 	if policyDN == "" {
 		return ppolicyLockState(lockedTime, tmpLockoutEnd, nil, time.Now()), nil
@@ -174,6 +178,20 @@ func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockS
 		return AccountLockState{}, err
 	}
 	return ppolicyLockState(lockedTime, tmpLockoutEnd, policy, time.Now()), nil
+}
+
+// lockPolicyDN returns the entry's pwdPolicySubentry, or
+// Config.PasswordPolicyDN when the probe proves the entry has none. It
+// returns "" when neither applies.
+func (l *LDAP) lockPolicyDN(probe *attributeProbe, dn string, entry *ldap.Entry) (string, error) {
+	if policyDN := entry.GetAttributeValue(ppolicySubentry); policyDN != "" {
+		return policyDN, nil
+	}
+	absent, err := probe.absent(dn, ppolicySubentry, false)
+	if err != nil || !absent {
+		return "", err
+	}
+	return l.config.PasswordPolicyDN, nil
 }
 
 // readLockEntry reads the entry dn with a base search. It returns nil when
