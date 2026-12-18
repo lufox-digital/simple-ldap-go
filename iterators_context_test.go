@@ -649,3 +649,35 @@ func TestSearchIter_EnforceSizeLimit(t *testing.T) {
 	_, err := drainEntries(client.SearchIter(context.Background(), req))
 	require.True(t, errors.Is(err, ldap.ErrSizeLimitExceeded), "want ErrSizeLimitExceeded, got %v", err)
 }
+
+// With Extended-DN, Active Directory returns the entry's DN in extended form
+// (<GUID=...>;<SID=...>;CN=...). A range follow-up searches the plain DN,
+// and the yielded entry keeps the DN the server sent.
+func TestSearchIter_FollowUpOfAnExtendedDN(t *testing.T) {
+	t.Parallel()
+
+	const extended = "<GUID=0a1b2c3d-0000-0000-0000-000000000001>;<SID=S-1-5-21-1-2-3-1104>;" + bigGroupDN
+	server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+		switch req.base {
+		case "DC=example,DC=com":
+			return fakeResult{entries: []fakeEntry{{dn: extended, attrs: []fakeAttr{
+				{name: "member;range=0-1", values: []string{"CN=m0", "CN=m1"}},
+			}}}}
+		case bigGroupDN:
+			return fakeResult{entries: []fakeEntry{{dn: extended, attrs: []fakeAttr{
+				{name: "member;range=2-*", values: []string{"CN=m2"}},
+			}}}}
+		default:
+			return fakeResult{resultCode: ldap.LDAPResultNoSuchObject}
+		}
+	})
+	client := newFakeClient(t, server, &PoolConfig{MaxConnections: 1, MinConnections: 1})
+
+	req := subtreeRequest("member")
+	req.Controls = []ldap.Control{ldap.NewControlString(ldap.ControlTypeMicrosoftExtendedDN, false, "")}
+	entries, err := drainEntries(client.SearchIter(context.Background(), req))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, extended, entries[0].DN)
+	assert.Equal(t, []string{"CN=m0", "CN=m1", "CN=m2"}, entries[0].GetAttributeValues("member"))
+}

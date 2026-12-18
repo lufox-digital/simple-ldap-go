@@ -256,7 +256,7 @@ func (l *LDAP) completeRanges(ctx context.Context, operation string, search sear
 
 	values := r.values
 	if r.more {
-		err = followAttributeRanges(ctx, search, entry.DN, name, r.next, controls, func(chunk []string) bool {
+		err = followAttributeRanges(ctx, search, plainDN(entry.DN), name, r.next, controls, func(chunk []string) bool {
 			values = append(values, chunk...)
 			return true
 		})
@@ -347,6 +347,20 @@ func followUpControls(controls []ldap.Control) (forward []ldap.Control, ok bool)
 		}
 	}
 	return forward, true
+}
+
+// plainDN returns dn without the extended form Active Directory and Samba
+// use for an entry's DN under the Extended-DN control
+// (<GUID=...>;<SID=...>;CN=...): the part after the last ">;". A follow-up
+// searches that DN as its base.
+func plainDN(dn string) string {
+	if !strings.HasPrefix(dn, "<") {
+		return dn
+	}
+	if i := strings.LastIndex(dn, ">;"); i >= 0 {
+		return dn[i+2:]
+	}
+	return dn
 }
 
 // requestsRange reports whether req asks for the attribute name with a range

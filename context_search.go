@@ -140,9 +140,15 @@ func searchWithContext(ctx context.Context, c asyncSearcher, req *ldap.SearchReq
 
 	select {
 	case out := <-done:
-		if out.err == nil && len(out.result.Entries) == 0 && len(out.result.Referrals) == 0 && c.IsClosing() {
+		if out.err == nil && len(out.result.Entries) == 0 && len(out.result.Referrals) == 0 &&
+			len(out.result.Controls) == 0 && c.IsClosing() {
 			// The connection started closing after the check above, and
-			// SearchAsync's goroutine returned without sending.
+			// SearchAsync's goroutine returned without sending. go-ldap
+			// yields nothing for a SearchResultDone without controls
+			// (v3.4.15, decodeSearchResultDone), so an empty answer the
+			// server completed and then closed the connection after reads
+			// the same and is reported as this error too; a Done with
+			// controls, such as a page's paging control, is a result.
 			return nil, ldap.NewError(ldap.ErrorNetwork, errors.New("ldap: connection closed"))
 		}
 		return out.result, out.err
