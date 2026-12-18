@@ -4,6 +4,7 @@ package ldap
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/go-ldap/ldap/v3"
@@ -72,7 +73,7 @@ func (d lockDirectory) handleSchema(req fakeSearch) fakeResult {
 	}
 	types := make([]string, 0, len(d.schema))
 	for i, name := range d.schema {
-		types = append(types, "( 1.3.6.1.4.1.42."+fmtInt(int64(i))+" NAME '"+name+"' EQUALITY generalizedTimeMatch )")
+		types = append(types, "( 1.3.6.1.4.1.42."+strconv.Itoa(i)+" NAME '"+name+"' EQUALITY generalizedTimeMatch )")
 	}
 	return fakeResult{entries: []fakeEntry{{dn: lockSchemaDN, attrs: []fakeAttr{{name: "attributeTypes", values: types}}}}}
 }

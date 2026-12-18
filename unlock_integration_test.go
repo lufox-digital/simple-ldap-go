@@ -319,18 +319,6 @@ func TestIntegrationUnlock_AdministrativeLock(t *testing.T) {
 			require.NoError(t, client.UnlockUserContext(ctx, dn))
 		})
 	}
-}
-
-// TestIntegrationAccountLockState_OpenLDAP covers the lock states that need
-// an administrator's write or a restricted reader.
-func TestIntegrationAccountLockState_OpenLDAP(t *testing.T) {
-	tc := SetupTestContainer(t)
-	defer tc.Close(t)
-
-	policyDN := lockoutFixture(t, tc, time.Hour)
-	client := helpdeskClient(t, tc, policyDN)
-	data := tc.GetTestData()
-	ctx := t.Context()
 
 	t.Run("delete of a value that is no longer held", func(t *testing.T) {
 		// UnlockUser deletes the value it read. When an administrator
@@ -352,6 +340,18 @@ func TestIntegrationAccountLockState_OpenLDAP(t *testing.T) {
 
 		require.NoError(t, client.UnlockUserIncludingAdministrativeLockContext(ctx, dn))
 	})
+}
+
+// TestIntegrationAccountLockState_OpenLDAP covers the lock states that need
+// an administrator's write or a restricted reader.
+func TestIntegrationAccountLockState_OpenLDAP(t *testing.T) {
+	tc := SetupTestContainer(t)
+	defer tc.Close(t)
+
+	policyDN := lockoutFixture(t, tc, time.Hour)
+	client := helpdeskClient(t, tc, policyDN)
+	data := tc.GetTestData()
+	ctx := t.Context()
 
 	t.Run("expired lock", func(t *testing.T) {
 		dn := "uid=bwilson," + tc.UsersOU
