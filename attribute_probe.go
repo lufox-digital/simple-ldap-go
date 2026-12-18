@@ -14,7 +14,6 @@ const anyObject = "(objectClass=*)"
 // attributeProbe tells an attribute an entry does not hold from one the bound
 // account may not read: a search result leaves out both.
 type attributeProbe struct {
-	ctx    context.Context // the context search ends with
 	search searchFunc
 	server string
 }
@@ -38,15 +37,16 @@ func (p *attributeProbe) matchesAbsent(dn, attr string) (bool, error) {
 
 // defines reports whether the subschema that the root DSE names lists the
 // attribute type attr. known is false when the root DSE or the subschema
-// cannot be read; defined is then false too. err is set only when the context
-// ended during a read, which is no answer about the subschema.
-func (p *attributeProbe) defines(attr string) (defined, known bool, err error) {
+// cannot be read; defined is then false too. err is set only when ctx, the
+// context the probe's searches end with, ended during a read, which is no
+// answer about the subschema.
+func (p *attributeProbe) defines(ctx context.Context, attr string) (defined, known bool, err error) {
 	root, err := p.search(ldap.NewSearchRequest(
 		"", ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
 		anyObject, []string{"subschemaSubentry"}, nil,
 	))
 	if err != nil {
-		return false, false, p.contextError("read root DSE", err)
+		return false, false, p.contextError(ctx, "read root DSE", err)
 	}
 	if len(root.Entries) == 0 || root.Entries[0].GetAttributeValue("subschemaSubentry") == "" {
 		return false, false, nil
@@ -56,7 +56,7 @@ func (p *attributeProbe) defines(attr string) (defined, known bool, err error) {
 		"(objectClass=subschema)", []string{"attributeTypes"}, nil,
 	))
 	if err != nil {
-		return false, false, p.contextError("read subschema", err)
+		return false, false, p.contextError(ctx, "read subschema", err)
 	}
 	if len(res.Entries) == 0 || len(res.Entries[0].GetAttributeValues("attributeTypes")) == 0 {
 		return false, false, nil
@@ -71,10 +71,10 @@ func (p *attributeProbe) defines(attr string) (defined, known bool, err error) {
 	return false, true, nil
 }
 
-// contextError returns err, wrapped, when the probe's context has ended, and
-// nil for any other failure of a read, which leaves the answer unknown.
-func (p *attributeProbe) contextError(operation string, err error) error {
-	if p.ctx.Err() == nil {
+// contextError returns err, wrapped, when ctx has ended, and nil for any
+// other failure of a read, which leaves the answer unknown.
+func (p *attributeProbe) contextError(ctx context.Context, operation string, err error) error {
+	if ctx.Err() == nil {
 		return nil
 	}
 	return WrapLDAPError(operation, p.server, err)

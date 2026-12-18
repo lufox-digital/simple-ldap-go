@@ -167,7 +167,7 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, dn string, includeAdministrati
 // ErrUnlockNotSupported, bare as before, so callers that compare with == keep
 // working.
 func (l *LDAP) confirmNotLocked(ctx context.Context, search searchFunc, dn string) error {
-	probe := &attributeProbe{ctx: ctx, search: search, server: l.config.Server}
+	probe := &attributeProbe{search: search, server: l.config.Server}
 	matched, err := probe.matchesAbsent(dn, ppolicyLockedTime)
 	if err != nil {
 		return err
@@ -175,7 +175,7 @@ func (l *LDAP) confirmNotLocked(ctx context.Context, search searchFunc, dn strin
 	if !matched {
 		return ErrUnlockNotSupported
 	}
-	defined, _, err := probe.defines(ppolicyLockedTime)
+	defined, _, err := probe.defines(ctx, ppolicyLockedTime)
 	if err != nil {
 		return err
 	}

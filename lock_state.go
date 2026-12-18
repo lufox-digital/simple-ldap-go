@@ -140,10 +140,10 @@ func (l *LDAP) ppolicyAccountLockState(ctx context.Context, search searchFunc, d
 		return AccountLockState{Status: AccountLockUnknown}, nil
 	}
 
-	probe := &attributeProbe{ctx: ctx, search: search, server: l.config.Server}
+	probe := &attributeProbe{search: search, server: l.config.Server}
 	lockedTime := entry.GetAttributeValue(ppolicyLockedTime)
 	tmpLockoutEnd := entry.GetAttributeValue(ppolicyTmpLockoutEnd)
-	if absent, err := lockAttributesAbsent(probe, dn, lockedTime, tmpLockoutEnd); err != nil || !absent {
+	if absent, err := lockAttributesAbsent(ctx, probe, dn, lockedTime, tmpLockoutEnd); err != nil || !absent {
 		return AccountLockState{Status: AccountLockUnknown}, err
 	}
 	if lockedTime == "" && tmpLockoutEnd == "" {
@@ -173,13 +173,13 @@ func (l *LDAP) ppolicyAccountLockState(ctx context.Context, search searchFunc, d
 // or when the subschema can be read and does not define it: OpenLDAP 2.4 has
 // no temporary lockout, and an attribute the server does not define holds
 // nothing.
-func lockAttributesAbsent(probe *attributeProbe, dn, lockedTime, tmpLockoutEnd string) (bool, error) {
+func lockAttributesAbsent(ctx context.Context, probe *attributeProbe, dn, lockedTime, tmpLockoutEnd string) (bool, error) {
 	if lockedTime == "" {
 		matched, err := probe.matchesAbsent(dn, ppolicyLockedTime)
 		if err != nil || !matched {
 			return false, err
 		}
-		if defined, _, err := probe.defines(ppolicyLockedTime); err != nil || !defined {
+		if defined, _, err := probe.defines(ctx, ppolicyLockedTime); err != nil || !defined {
 			return false, err
 		}
 	}
@@ -188,7 +188,7 @@ func lockAttributesAbsent(probe *attributeProbe, dn, lockedTime, tmpLockoutEnd s
 		if err != nil || matched {
 			return matched, err
 		}
-		defined, known, err := probe.defines(ppolicyTmpLockoutEnd)
+		defined, known, err := probe.defines(ctx, ppolicyTmpLockoutEnd)
 		return known && !defined, err
 	}
 	return true, nil
