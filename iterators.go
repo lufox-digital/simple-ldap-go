@@ -4,6 +4,7 @@ import (
 	"context"
 	"iter"
 	"log/slog"
+	"slices"
 
 	"github.com/go-ldap/ldap/v3"
 )
@@ -24,7 +25,9 @@ import (
 // caller decides whether to stop. The iteration ends after the error when ctx
 // has ended or the connection is lost, since every later follow-up would fail
 // the same way. Attributes the request itself names with a range option are
-// passed through unchanged.
+// passed through unchanged, and so is every entry of a request that carries a
+// control the follow-ups do not repeat (see followUpControls), such as ASQ or
+// DirSync.
 func (l *LDAP) SearchIter(ctx context.Context, searchRequest *ldap.SearchRequest) iter.Seq2[*ldap.Entry, error] {
 	return func(yield func(*ldap.Entry, error) bool) {
 		// Get connection with circuit breaker protection
@@ -91,7 +94,9 @@ func (l *LDAP) yieldCompletedEntry(ctx context.Context, conn *ldap.Conn, search 
 // list finders do; the call waits at most 5 seconds for that request's answer.
 // A caller that stops the loop before the last page, at an entry or at an
 // error, gets the same: the paged search is abandoned before the iterator
-// returns.
+// returns. The pages carry the request's controls followed by the
+// iterator's paging control, on a copy, so searchRequest is unchanged when
+// the iterator returns.
 func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRequest, pageSize uint32) iter.Seq2[*ldap.Entry, error] {
 	return func(yield func(*ldap.Entry, error) bool) {
 		// Get connection with circuit breaker protection
@@ -108,8 +113,15 @@ func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRe
 			}
 		}()
 
+		// The pages go out on a copy: the caller's controls followed by the
+		// paging control, which the iterator advances and the abandon sets
+		// to size 0, so the caller's request is unchanged on return. A
+		// paging control of the caller's is replaced.
 		pagingControl := ldap.NewControlPaging(pageSize)
-		searchRequest.Controls = []ldap.Control{pagingControl}
+		pagedRequest := *searchRequest
+		pagedRequest.Controls = append(slices.DeleteFunc(slices.Clone(searchRequest.Controls), func(c ldap.Control) bool {
+			return c.GetControlType() == ldap.ControlTypePaging
+		}), pagingControl)
 		search := boundedSearch(ctx, conn)
 		abandon := func(req *ldap.SearchRequest) (*ldap.SearchResult, error) {
 			return searchBounded(conn, req, abandonTimeout)
@@ -118,7 +130,7 @@ func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRe
 		// before the last page leaves no search open on the pooled
 		// connection.
 		quit := func(cookie []byte) {
-			l.abandonPagedSearch("SearchPagedIter", abandon, searchRequest, pagingControl, cookie)
+			l.abandonPagedSearch("SearchPagedIter", abandon, &pagedRequest, pagingControl, cookie)
 		}
 		// stop abandons the paged search at cookie and yields err.
 		stop := func(cookie []byte, err error) {
@@ -134,7 +146,7 @@ func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRe
 				return
 			}
 
-			response, err := search(searchRequest)
+			response, err := search(&pagedRequest)
 			if err != nil {
 				// A page that arrived as the context ended still carries
 				// the cookie the server needs to drop the search.

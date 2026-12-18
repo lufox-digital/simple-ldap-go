@@ -3,6 +3,7 @@ package ldap
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -173,29 +174,159 @@ func TestSearchIter_FollowUpsCarryTheCallerControls(t *testing.T) {
 	client := newFakeClient(t, server, &PoolConfig{MaxConnections: 1, MinConnections: 1})
 
 	req := subtreeRequest("cn", "member")
-	req.Controls = []ldap.Control{
-		ldap.NewControlString(ldap.ControlTypeMicrosoftExtendedDN, false, ""),
-		ldap.NewControlMicrosoftShowDeleted(),
-	}
+	req.Controls = forwardedControls()
 	_, err := drainEntries(client.SearchIter(context.Background(), req))
 	require.NoError(t, err)
 
-	want := []string{ldap.ControlTypeMicrosoftExtendedDN, ldap.ControlTypeMicrosoftShowDeleted}
+	want := controlTypes(forwardedControls())
 	assert.Equal(t, [][]string{want, want}, recordedFollowUpControls(server))
 }
 
-// The paging control belongs to the paged search; a follow-up that carried it
-// would start a paged search of its own.
-func TestSearchPagedIter_FollowUpsLeaveOutThePagingControl(t *testing.T) {
+// forwardedControls are the controls a range follow-up repeats: each leaves
+// the target of a base search unchanged.
+func forwardedControls() []ldap.Control {
+	return []ldap.Control{
+		ldap.NewControlString(ldap.ControlTypeMicrosoftExtendedDN, false, ""),
+		ldap.NewControlMicrosoftShowDeleted(),
+		ldap.NewControlString(ldap.ControlTypeMicrosoftShowRecycled, false, ""),
+		ldap.NewControlString(ldap.ControlTypeMicrosoftShowDeactivatedLink, false, ""),
+		ldap.NewControlString(ldap.ControlTypeMicrosoftSDFlags, false, ""),
+		ldap.NewControlString(ldap.ControlTypeMicrosoftDomainScope, false, ""),
+	}
+}
+
+func controlTypes(controls []ldap.Control) []string {
+	types := make([]string, 0, len(controls))
+	for _, c := range controls {
+		types = append(types, c.GetControlType())
+	}
+	return types
+}
+
+// SearchPagedIter sends the caller's controls with every page, followed by
+// its paging control, and repeats them without the paging control in the
+// follow-ups; a follow-up that carried it would start a paged search of its
+// own.
+func TestSearchPagedIter_ForwardsTheCallerControls(t *testing.T) {
 	t.Parallel()
 
 	p := &pagedDirectory{dir: rangedEntries(), maxPageSize: 2}
 	server := newFakeLDAPServer(t, p.handle)
 	client := newFakeClient(t, server, &PoolConfig{MaxConnections: 1, MinConnections: 1})
 
-	_, err := drainEntries(client.SearchPagedIter(context.Background(), subtreeRequest("cn", "member"), 2))
+	req := subtreeRequest("cn", "member")
+	req.Controls = forwardedControls()
+	_, err := drainEntries(client.SearchPagedIter(context.Background(), req, 2))
 	require.NoError(t, err)
-	assert.Equal(t, [][]string{nil, nil}, recordedFollowUpControls(server))
+
+	want := controlTypes(forwardedControls())
+	assert.Equal(t, [][]string{want, want}, recordedFollowUpControls(server))
+	var pages [][]string
+	for _, s := range server.recorded() {
+		if s.scope == int64(ldap.ScopeWholeSubtree) {
+			pages = append(pages, s.controls)
+		}
+	}
+	withPaging := append(slices.Clone(want), ldap.ControlTypePaging)
+	assert.Equal(t, [][]string{withPaging, withPaging}, pages)
+}
+
+// A control other than those in forwardedControls can change what a base
+// search on the entry returns (ASQ searches the entries a DN attribute names,
+// DirSync returns changed values only), so the iterators leave the ranges of
+// such a search as the server sent them and send no follow-up.
+func TestSearchIters_OtherControlLeavesRangesAlone(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		control ldap.Control
+		attrs   []fakeAttr
+	}{
+		{name: "ASQ", control: ldap.NewControlString(ldap.ControlTypeMicrosoftASQ, true, ""),
+			attrs: []fakeAttr{{name: "member;range=0-1", values: []string{"CN=a", "CN=b"}}}},
+		{name: "DirSync", control: ldap.NewControlString(ldap.ControlTypeDirSync, true, ""),
+			attrs: []fakeAttr{
+				{name: "member;range=1-1", values: []string{"CN=added"}},
+				{name: "member;range=0-0", values: []string{"CN=removed"}},
+			}},
+	}
+	iterators := map[string]func(*LDAP, *ldap.SearchRequest) func(func(*ldap.Entry, error) bool){
+		"SearchIter": func(l *LDAP, req *ldap.SearchRequest) func(func(*ldap.Entry, error) bool) {
+			return l.SearchIter(context.Background(), req)
+		},
+		"SearchPagedIter": func(l *LDAP, req *ldap.SearchRequest) func(func(*ldap.Entry, error) bool) {
+			return l.SearchPagedIter(context.Background(), req, 10)
+		},
+	}
+	for _, tt := range tests {
+		for name, iterate := range iterators {
+			t.Run(tt.name+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				server := newFakeLDAPServer(t, func(fakeSearch) fakeResult {
+					return fakeResult{entries: []fakeEntry{{dn: bigGroupDN, attrs: tt.attrs}}}
+				})
+				client := newFakeClient(t, server, &PoolConfig{MaxConnections: 1, MinConnections: 1})
+
+				req := subtreeRequest("member")
+				req.Controls = []ldap.Control{tt.control}
+				entries, err := drainEntries(iterate(client, req))
+				require.NoError(t, err)
+				require.Len(t, entries, 1)
+				var got []fakeAttr
+				for _, a := range entries[0].Attributes {
+					got = append(got, fakeAttr{name: a.Name, values: a.Values})
+				}
+				assert.Equal(t, tt.attrs, got, "the entry comes back as the server sent it")
+				assert.Empty(t, recordedFollowUpControls(server), "no follow-up")
+			})
+		}
+	}
+}
+
+// A paging control in the caller's request is replaced by the iterator's,
+// so each page carries one.
+func TestSearchPagedIter_ReplacesACallerPagingControl(t *testing.T) {
+	t.Parallel()
+
+	p := &pagedDirectory{dir: rangedEntries(), maxPageSize: 2}
+	server := newFakeLDAPServer(t, p.handle)
+	client := newFakeClient(t, server, &PoolConfig{MaxConnections: 1, MinConnections: 1})
+
+	req := subtreeRequest("cn")
+	req.Controls = []ldap.Control{ldap.NewControlPaging(500)}
+	entries, err := drainEntries(client.SearchPagedIter(context.Background(), req, 2))
+	require.NoError(t, err)
+	assert.Len(t, entries, 3)
+	for _, s := range server.recorded() {
+		if s.scope == int64(ldap.ScopeWholeSubtree) {
+			assert.Equal(t, []string{ldap.ControlTypePaging}, s.controls)
+		}
+	}
+}
+
+// SearchPagedIter works on a copy of the request: after a stop before the
+// last page, which abandons the paged search, the caller's request still
+// holds its own controls and returns every entry when it is used again.
+func TestSearchPagedIter_LeavesTheRequestUnchanged(t *testing.T) {
+	t.Parallel()
+
+	p := &pagedDirectory{dir: rangedEntries(), maxPageSize: 2}
+	server := newFakeLDAPServer(t, p.handle)
+	client := newFakeClient(t, server, &PoolConfig{MaxConnections: 1, MinConnections: 1})
+
+	req := subtreeRequest("cn", "member")
+	req.Controls = []ldap.Control{ldap.NewControlMicrosoftShowDeleted()}
+	for entry, err := range client.SearchPagedIter(context.Background(), req, 2) {
+		require.NoError(t, err)
+		require.NotNil(t, entry)
+		break
+	}
+	assert.Equal(t, []string{ldap.ControlTypeMicrosoftShowDeleted}, controlTypes(req.Controls))
+
+	entries, err := drainEntries(client.SearchPagedIter(context.Background(), req, 2))
+	require.NoError(t, err)
+	assert.Len(t, entries, 3)
 }
 
 // recordedFollowUpControls lists the control types of every range follow-up.

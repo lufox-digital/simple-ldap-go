@@ -149,8 +149,7 @@ type searchFunc func(*ldap.SearchRequest) (*ldap.SearchResult, error)
 // followAttributeRanges requests "<name>;range=<next>-*" on dn until the server
 // answers with a final range, passing each chunk's values to emit. emit
 // returning false stops the retrieval without an error. Each request carries
-// controls, the controls of the search that returned the entry without its
-// paging control (see followUpControls).
+// controls (see followUpControls).
 //
 // A follow-up that holds plain values of the attribute ends the retrieval with
 // those values. A follow-up that holds no form of the attribute at all is an
@@ -221,7 +220,7 @@ func (l *LDAP) searchWithRanges(ctx context.Context, operation string, search se
 	}
 	for _, entry := range r.Entries {
 		for _, name := range ranged {
-			if err := l.completeRanges(ctx, operation, search, entry, name, followUpControls(req.Controls)); err != nil {
+			if err := l.completeRanges(ctx, operation, search, entry, name, nil); err != nil {
 				return nil, err
 			}
 		}
@@ -287,9 +286,11 @@ func (l *LDAP) completeRanges(ctx context.Context, operation string, search sear
 // An attribute that req itself requests with a range option is left as the
 // server returned it: such a caller reads the ranges on its own, and its first
 // range need not start at 0. A types-only search carries no values to
-// complete.
+// complete, and a search with a control that followUpControls does not repeat
+// is left as the server returned it.
 func (l *LDAP) completeEntryRanges(ctx context.Context, operation string, search searchFunc, req *ldap.SearchRequest, entry *ldap.Entry) error {
-	if req.TypesOnly {
+	controls, ok := followUpControls(req.Controls)
+	if req.TypesOnly || !ok {
 		return nil
 	}
 
@@ -308,7 +309,6 @@ func (l *LDAP) completeEntryRanges(ctx context.Context, operation string, search
 		}
 	}
 
-	controls := followUpControls(req.Controls)
 	for _, name := range names {
 		if err := l.completeRanges(ctx, operation, search, entry, name, controls); err != nil {
 			return err
@@ -317,18 +317,36 @@ func (l *LDAP) completeEntryRanges(ctx context.Context, operation string, search
 	return nil
 }
 
-// followUpControls returns the controls a range follow-up repeats: those of
-// the search that returned the entry, so that controls such as Extended-DN or
-// Show-Deleted apply to every range and not only the first, without the
-// paging control, which belongs to that search alone.
-func followUpControls(controls []ldap.Control) []ldap.Control {
-	var out []ldap.Control
+// rangeFollowUpControlTypes are the controls a range follow-up repeats. Each
+// leaves the target of a base search on the entry unchanged, and without it
+// the later ranges would come back in another form (Extended-DN, SD-Flags)
+// or not at all (Show-Deleted and its relatives on a deleted object).
+var rangeFollowUpControlTypes = []string{
+	ldap.ControlTypeMicrosoftExtendedDN,
+	ldap.ControlTypeMicrosoftShowDeleted,
+	ldap.ControlTypeMicrosoftShowRecycled,
+	ldap.ControlTypeMicrosoftShowDeactivatedLink,
+	ldap.ControlTypeMicrosoftSDFlags,
+	ldap.ControlTypeMicrosoftDomainScope,
+}
+
+// followUpControls returns the controls of the search that returned an entry
+// that its range follow-ups repeat: those in rangeFollowUpControlTypes,
+// without the paging control, which belongs to that search alone. ok is
+// false when the search carries any other control: such a control (ASQ,
+// DirSync, sorting, VLV, an unknown one) can change what a base search on the
+// entry returns, so the ranges are not completed.
+func followUpControls(controls []ldap.Control) (forward []ldap.Control, ok bool) {
 	for _, control := range controls {
-		if control.GetControlType() != ldap.ControlTypePaging {
-			out = append(out, control)
+		switch controlType := control.GetControlType(); {
+		case controlType == ldap.ControlTypePaging:
+		case slices.Contains(rangeFollowUpControlTypes, controlType):
+			forward = append(forward, control)
+		default:
+			return nil, false
 		}
 	}
-	return out
+	return forward, true
 }
 
 // requestsRange reports whether req asks for the attribute name with a range
