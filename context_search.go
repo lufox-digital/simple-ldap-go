@@ -13,6 +13,12 @@ import (
 // abandon the search on the server instead of leaving its cursor open.
 var searchResponseGrace = 50 * time.Millisecond
 
+// asyncSearcher is the part of *ldap.Conn that searchWithContext uses.
+type asyncSearcher interface {
+	IsClosing() bool
+	SearchAsync(ctx context.Context, searchRequest *ldap.SearchRequest, bufferSize int) ldap.Response
+}
+
 type searchOutcome struct {
 	result *ldap.SearchResult
 	err    error
@@ -111,10 +117,12 @@ func boundedSearch(ctx context.Context, c *ldap.Conn) searchFunc {
 // caller's deadline. A cancellation while a page is in flight sends an abandon
 // only when the page arrives within searchResponseGrace. The other operations
 // that take a ctx still call Conn.Search; issue #286 tracks them.
-func searchWithContext(ctx context.Context, c *ldap.Conn, req *ldap.SearchRequest) (*ldap.SearchResult, error) {
+func searchWithContext(ctx context.Context, c asyncSearcher, req *ldap.SearchRequest) (*ldap.SearchResult, error) {
 	// A closing connection answers nothing: SearchAsync's goroutine returns
 	// without a message, so Next is false and Err is nil, which a caller would
-	// read as "no such user" instead of a connection error.
+	// read as "no such user" instead of a connection error. The check is
+	// repeated after an empty answer, for a connection that started closing
+	// in between.
 	if c.IsClosing() {
 		return nil, ldap.NewError(ldap.ErrorNetwork, errors.New("ldap: connection closed"))
 	}
@@ -132,6 +140,11 @@ func searchWithContext(ctx context.Context, c *ldap.Conn, req *ldap.SearchReques
 
 	select {
 	case out := <-done:
+		if out.err == nil && len(out.result.Entries) == 0 && len(out.result.Referrals) == 0 && c.IsClosing() {
+			// The connection started closing after the check above, and
+			// SearchAsync's goroutine returned without sending.
+			return nil, ldap.NewError(ldap.ErrorNetwork, errors.New("ldap: connection closed"))
+		}
 		return out.result, out.err
 	case <-ctx.Done():
 		return finishAfterContext(ctx, done, stop)
