@@ -261,7 +261,7 @@ func yieldGroupMembers(ctx context.Context, search searchFunc, entry *ldap.Entry
 		return false
 	}
 	if members.more {
-		err := followAttributeRanges(ctx, search, entry.DN, "member", members.next, emit)
+		err := followAttributeRanges(ctx, search, entry.DN, "member", members.next, nil, emit)
 		if stopped {
 			return false
 		}

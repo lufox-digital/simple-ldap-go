@@ -162,6 +162,53 @@ func TestSearchPagedIter_CompletesADRanges(t *testing.T) {
 	assert.Equal(t, []string{"member;range=10-*", "member;range=20-*"}, followUpAttributes(server))
 }
 
+// A range follow-up repeats the caller's controls: with Extended-DN the
+// later values must come back in the same form as the first range, and with
+// Show-Deleted a follow-up on a deleted object must find it.
+func TestSearchIter_FollowUpsCarryTheCallerControls(t *testing.T) {
+	t.Parallel()
+
+	dir := rangedEntries()
+	server := newFakeLDAPServer(t, dir.handle)
+	client := newFakeClient(t, server, &PoolConfig{MaxConnections: 1, MinConnections: 1})
+
+	req := subtreeRequest("cn", "member")
+	req.Controls = []ldap.Control{
+		ldap.NewControlString(ldap.ControlTypeMicrosoftExtendedDN, false, ""),
+		ldap.NewControlMicrosoftShowDeleted(),
+	}
+	_, err := drainEntries(client.SearchIter(context.Background(), req))
+	require.NoError(t, err)
+
+	want := []string{ldap.ControlTypeMicrosoftExtendedDN, ldap.ControlTypeMicrosoftShowDeleted}
+	assert.Equal(t, [][]string{want, want}, recordedFollowUpControls(server))
+}
+
+// The paging control belongs to the paged search; a follow-up that carried it
+// would start a paged search of its own.
+func TestSearchPagedIter_FollowUpsLeaveOutThePagingControl(t *testing.T) {
+	t.Parallel()
+
+	p := &pagedDirectory{dir: rangedEntries(), maxPageSize: 2}
+	server := newFakeLDAPServer(t, p.handle)
+	client := newFakeClient(t, server, &PoolConfig{MaxConnections: 1, MinConnections: 1})
+
+	_, err := drainEntries(client.SearchPagedIter(context.Background(), subtreeRequest("cn", "member"), 2))
+	require.NoError(t, err)
+	assert.Equal(t, [][]string{nil, nil}, recordedFollowUpControls(server))
+}
+
+// recordedFollowUpControls lists the control types of every range follow-up.
+func recordedFollowUpControls(server *fakeLDAPServer) [][]string {
+	var out [][]string
+	for _, s := range server.recorded() {
+		if s.scope == int64(ldap.ScopeBaseObject) && len(s.attributes) == 1 && strings.Contains(s.attributes[0], ";range=") {
+			out = append(out, s.controls)
+		}
+	}
+	return out
+}
+
 // followUpAttributes lists the attribute of every base-object search with one
 // ranged attribute, the shape of a range follow-up.
 func followUpAttributes(server *fakeLDAPServer) []string {
