@@ -5,7 +5,9 @@ package ldap
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,37 +83,62 @@ func TestPpolicyLockState(t *testing.T) {
 	}
 }
 
-// lockDirectory answers the searches of AccountLockStateFor: the user entry,
-// the probe for absent lock attributes (requested as "1.1"), and the policy.
+// lockDirectory answers the searches of AccountLockStateFor and UnlockUser:
+// the user entry, the policy, the probes for absent attributes (requested as
+// "1.1" with the filter (!(attr=*))), the root DSE and the subschema.
 type lockDirectory struct {
 	user       []fakeAttr // nil: the user does not exist
-	probeMatch bool
+	hidden     bool       // the user exists, but its search returns no entry
+	unreadable []string   // attributes whose probe does not match
+	schema     []string   // attribute types the subschema lists; nil: no subschema
 	policy     []fakeAttr // nil: the policy does not exist
 	policyCode int64
+	probeCode  int64 // the answer to every probe when not 0
+	rootCode   int64 // the answer to the root DSE search when not 0
+	schemaCode int64 // the answer to the subschema search when not 0
 }
 
 const (
 	lockUserDN   = "uid=jdoe,ou=people,dc=example,dc=com"
 	lockPolicyDN = "cn=lockout,dc=example,dc=com"
+	lockSchemaDN = "cn=Subschema"
 )
 
 func (d lockDirectory) handle(req fakeSearch) fakeResult {
 	switch {
-	case req.base == lockPolicyDN:
-		if d.policyCode != 0 {
-			return fakeResult{resultCode: d.policyCode}
+	case req.base == "" && d.rootCode != 0:
+		return fakeResult{resultCode: d.rootCode}
+	case req.base == lockSchemaDN && d.schemaCode != 0:
+		return fakeResult{resultCode: d.schemaCode}
+	case req.base == "":
+		if d.schema == nil {
+			return fakeResult{entries: []fakeEntry{{dn: ""}}}
 		}
-		if d.policy == nil {
-			return fakeResult{resultCode: ldap.LDAPResultNoSuchObject}
+		return fakeResult{entries: []fakeEntry{{dn: "", attrs: []fakeAttr{{name: "subschemaSubentry", values: []string{lockSchemaDN}}}}}}
+	case req.base == lockSchemaDN:
+		types := make([]string, 0, len(d.schema))
+		for i, name := range d.schema {
+			types = append(types, "( 1.3.6.1.4.1.42."+fmtInt(int64(i))+" NAME '"+name+"' EQUALITY generalizedTimeMatch )")
 		}
-		return fakeResult{entries: []fakeEntry{{dn: lockPolicyDN, attrs: d.policy}}}
-	case d.user == nil:
+		return fakeResult{entries: []fakeEntry{{dn: lockSchemaDN, attrs: []fakeAttr{{name: "attributeTypes", values: types}}}}}
+	case req.base == lockPolicyDN && d.policyCode != 0:
+		return fakeResult{resultCode: d.policyCode}
+	case req.base == lockPolicyDN && d.policy == nil:
 		return fakeResult{resultCode: ldap.LDAPResultNoSuchObject}
+	case req.base == lockUserDN && d.user == nil:
+		return fakeResult{resultCode: ldap.LDAPResultNoSuchObject}
+	case req.base == lockUserDN && d.hidden:
+		return fakeResult{}
+	case len(req.attributes) == 1 && req.attributes[0] == "1.1" && d.probeCode != 0:
+		return fakeResult{resultCode: d.probeCode}
 	case len(req.attributes) == 1 && req.attributes[0] == "1.1":
-		if !d.probeMatch {
+		attr := strings.TrimSuffix(strings.TrimPrefix(req.filter, "(!("), "=*))")
+		if attr == req.filter || slices.Contains(d.unreadable, attr) {
 			return fakeResult{}
 		}
 		return fakeResult{entries: []fakeEntry{{dn: req.base}}}
+	case req.base == lockPolicyDN:
+		return fakeResult{entries: []fakeEntry{{dn: lockPolicyDN, attrs: d.policy}}}
 	default:
 		return fakeResult{entries: []fakeEntry{{dn: req.base, attrs: d.user}}}
 	}
@@ -122,6 +149,7 @@ func TestAccountLockStateFor_OpenLDAP(t *testing.T) {
 
 	lockedAt := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
 	stamp := lockedAt.Format("20060102150405Z")
+	expiredStamp := lockedAt.Add(-2 * time.Hour).Format("20060102150405Z")
 	readablePolicy := []fakeAttr{
 		{name: "pwdAttribute", values: []string{"2.5.4.35"}},
 		{name: "pwdLockout", values: []string{"TRUE"}},
@@ -160,12 +188,72 @@ func TestAccountLockStateFor_OpenLDAP(t *testing.T) {
 			dir:      lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}}, policyCode: ldap.LDAPResultBusy},
 			policyDN: lockPolicyDN,
 			wantErr:  errBusyMatcher},
-		{name: "no lock attributes, probe matches",
-			dir:  lockDirectory{user: []fakeAttr{}, probeMatch: true},
-			want: AccountLockState{Status: AccountNotLocked}},
-		{name: "no lock attributes visible, probe does not match",
+		{name: "no lock attributes, probes match",
 			dir:  lockDirectory{user: []fakeAttr{}},
+			want: AccountLockState{Status: AccountNotLocked}},
+		{name: "no lock attributes visible, probes do not match",
+			dir:  lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountLockedTime", "pwdAccountTmpLockoutEnd"}},
 			want: AccountLockState{Status: AccountLockUnknown}},
+		{name: "probe fails",
+			dir:     lockDirectory{user: []fakeAttr{}, probeCode: ldap.LDAPResultBusy},
+			wantErr: errBusyMatcher},
+		{name: "root DSE read fails",
+			dir:     lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountTmpLockoutEnd"}, rootCode: ldap.LDAPResultBusy},
+			wantErr: errBusyMatcher},
+		{name: "subschema read fails",
+			dir: lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountTmpLockoutEnd"}, schema: []string{"cn"},
+				schemaCode: ldap.LDAPResultBusy},
+			wantErr: errBusyMatcher},
+		{name: "subschema attribute types not readable",
+			dir:  lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountTmpLockoutEnd"}, schema: []string{}},
+			want: AccountLockState{Status: AccountLockUnknown}},
+		{name: "entry not readable",
+			dir:  lockDirectory{user: []fakeAttr{}, hidden: true},
+			want: AccountLockState{Status: AccountLockUnknown}},
+		{name: "temporary lockout not defined by the server (OpenLDAP 2.4)",
+			dir: lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountTmpLockoutEnd"},
+				schema: []string{"pwdAccountLockedTime", "pwdPolicySubentry"}},
+			want: AccountLockState{Status: AccountNotLocked}},
+		{name: "temporary lockout not matched, subschema not readable",
+			dir:  lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountTmpLockoutEnd"}},
+			want: AccountLockState{Status: AccountLockUnknown}},
+		{name: "lock attribute not defined by the server",
+			dir: lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountLockedTime", "pwdAccountTmpLockoutEnd"},
+				schema: []string{"cn"}},
+			want: AccountLockState{Status: AccountLockUnknown}},
+		{name: "lock expired, temporary lockout hidden",
+			dir: lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{expiredStamp}}},
+				unreadable: []string{"pwdAccountTmpLockoutEnd"}, schema: []string{"pwdAccountLockedTime", "pwdAccountTmpLockoutEnd"},
+				policy: readablePolicy},
+			policyDN: lockPolicyDN,
+			want:     AccountLockState{Status: AccountLockUnknown}},
+		{name: "lock expired, temporary lockout absent",
+			dir:      lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{expiredStamp}}}, policy: readablePolicy},
+			policyDN: lockPolicyDN,
+			want:     AccountLockState{Status: AccountNotLocked}},
+		{name: "pwdPolicySubentry not readable",
+			dir: lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}},
+				unreadable: []string{"pwdPolicySubentry"}, policy: readablePolicy},
+			policyDN: lockPolicyDN,
+			want:     AccountLockState{Status: AccountLockUnknown, LockedAt: lockedAt}},
+		{name: "pwdLockout not readable",
+			dir: lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}},
+				unreadable: []string{"pwdLockout"}, policy: withoutAttr(readablePolicy, "pwdLockout")},
+			policyDN: lockPolicyDN,
+			want:     AccountLockState{Status: AccountLockUnknown, LockedAt: lockedAt}},
+		{name: "pwdLockout absent means FALSE",
+			dir:      lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}}, policy: withoutAttr(readablePolicy, "pwdLockout")},
+			policyDN: lockPolicyDN,
+			want:     AccountLockState{Status: AccountNotLocked}},
+		{name: "pwdLockoutDuration not readable",
+			dir: lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}},
+				unreadable: []string{"pwdLockoutDuration"}, policy: withoutAttr(readablePolicy, "pwdLockoutDuration")},
+			policyDN: lockPolicyDN,
+			want:     AccountLockState{Status: AccountLockUnknown, LockedAt: lockedAt}},
+		{name: "pwdLockoutDuration absent locks until an administrator unlocks",
+			dir:      lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}}, policy: withoutAttr(readablePolicy, "pwdLockoutDuration")},
+			policyDN: lockPolicyDN,
+			want:     AccountLockState{Status: AccountLocked, LockedAt: lockedAt}},
 		{name: "user missing",
 			dir:     lockDirectory{},
 			wantErr: ErrUserNotFound},
@@ -190,6 +278,17 @@ func TestAccountLockStateFor_OpenLDAP(t *testing.T) {
 			}
 		})
 	}
+}
+
+// withoutAttr returns attrs without the attribute name.
+func withoutAttr(attrs []fakeAttr, name string) []fakeAttr {
+	out := make([]fakeAttr, 0, len(attrs))
+	for _, a := range attrs {
+		if a.name != name {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // errBusyMatcher marks a case whose error is checked by its LDAP code.

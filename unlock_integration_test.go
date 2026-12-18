@@ -290,8 +290,35 @@ func TestIntegrationAccountLockState_OpenLDAP(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, AccountLockState{Status: AccountLocked}, state)
 
-		require.NoError(t, client.UnlockUserContext(ctx, dn))
-		require.NoError(t, bindAs(t, tc, dn, "password456"), "the unlock lifts an administrative lock too")
+		require.ErrorIs(t, client.UnlockUserContext(ctx, dn), ErrAccountAdministrativelyLocked)
+		locked, _ := lockAttributes(t, tc, dn)
+		assert.Equal(t, "000001010000Z", locked, "UnlockUser leaves an administrative lock")
+		require.True(t, ldap.IsErrorWithCode(bindAs(t, tc, dn, "password456"), ldap.LDAPResultInvalidCredentials),
+			"the account stays locked")
+
+		require.NoError(t, client.UnlockUserIncludingAdministrativeLockContext(ctx, dn))
+		require.NoError(t, bindAs(t, tc, dn, "password456"), "the opt-in lifts an administrative lock")
+	})
+
+	t.Run("delete of a value that is no longer held", func(t *testing.T) {
+		// UnlockUser deletes the value it read. When an administrator
+		// replaced the lock after the read, the server refuses the delete
+		// and the new lock stays.
+		dn := "uid=asmith," + tc.UsersOU
+		setLockedTime(t, tc, dn, "000001010000Z")
+		conn, err := ldap.DialURL(tc.Config.Server)
+		require.NoError(t, err)
+		defer func() { _ = conn.Close() }()
+		require.NoError(t, conn.Bind(helpdeskDN(tc), helpdeskPassword))
+
+		mod := ldap.NewModifyRequest(dn, nil)
+		mod.Delete("pwdAccountLockedTime", []string{"20261218101500Z"})
+		err = conn.Modify(mod)
+		require.True(t, ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchAttribute), "got %v", err)
+		locked, _ := lockAttributes(t, tc, dn)
+		assert.Equal(t, "000001010000Z", locked)
+
+		require.NoError(t, client.UnlockUserIncludingAdministrativeLockContext(ctx, dn))
 	})
 
 	t.Run("expired lock", func(t *testing.T) {

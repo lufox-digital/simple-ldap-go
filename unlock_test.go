@@ -35,53 +35,100 @@ func newFakeOpenLDAPClient(t *testing.T, server *fakeLDAPServer) *LDAP {
 }
 
 // TestUnlockUser_NonActiveDirectory: outside Active Directory the unlock
-// deletes pwdAccountLockedTime, and the server's answer decides the result.
-// A server that does not know the attribute is ErrUnlockNotSupported, which
-// the old name ErrUnlockRequiresActiveDirectory still matches.
+// reads pwdAccountLockedTime and deletes the value it read. An account
+// without the attribute is not locked; an administrative lock is left alone
+// unless the caller asks for it; a server that does not answer the probe for
+// the attribute gives ErrUnlockNotSupported, which the old name
+// ErrUnlockRequiresActiveDirectory still matches.
 func TestUnlockUser_NonActiveDirectory(t *testing.T) {
 	t.Parallel()
 
-	const dn = "uid=testuser,dc=example,dc=com"
+	const stamp = "20261218101500Z"
+	locked := []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}}
 	tests := []struct {
-		name        string
-		code        int64
-		check       func(t *testing.T, err error)
-		unsupported bool
+		name                  string
+		dir                   lockDirectory
+		includeAdministrative bool
+		code                  int64 // the answer to the modify
+		check                 func(t *testing.T, err error)
+		wantDelete            []string // the values of the Delete; nil: no modify is sent
 	}{
-		{name: "locked account is unlocked", code: ldap.LDAPResultSuccess, check: func(t *testing.T, err error) {
-			require.NoError(t, err)
-		}},
-		{name: "account without a lock", code: ldap.LDAPResultNoSuchAttribute, check: func(t *testing.T, err error) {
-			require.NoError(t, err, "unlocking an account that is not locked is no error")
-		}},
-		{name: "server without ppolicy", code: ldap.LDAPResultUndefinedAttributeType, check: func(t *testing.T, err error) {
-			require.ErrorIs(t, err, ErrUnlockNotSupported)
-			assert.Same(t, ErrUnlockRequiresActiveDirectory, err, "returned bare, so a comparison with == still matches")
-		}},
-		{name: "refused", code: ldap.LDAPResultInsufficientAccessRights, check: func(t *testing.T, err error) {
-			require.Error(t, err)
-			assert.NotErrorIs(t, err, ErrUnlockNotSupported)
-			assert.True(t, ldap.IsErrorWithCode(err, ldap.LDAPResultInsufficientAccessRights), "got %v", err)
-		}},
-		{name: "no such user", code: ldap.LDAPResultNoSuchObject, check: func(t *testing.T, err error) {
-			require.ErrorIs(t, err, ErrObjectNotFound)
-		}},
+		{name: "locked account is unlocked", dir: lockDirectory{user: locked},
+			check: func(t *testing.T, err error) { require.NoError(t, err) }, wantDelete: []string{stamp}},
+		{name: "administrative lock is left alone",
+			dir: lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"000001010000Z"}}}},
+			check: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, ErrAccountAdministrativelyLocked)
+				assert.NotErrorIs(t, err, ErrUnlockNotSupported)
+			}},
+		{name: "administrative lock is lifted on request", includeAdministrative: true,
+			dir:   lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"000001010000Z"}}}},
+			check: func(t *testing.T, err error) { require.NoError(t, err) }, wantDelete: []string{"000001010000Z"}},
+		{name: "account without a lock", dir: lockDirectory{user: []fakeAttr{}},
+			check: func(t *testing.T, err error) {
+				require.NoError(t, err, "unlocking an account that is not locked is no error")
+			}},
+		{name: "lock attribute not defined or not readable",
+			dir: lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountLockedTime"}},
+			check: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, ErrUnlockNotSupported)
+				assert.Same(t, ErrUnlockRequiresActiveDirectory, err, "returned bare, so a comparison with == still matches")
+			}},
+		{name: "lock changed between read and delete", dir: lockDirectory{user: locked}, code: ldap.LDAPResultNoSuchAttribute,
+			check: func(t *testing.T, err error) {
+				require.Error(t, err, "a value that is gone may have been replaced by another lock")
+				assert.True(t, ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchAttribute), "got %v", err)
+			}, wantDelete: []string{stamp}},
+		{name: "refused", dir: lockDirectory{user: locked}, code: ldap.LDAPResultInsufficientAccessRights,
+			check: func(t *testing.T, err error) {
+				require.Error(t, err)
+				assert.NotErrorIs(t, err, ErrUnlockNotSupported)
+				assert.True(t, ldap.IsErrorWithCode(err, ldap.LDAPResultInsufficientAccessRights), "got %v", err)
+			}, wantDelete: []string{stamp}},
+		{name: "no such user", dir: lockDirectory{},
+			check: func(t *testing.T, err error) { require.ErrorIs(t, err, ErrObjectNotFound) }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			server := newFakeLDAPServer(t, func(fakeSearch) fakeResult { return fakeResult{} })
+			server := newFakeLDAPServer(t, tt.dir.handle)
 			server.onModify(func(fakeModify) int64 { return tt.code })
 			client := newFakeOpenLDAPClient(t, server)
 
-			tt.check(t, client.UnlockUser(dn))
+			if tt.includeAdministrative {
+				tt.check(t, client.UnlockUserIncludingAdministrativeLock(lockUserDN))
+			} else {
+				tt.check(t, client.UnlockUser(lockUserDN))
+			}
 
-			require.Equal(t, []fakeModify{{dn: dn, changes: []fakeChange{
-				{operation: ldap.DeleteAttribute, attribute: "pwdAccountLockedTime"},
-			}}}, server.recordedModifies(), "a Delete without values, which makes the overlay drop pwdFailureTime too")
+			if tt.wantDelete == nil {
+				assert.Empty(t, server.recordedModifies())
+				return
+			}
+			require.Equal(t, []fakeModify{{dn: lockUserDN, changes: []fakeChange{
+				{operation: ldap.DeleteAttribute, attribute: "pwdAccountLockedTime", values: tt.wantDelete},
+			}}}, server.recordedModifies(), "a Delete of the value read, which makes the overlay drop pwdFailureTime too")
 		})
 	}
+}
+
+func TestUnlockUser_NonActiveDirectoryReadError(t *testing.T) {
+	t.Parallel()
+
+	dir := lockDirectory{user: []fakeAttr{}}
+	server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+		if len(req.attributes) == 1 && req.attributes[0] == "pwdAccountLockedTime" {
+			return fakeResult{resultCode: ldap.LDAPResultBusy}
+		}
+		return dir.handle(req)
+	})
+	server.onModify(func(fakeModify) int64 { return ldap.LDAPResultSuccess })
+	client := newFakeOpenLDAPClient(t, server)
+
+	err := client.UnlockUser(lockUserDN)
+	assert.True(t, ldap.IsErrorWithCode(err, ldap.LDAPResultBusy), "got %v", err)
+	assert.Empty(t, server.recordedModifies())
 }
 
 // TestUnlockUser_NonActiveDirectoryInvalidatesCache: a successful unlock
@@ -89,54 +136,56 @@ func TestUnlockUser_NonActiveDirectory(t *testing.T) {
 func TestUnlockUser_NonActiveDirectoryInvalidatesCache(t *testing.T) {
 	t.Parallel()
 
-	const dn = "uid=testuser,dc=example,dc=com"
-	server := newFakeLDAPServer(t, func(fakeSearch) fakeResult { return fakeResult{} })
+	dir := lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"20261218101500Z"}}}}
+	server := newFakeLDAPServer(t, dir.handle)
 	server.onModify(func(fakeModify) int64 { return ldap.LDAPResultSuccess })
 	client, err := New(Config{Server: server.url(), BaseDN: "dc=example,dc=com", EnableCache: true},
 		"cn=admin,dc=example,dc=com", "secret")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close() })
 
-	require.NoError(t, client.cache.SetWithPrimaryKey("user:dn:"+dn, &User{}, time.Minute, dn))
-	_, found := client.cache.Get("user:dn:" + dn)
+	require.NoError(t, client.cache.SetWithPrimaryKey("user:dn:"+lockUserDN, &User{}, time.Minute, lockUserDN))
+	_, found := client.cache.Get("user:dn:" + lockUserDN)
 	require.True(t, found)
 
-	require.NoError(t, client.UnlockUserContext(context.Background(), dn))
-	_, found = client.cache.Get("user:dn:" + dn)
+	require.NoError(t, client.UnlockUserContext(context.Background(), lockUserDN))
+	_, found = client.cache.Get("user:dn:" + lockUserDN)
 	assert.False(t, found, "the unlock invalidates the cached user")
 }
 
 func TestUnlockUser_NonActiveDirectoryCancelledContext(t *testing.T) {
 	t.Parallel()
 
-	server := newFakeLDAPServer(t, func(fakeSearch) fakeResult { return fakeResult{} })
+	dir := lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"20261218101500Z"}}}}
+	server := newFakeLDAPServer(t, dir.handle)
 	server.onModify(func(fakeModify) int64 { return ldap.LDAPResultSuccess })
 	client := newFakeOpenLDAPClient(t, server)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	require.ErrorIs(t, client.UnlockUserContext(ctx, "uid=testuser,dc=example,dc=com"), context.Canceled)
+	require.ErrorIs(t, client.UnlockUserContext(ctx, lockUserDN), context.Canceled)
 	assert.Empty(t, server.recordedModifies())
 }
 
 func TestUnlockUserForSAMAccountName_NonActiveDirectory(t *testing.T) {
 	t.Parallel()
 
-	const dn = "uid=testuser,dc=example,dc=com"
+	dir := lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"20261218101500Z"}}}}
 	server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
-		return fakeResult{entries: []fakeEntry{{dn: dn, attrs: []fakeAttr{
-			{name: "uid", values: []string{"testuser"}},
-			{name: "cn", values: []string{"Test User"}},
+		if req.scope == ldap.ScopeBaseObject {
+			return dir.handle(req)
+		}
+		return fakeResult{entries: []fakeEntry{{dn: lockUserDN, attrs: []fakeAttr{
+			{name: "uid", values: []string{"jdoe"}},
+			{name: "cn", values: []string{"J Doe"}},
 		}}}}
 	})
-	server.onModify(func(fakeModify) int64 { return ldap.LDAPResultUndefinedAttributeType })
+	server.onModify(func(fakeModify) int64 { return ldap.LDAPResultSuccess })
 	client := newFakeOpenLDAPClient(t, server)
 
-	err := client.UnlockUserForSAMAccountName("testuser")
-
-	require.ErrorIs(t, err, ErrUnlockRequiresActiveDirectory)
+	require.NoError(t, client.UnlockUserForSAMAccountName("jdoe"))
 	require.Len(t, server.recordedModifies(), 1)
-	assert.Equal(t, dn, server.recordedModifies()[0].dn)
+	assert.Equal(t, lockUserDN, server.recordedModifies()[0].dn)
 }
 
 // TestUnlockUser_NoConnection verifies that the unlock methods surface
@@ -167,6 +216,11 @@ func TestUnlockUser_NoConnection(t *testing.T) {
 		t.Run("non-context wrapper exists and behaves the same", func(t *testing.T) {
 			err := client.UnlockUser(dn)
 			assert.Error(t, err, "must fail without a working LDAP server")
+		})
+
+		t.Run("administrative variant surfaces connection error", func(t *testing.T) {
+			assert.Error(t, client.UnlockUserIncludingAdministrativeLockContext(ctx, dn))
+			assert.Error(t, client.UnlockUserIncludingAdministrativeLock(dn))
 		})
 	}
 }

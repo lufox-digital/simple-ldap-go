@@ -97,8 +97,15 @@ const ppolicyPermanentLock = "000001010000Z"
 // and pwdMaxIdle also refuse a sign-in, but are no lockout and are not
 // evaluated.
 //
-// An account the bound user may not read the lock attributes of gives
-// AccountLockUnknown, never AccountNotLocked. A dn that does not exist gives
+// An attribute missing from the entry or the policy counts as absent only
+// when a base search with the filter (!(attribute=*)) matches, which needs a
+// bound account that may search it; otherwise the result is
+// AccountLockUnknown, never AccountNotLocked. Only an absent
+// pwdPolicySubentry falls back to Config.PasswordPolicyDN; an absent
+// pwdLockout means FALSE and an absent pwdLockoutDuration 0.
+// pwdAccountTmpLockoutEnd also counts as absent when the subschema does not
+// define it, as on OpenLDAP 2.4. An entry the bound account may not read
+// gives AccountLockUnknown too. A dn that does not exist gives
 // an error that matches ErrUserNotFound; a policy entry that does not exist
 // gives one that matches ErrPasswordPolicyNotFound.
 func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockState, error) {
@@ -123,33 +130,46 @@ func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockS
 	if err != nil {
 		return AccountLockState{}, err
 	}
+	if entry == nil {
+		// The entry exists but did not match (objectClass=*): the bound
+		// account may not read it.
+		return AccountLockState{Status: AccountLockUnknown}, nil
+	}
 
+	probe := &attributeProbe{search: search, server: l.config.Server}
 	lockedTime := entry.GetAttributeValue(ppolicyLockedTime)
+	if lockedTime == "" {
+		if absent, err := probe.absent(dn, ppolicyLockedTime, false); err != nil || !absent {
+			return AccountLockState{Status: AccountLockUnknown}, err
+		}
+	}
 	tmpLockoutEnd := entry.GetAttributeValue(ppolicyTmpLockoutEnd)
+	if tmpLockoutEnd == "" {
+		// OpenLDAP 2.4 has no temporary lockout and does not define the
+		// attribute; an attribute the server does not define holds nothing.
+		if absent, err := probe.absent(dn, ppolicyTmpLockoutEnd, true); err != nil || !absent {
+			return AccountLockState{Status: AccountLockUnknown}, err
+		}
+	}
 	if lockedTime == "" && tmpLockoutEnd == "" {
-		// Absent and unreadable look the same in an entry. A filter on the
-		// attributes tells them apart: it matches only when the bound
-		// account may compare them and they are absent.
-		probe, err := l.readLockEntry(search, dn,
-			"(&(!("+ppolicyLockedTime+"=*))(!("+ppolicyTmpLockoutEnd+"=*)))", "1.1")
-		if err != nil {
-			return AccountLockState{}, err
-		}
-		if probe == nil {
-			return AccountLockState{Status: AccountLockUnknown}, nil
-		}
 		return AccountLockState{Status: AccountNotLocked}, nil
 	}
 
 	policyDN := entry.GetAttributeValue(ppolicySubentry)
 	if policyDN == "" {
-		policyDN = l.config.PasswordPolicyDN
+		absent, err := probe.absent(dn, ppolicySubentry, false)
+		if err != nil {
+			return AccountLockState{}, err
+		}
+		if absent {
+			policyDN = l.config.PasswordPolicyDN
+		}
 	}
 	if policyDN == "" {
 		return ppolicyLockState(lockedTime, tmpLockoutEnd, nil, time.Now()), nil
 	}
 
-	policy, err := readLockoutPolicy(search, policyDN)
+	policy, err := readLockoutPolicy(search, probe, policyDN)
 	if err != nil {
 		return AccountLockState{}, err
 	}
@@ -205,8 +225,10 @@ type lockoutPolicy struct {
 
 // readLockoutPolicy reads pwdLockout and pwdLockoutDuration. It returns nil
 // when the bound account may not read the policy: pwdAttribute is required in
-// every pwdPolicy entry, so an entry without it was not readable.
-func readLockoutPolicy(search searchFunc, policyDN string) (*lockoutPolicy, error) {
+// every pwdPolicy entry, so an entry without it was not readable. An empty
+// pwdLockout or pwdLockoutDuration takes its default (FALSE, 0) only when the
+// probe proves the policy does not hold it; otherwise the result is nil too.
+func readLockoutPolicy(search searchFunc, probe *attributeProbe, policyDN string) (*lockoutPolicy, error) {
 	res, err := search(ldap.NewSearchRequest(
 		policyDN, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
 		anyObject, []string{"pwdAttribute", "pwdLockout", "pwdLockoutDuration"}, nil,
@@ -222,6 +244,14 @@ func readLockoutPolicy(search searchFunc, policyDN string) (*lockoutPolicy, erro
 	}
 
 	entry := res.Entries[0]
+	for _, name := range []string{"pwdLockout", "pwdLockoutDuration"} {
+		if entry.GetAttributeValue(name) != "" {
+			continue
+		}
+		if absent, err := probe.absent(policyDN, name, false); err != nil || !absent {
+			return nil, err
+		}
+	}
 	policy := &lockoutPolicy{lockout: strings.EqualFold(entry.GetAttributeValue("pwdLockout"), "TRUE")}
 	if seconds, err := strconv.ParseInt(entry.GetAttributeValue("pwdLockoutDuration"), 10, 64); err == nil && seconds > 0 {
 		policy.duration = time.Duration(seconds) * time.Second

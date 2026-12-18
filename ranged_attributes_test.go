@@ -40,6 +40,7 @@ type fakeSearch struct {
 	base       string
 	scope      int64
 	attributes []string
+	filter     string
 	paging     *ldap.ControlPaging // the request's paging control, nil without one
 }
 
@@ -168,6 +169,7 @@ func (s *fakeLDAPServer) serveConn(conn net.Conn, id int) {
 			req := fakeSearch{conn: id}
 			req.base, _ = op.Children[0].Value.(string)
 			req.scope, _ = op.Children[1].Value.(int64)
+			req.filter, _ = ldap.DecompileFilter(op.Children[6])
 			for _, a := range op.Children[7].Children {
 				name, _ := a.Value.(string)
 				req.attributes = append(req.attributes, name)
