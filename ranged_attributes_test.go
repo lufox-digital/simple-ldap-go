@@ -40,6 +40,7 @@ type fakeSearch struct {
 	base       string
 	scope      int64
 	attributes []string
+	filter     string
 	paging     *ldap.ControlPaging // the request's paging control, nil without one
 }
 
@@ -51,7 +52,21 @@ type fakeResult struct {
 	paging     *ldap.ControlPaging // sent with SearchResultDone when not nil
 }
 
-// fakeLDAPServer answers Bind, Search and Unbind on a loopback listener.
+// fakeModify is one modify request as the fake server received it.
+type fakeModify struct {
+	dn      string
+	changes []fakeChange
+}
+
+// fakeChange is one change of a modify request.
+type fakeChange struct {
+	operation int64 // ldap.AddAttribute, ldap.DeleteAttribute or ldap.ReplaceAttribute
+	attribute string
+	values    []string
+}
+
+// fakeLDAPServer answers Bind, Search and Unbind on a loopback listener, and
+// Modify once a test set a handler with onModify.
 type fakeLDAPServer struct {
 	listener net.Listener
 	handle   func(fakeSearch) fakeResult
@@ -60,7 +75,24 @@ type fakeLDAPServer struct {
 	mu       sync.Mutex
 	conns    int
 	searches []fakeSearch
+	modify   func(fakeModify) int64
+	modifies []fakeModify
 	wg       sync.WaitGroup
+}
+
+// onModify makes the server answer each modify request with the result code
+// handle returns for it.
+func (s *fakeLDAPServer) onModify(handle func(fakeModify) int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.modify = handle
+}
+
+// recordedModifies returns the modify requests received so far.
+func (s *fakeLDAPServer) recordedModifies() []fakeModify {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]fakeModify(nil), s.modifies...)
 }
 
 func newFakeLDAPServer(t *testing.T, handle func(fakeSearch) fakeResult) *fakeLDAPServer {
@@ -137,6 +169,7 @@ func (s *fakeLDAPServer) serveConn(conn net.Conn, id int) {
 			req := fakeSearch{conn: id}
 			req.base, _ = op.Children[0].Value.(string)
 			req.scope, _ = op.Children[1].Value.(int64)
+			req.filter, _ = ldap.DecompileFilter(op.Children[6])
 			for _, a := range op.Children[7].Children {
 				name, _ := a.Value.(string)
 				req.attributes = append(req.attributes, name)
@@ -148,10 +181,39 @@ func (s *fakeLDAPServer) serveConn(conn net.Conn, id int) {
 
 			result := s.handle(req)
 			s.writeResult(conn, messageID, result)
+		case ldap.ApplicationModifyRequest:
+			s.mu.Lock()
+			handle := s.modify
+			s.mu.Unlock()
+			if handle == nil {
+				continue // no response, as before modify support
+			}
+			req := parseFakeModify(op)
+			s.mu.Lock()
+			s.modifies = append(s.modifies, req)
+			s.mu.Unlock()
+			s.write(conn, messageID, ldap.ApplicationModifyResponse, nil, handle(req))
 		default:
 			// Abandon and anything else: no response.
 		}
 	}
+}
+
+// parseFakeModify reads the DN and the changes of a ModifyRequest.
+func parseFakeModify(op *ber.Packet) fakeModify {
+	req := fakeModify{}
+	req.dn, _ = op.Children[0].Value.(string)
+	for _, change := range op.Children[1].Children {
+		c := fakeChange{}
+		c.operation, _ = change.Children[0].Value.(int64)
+		c.attribute, _ = change.Children[1].Children[0].Value.(string)
+		for _, v := range change.Children[1].Children[1].Children {
+			value, _ := v.Value.(string)
+			c.values = append(c.values, value)
+		}
+		req.changes = append(req.changes, c)
+	}
+	return req
 }
 
 // pagingControlOf returns the paging control of an LDAP request packet, or

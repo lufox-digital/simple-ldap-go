@@ -228,14 +228,22 @@ Sets the `ACCOUNTDISABLE` bit. The entry and its group memberships are preserved
 func (l *LDAP) UnlockUser(dn string) error
 func (l *LDAP) UnlockUserContext(ctx context.Context, dn string) error
 ```
-Clears an Active Directory lockout by writing `lockoutTime = 0`. Separate from a password reset, so callers that only reset passwords do not need `lockoutTime` write permission. Returns `ErrUnlockRequiresActiveDirectory` on a non-AD server.
+Clears an account lockout. Separate from a password reset, so callers that only reset passwords do not need the lock attribute's write permission. On Active Directory it writes `lockoutTime = 0`. On OpenLDAP with the password policy overlay (slapo-ppolicy) it reads `pwdAccountLockedTime` and deletes the value it read; the overlay then also deletes the account's `pwdFailureTime` values. The bound account needs read and write access to `pwdAccountLockedTime`, not the Relax control. A lock an administrator set on purpose is left in place and gives `ErrAccountAdministrativelyLocked`; `UnlockUserIncludingAdministrativeLock` removes it. That is every value the overlay reads as time 0: `0000-01-01T00:00:00Z` (the documented `000001010000Z`), `1970-01-01T00:00:00Z`, and a time 2^32 seconds from it as the overlay counts (such as `21060206062816Z`), in any GeneralizedTime notation; a value that is no GeneralizedTime is treated the same way. When the value changes between the read and the delete, the server refuses the delete with result code 16 (`noSuchAttribute`) and nothing is removed; the call then reads `pwdAccountLockedTime` again and returns nil when no value is left (the lock expired or someone else removed it), and the refusal when another value is there. Every outcome is logged with the DN: `user_unlocked` (with `administrative_lock_removed`), `user_not_locked`, `user_unlock_failed` at Warn, and `user_unlock_outcome_unknown` at Warn when the context ended before the server answered the delete. A temporary lockout from `pwdMinDelay` (`pwdAccountTmpLockoutEnd`) cannot be lifted and ends by itself. The delete ends when the context ends; if the server has not answered by then, the call returns the context's error, the server may still apply the delete. Whenever the context has ended, the connection is closed instead of going back to the pool, so the pool's health check does not wait on a server that stopped answering. An empty or malformed DN (as `ValidateDN` judges it) gives `ErrInvalidDN` before any request. Unlocking an account that is not locked succeeds when a base search with the filter `(!(pwdAccountLockedTime=*))` matches the entry, which needs a bound account that may search the attribute, and the subschema named by the root DSE defines `pwdAccountLockedTime`. Otherwise the result is `ErrUnlockNotSupported`, which `errors.Is` also matches as the deprecated `ErrUnlockRequiresActiveDirectory`; that includes a root DSE that names no subschema and a read of the root DSE or the subschema that the server answers with `noSuchObject` or `insufficientAccessRights`. Any other failed read (a busy server, a lost connection, an ended context) is returned as that error, and a refusal of the delete keeps its LDAP result code. An entry that the base search does not return, because the bound account may not see it, gives `ErrUserNotFound`.
+
+#### `UnlockUserIncludingAdministrativeLock` / `UnlockUserIncludingAdministrativeLockContext`
+```go
+func (l *LDAP) UnlockUserIncludingAdministrativeLock(dn string) error
+func (l *LDAP) UnlockUserIncludingAdministrativeLockContext(ctx context.Context, dn string) error
+```
+As `UnlockUser`, but on OpenLDAP it also removes the lock an administrator set on purpose (a `pwdAccountLockedTime` the overlay reads as time 0, such as `000001010000Z`), and a value that is no GeneralizedTime. On Active Directory it is the same as `UnlockUser`.
 
 #### `UnlockUserForSAMAccountName` / `UnlockUserForSAMAccountNameContext`
 ```go
 func (l *LDAP) UnlockUserForSAMAccountName(sAMAccountName string) error
 func (l *LDAP) UnlockUserForSAMAccountNameContext(ctx context.Context, sAMAccountName string) error
 ```
-Resolves the sAMAccountName to a DN and unlocks that account.
+Resolves the sAMAccountName (on OpenLDAP the uid) to a DN and unlocks that account.
+
 
 ### Bulk Operations
 
