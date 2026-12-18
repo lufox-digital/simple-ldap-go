@@ -89,6 +89,9 @@ func (l *LDAP) yieldCompletedEntry(ctx context.Context, conn *ldap.Conn, search 
 // ended or the connection was lost, the paged search is abandoned on the
 // server with a request for zero entries that carries the last cookie, as the
 // list finders do; the call waits at most 5 seconds for that request's answer.
+// A caller that stops the loop before the last page, at an entry or at an
+// error, gets the same: the paged search is abandoned before the iterator
+// returns.
 func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRequest, pageSize uint32) iter.Seq2[*ldap.Entry, error] {
 	return func(yield func(*ldap.Entry, error) bool) {
 		// Get connection with circuit breaker protection
@@ -111,9 +114,15 @@ func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRe
 		abandon := func(req *ldap.SearchRequest) (*ldap.SearchResult, error) {
 			return searchBounded(conn, req, abandonTimeout)
 		}
+		// quit abandons the paged search at cookie; a caller that stops
+		// before the last page leaves no search open on the pooled
+		// connection.
+		quit := func(cookie []byte) {
+			l.abandonPagedSearch("SearchPagedIter", abandon, searchRequest, pagingControl, cookie)
+		}
 		// stop abandons the paged search at cookie and yields err.
 		stop := func(cookie []byte, err error) {
-			l.abandonPagedSearch("SearchPagedIter", abandon, searchRequest, pagingControl, cookie)
+			quit(cookie)
 			yield(nil, err)
 		}
 
@@ -152,6 +161,7 @@ func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRe
 						return
 					}
 					if !yield(nil, err) {
+						quit(cookie)
 						return
 					}
 					continue
@@ -159,6 +169,7 @@ func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRe
 
 				if !yield(entry, nil) {
 					// Caller terminated iteration early
+					quit(cookie)
 					return
 				}
 			}

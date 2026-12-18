@@ -387,7 +387,12 @@ func TestSearchPagedIter_CancelSendsAbandon(t *testing.T) {
 	}
 	require.ErrorIs(t, lastErr, context.Canceled)
 	assert.Len(t, got, 2)
+	assert.Equal(t, []string{"/page", "2/abandon"}, pagedRequests(server))
+}
 
+// pagedRequests lists the paged searches the server received as
+// "<cookie>/page" or, for a request for zero entries, "<cookie>/abandon".
+func pagedRequests(server *fakeLDAPServer) []string {
 	var pages []string
 	for _, s := range server.recorded() {
 		if s.paging == nil {
@@ -399,7 +404,57 @@ func TestSearchPagedIter_CancelSendsAbandon(t *testing.T) {
 		}
 		pages = append(pages, string(s.paging.Cookie)+"/"+kind)
 	}
-	assert.Equal(t, []string{"/page", "2/abandon"}, pages)
+	return pages
+}
+
+// A caller that stops before the last page leaves no paged search open on the
+// pooled connection: the iterator abandons it, whether the caller stopped at
+// an entry or at a failed range follow-up. After the last page there is
+// nothing to abandon.
+func TestSearchPagedIter_EarlyStopAbandons(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		stop  func(n int, entry *ldap.Entry, err error) bool
+		want  []string
+		calls int
+	}{
+		{name: "break at the first entry", stop: func(n int, _ *ldap.Entry, _ error) bool { return n == 1 },
+			want: []string{"/page", "2/abandon"}, calls: 1},
+		{name: "break at a failed range follow-up", stop: func(_ int, _ *ldap.Entry, err error) bool { return err != nil },
+			want: []string{"/page", "2/abandon"}, calls: 2},
+		{name: "break at the last entry", stop: func(n int, _ *ldap.Entry, _ error) bool { return n == 3 },
+			want: []string{"/page", "2/page"}, calls: 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := &pagedDirectory{dir: rangedEntries(), maxPageSize: 2}
+			server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+				switch {
+				case len(req.attributes) == 1 && req.attributes[0] == "member;range=10-*":
+					return fakeResult{resultCode: ldap.LDAPResultBusy}
+				case req.paging == nil:
+					return p.dir.handle(req)
+				default:
+					return p.handle(req)
+				}
+			})
+			client := newFakeClient(t, server, nil)
+
+			calls := 0
+			for entry, err := range client.SearchPagedIter(context.Background(), subtreeRequest("cn", "member"), 2) {
+				calls++
+				if tt.stop(calls, entry, err) {
+					break
+				}
+			}
+			assert.Equal(t, tt.calls, calls)
+			assert.Equal(t, tt.want, pagedRequests(server))
+		})
+	}
 }
 
 // SearchIter honours EnforceSizeLimit as Conn.Search does: more entries than
