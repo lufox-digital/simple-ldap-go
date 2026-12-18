@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`AccountLockStateFor` reports whether an account is locked.** It reads the lock live from Active Directory (`msDS-User-Account-Control-Computed`) or from the OpenLDAP password policy overlay and returns locked, not locked or unknown ([#300](https://github.com/lufox-digital/simple-ldap-go/pull/300)).
+
 ## [v1.21.0] - 2026-12-18
 
 ### Changed

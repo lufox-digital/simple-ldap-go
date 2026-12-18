@@ -42,34 +42,46 @@ func (p *attributeProbe) matchesAbsent(dn, attr string) (bool, error) {
 // failed read, such as a busy server, a lost connection or an ended context,
 // is returned, since a later call may read the subschema.
 func (p *attributeProbe) defines(attr string) (bool, error) {
+	defined, _, err := p.lookupType(attr)
+	return defined, err
+}
+
+// lookupType reports whether the subschema that the root DSE names lists the
+// attribute type attr. readable is false, and defined with it, when the root
+// DSE names no subschema, the subschema shows no attribute types, or the
+// server answers the read with noSuchObject or insufficientAccessRights: these
+// answers hold for the bound account until the directory changes. Any other
+// failed read, such as a busy server, a lost connection or an ended context,
+// is returned, since a later call may read the subschema.
+func (p *attributeProbe) lookupType(attr string) (defined, readable bool, err error) {
 	root, err := p.search(ldap.NewSearchRequest(
 		"", ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
 		anyObject, []string{"subschemaSubentry"}, nil,
 	))
 	if err != nil {
-		return false, p.readError("read root DSE", err)
+		return false, false, p.readError("read root DSE", err)
 	}
 	if len(root.Entries) == 0 || root.Entries[0].GetAttributeValue("subschemaSubentry") == "" {
-		return false, nil
+		return false, false, nil
 	}
 	res, err := p.search(ldap.NewSearchRequest(
 		root.Entries[0].GetAttributeValue("subschemaSubentry"), ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
 		"(objectClass=subschema)", []string{"attributeTypes"}, nil,
 	))
 	if err != nil {
-		return false, p.readError("read subschema", err)
+		return false, false, p.readError("read subschema", err)
 	}
-	if len(res.Entries) == 0 {
-		return false, nil
+	if len(res.Entries) == 0 || len(res.Entries[0].GetAttributeValues("attributeTypes")) == 0 {
+		return false, false, nil
 	}
 	for _, description := range res.Entries[0].GetAttributeValues("attributeTypes") {
 		for _, name := range attributeTypeNames(description) {
 			if strings.EqualFold(name, attr) {
-				return true, nil
+				return true, true, nil
 			}
 		}
 	}
-	return false, nil
+	return false, true, nil
 }
 
 // readError returns nil for a refusal that is definite for the bound account

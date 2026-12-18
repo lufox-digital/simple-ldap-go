@@ -26,8 +26,8 @@ const helpdeskPassword = "helpdesk123"
 
 // lockoutFixture loads the ppolicy overlay with a default policy that locks an
 // account for lockoutDuration after lockoutMaxFailure failed binds, and adds
-// the help desk account.
-func lockoutFixture(t *testing.T, tc *TestContainer, lockoutDuration time.Duration) {
+// the help desk account. It returns the policy DN.
+func lockoutFixture(t *testing.T, tc *TestContainer, lockoutDuration time.Duration) string {
 	t.Helper()
 
 	policyDN := "cn=lockout," + tc.BaseDN
@@ -60,6 +60,7 @@ func lockoutFixture(t *testing.T, tc *TestContainer, lockoutDuration time.Durati
 	})
 	require.NoError(t, cfg.Modify(mod), "grant the help desk its rights")
 
+	return policyDN
 }
 
 func adminConn(t *testing.T, tc *TestContainer) *ldap.Conn {
@@ -104,11 +105,14 @@ func lockAttributes(t *testing.T, tc *TestContainer, dn string) (lockedTime stri
 	return res.Entries[0].GetAttributeValue("pwdAccountLockedTime"), res.Entries[0].GetAttributeValues("pwdFailureTime")
 }
 
-// helpdeskClient binds as the help desk.
-func helpdeskClient(t *testing.T, tc *TestContainer) *LDAP {
+// helpdeskClient binds as the help desk; policyDN becomes
+// Config.PasswordPolicyDN, which AccountLockStateFor needs because the
+// overlay's default policy is not named on the entries.
+func helpdeskClient(t *testing.T, tc *TestContainer, policyDN string) *LDAP {
 	t.Helper()
 	client, err := New(tc.Config, helpdeskDN(tc), helpdeskPassword)
 	require.NoError(t, err, "help desk client")
+	client.config.PasswordPolicyDN = policyDN
 	return client
 }
 
@@ -129,14 +133,20 @@ func TestIntegrationUnlock_OpenLDAPPpolicy(t *testing.T) {
 	tc := SetupTestContainer(t)
 	defer tc.Close(t)
 
-	lockoutFixture(t, tc, time.Hour)
+	policyDN := lockoutFixture(t, tc, time.Hour)
 	data := tc.GetTestData()
-	client := helpdeskClient(t, tc)
+	client := helpdeskClient(t, tc, policyDN)
 
 	lockAccount(t, tc, data.ValidUserDN, data.ValidUserPassword)
 	locked, failures := lockAttributes(t, tc, data.ValidUserDN)
 	require.NotEmpty(t, locked, "the overlay records the lock in pwdAccountLockedTime")
 	require.Len(t, failures, lockoutMaxFailure)
+
+	state, err := client.AccountLockStateFor(t.Context(), data.ValidUserDN)
+	require.NoError(t, err)
+	assert.Equal(t, AccountLocked, state.Status)
+	assert.WithinDuration(t, time.Now(), state.LockedAt, time.Minute)
+	assert.Equal(t, state.LockedAt.Add(time.Hour), state.Until)
 
 	require.NoError(t, client.UnlockUserContext(t.Context(), data.ValidUserDN))
 
@@ -146,6 +156,9 @@ func TestIntegrationUnlock_OpenLDAPPpolicy(t *testing.T) {
 	require.NoError(t, bindAs(t, tc, data.ValidUserDN, data.ValidUserPassword),
 		"the right password works again after the unlock")
 
+	state, err = client.AccountLockStateFor(t.Context(), data.ValidUserDN)
+	require.NoError(t, err)
+	assert.Equal(t, AccountLockState{Status: AccountNotLocked}, state)
 }
 
 // TestIntegrationUnlock_ReplaceLeavesFailureTimes is the contrast to the
@@ -179,13 +192,16 @@ func TestIntegrationUnlock_NotLocked(t *testing.T) {
 	tc := SetupTestContainer(t)
 	defer tc.Close(t)
 
-	lockoutFixture(t, tc, time.Hour)
-	client := helpdeskClient(t, tc)
+	policyDN := lockoutFixture(t, tc, time.Hour)
+	client := helpdeskClient(t, tc, policyDN)
 	dn := "uid=bwilson," + tc.UsersOU
 
 	require.NoError(t, client.UnlockUserContext(t.Context(), dn))
 	require.NoError(t, client.UnlockUserForSAMAccountNameContext(t.Context(), "bwilson"))
 
+	state, err := client.AccountLockStateFor(t.Context(), dn)
+	require.NoError(t, err)
+	assert.Equal(t, AccountLockState{Status: AccountNotLocked}, state)
 	require.NoError(t, bindAs(t, tc, dn, "password789"))
 }
 
@@ -226,6 +242,9 @@ func TestIntegrationUnlock_WithoutPpolicy(t *testing.T) {
 	require.ErrorIs(t, err, ErrUnlockNotSupported)
 	require.ErrorIs(t, err, ErrUnlockRequiresActiveDirectory, "existing callers still match")
 
+	state, err := client.AccountLockStateFor(t.Context(), data.ValidUserDN)
+	require.NoError(t, err)
+	assert.Equal(t, AccountLockState{Status: AccountLockUnknown}, state)
 }
 
 // TestIntegrationUnlock_ModuleWithoutOverlay: with the ppolicy module loaded
@@ -245,6 +264,9 @@ func TestIntegrationUnlock_ModuleWithoutOverlay(t *testing.T) {
 	data := tc.GetTestData()
 
 	require.NoError(t, client.UnlockUserContext(t.Context(), data.ValidUserDN))
+	state, err := client.AccountLockStateFor(t.Context(), data.ValidUserDN)
+	require.NoError(t, err)
+	assert.Equal(t, AccountLockState{Status: AccountNotLocked}, state)
 }
 
 // TestIntegrationUnlock_AdministrativeLock: UnlockUser leaves every value
@@ -253,8 +275,8 @@ func TestIntegrationUnlock_AdministrativeLock(t *testing.T) {
 	tc := SetupTestContainer(t)
 	defer tc.Close(t)
 
-	lockoutFixture(t, tc, time.Hour)
-	client := helpdeskClient(t, tc)
+	policyDN := lockoutFixture(t, tc, time.Hour)
+	client := helpdeskClient(t, tc, policyDN)
 	ctx := t.Context()
 
 	// The overlay reads every value that parses to time 0 as a lock until an
@@ -267,6 +289,10 @@ func TestIntegrationUnlock_AdministrativeLock(t *testing.T) {
 			setLockedTime(t, tc, dn, value)
 			require.True(t, ldap.IsErrorWithCode(bindAs(t, tc, dn, "password456"), ldap.LDAPResultInvalidCredentials),
 				"the server refuses the right password")
+
+			state, err := client.AccountLockStateFor(ctx, dn)
+			require.NoError(t, err)
+			assert.Equal(t, AccountLockState{Status: AccountLocked}, state)
 
 			require.ErrorIs(t, client.UnlockUserContext(ctx, dn), ErrAccountAdministrativelyLocked)
 			locked, _ := lockAttributes(t, tc, dn)
@@ -288,6 +314,9 @@ func TestIntegrationUnlock_AdministrativeLock(t *testing.T) {
 			require.NoError(t, bindAs(t, tc, dn, "password456"), "the server reads it as a lock that ended")
 			setLockedTime(t, tc, dn, value)
 
+			state, err := client.AccountLockStateFor(ctx, dn)
+			require.NoError(t, err)
+			assert.Equal(t, AccountLockState{Status: AccountNotLocked}, state)
 			require.NoError(t, client.UnlockUserContext(ctx, dn))
 		})
 	}
@@ -311,5 +340,73 @@ func TestIntegrationUnlock_AdministrativeLock(t *testing.T) {
 		assert.Equal(t, "000001010000Z", locked)
 
 		require.NoError(t, client.UnlockUserIncludingAdministrativeLockContext(ctx, dn))
+	})
+}
+
+// TestIntegrationAccountLockState_OpenLDAP covers the lock states that need
+// an administrator's write or a restricted reader.
+func TestIntegrationAccountLockState_OpenLDAP(t *testing.T) {
+	tc := SetupTestContainer(t)
+	defer tc.Close(t)
+
+	policyDN := lockoutFixture(t, tc, time.Hour)
+	client := helpdeskClient(t, tc, policyDN)
+	data := tc.GetTestData()
+	ctx := t.Context()
+
+	t.Run("expired lock", func(t *testing.T) {
+		dn := "uid=bwilson," + tc.UsersOU
+		setLockedTime(t, tc, dn, time.Now().UTC().Add(-2*time.Hour).Format("20060102150405Z"))
+
+		state, err := client.AccountLockStateFor(ctx, dn)
+		require.NoError(t, err)
+		assert.Equal(t, AccountLockState{Status: AccountNotLocked}, state)
+		require.NoError(t, bindAs(t, tc, dn, "password789"), "the server agrees: the lock has ended")
+	})
+
+	t.Run("no policy resolvable", func(t *testing.T) {
+		lockAccount(t, tc, data.ValidUserDN, data.ValidUserPassword)
+		noPolicy := helpdeskClient(t, tc, "")
+
+		state, err := noPolicy.AccountLockStateFor(ctx, data.ValidUserDN)
+		require.NoError(t, err)
+		assert.Equal(t, AccountLockUnknown, state.Status)
+		assert.WithinDuration(t, time.Now(), state.LockedAt, time.Minute)
+	})
+
+	t.Run("lock attributes hidden from the reader", func(t *testing.T) {
+		auditorDN := "cn=auditor," + tc.BaseDN
+		admin := adminConn(t, tc)
+		defer func() { _ = admin.Close() }()
+		add := ldap.NewAddRequest(auditorDN, nil)
+		add.Attribute("objectClass", []string{"simpleSecurityObject", "organizationalRole"})
+		add.Attribute("cn", []string{"auditor"})
+		add.Attribute("userPassword", []string{"auditor123"})
+		require.NoError(t, admin.Add(add))
+
+		cfg := configConn(t, tc)
+		defer func() { _ = cfg.Close() }()
+		mod := ldap.NewModifyRequest("olcDatabase={1}mdb,cn=config", nil)
+		mod.Add("olcAccess", []string{
+			fmt.Sprintf(`{0}to attrs=pwdAccountLockedTime,pwdAccountTmpLockoutEnd by dn="%s" none by * break`, auditorDN),
+			fmt.Sprintf(`{1}to * by dn="%s" read by * break`, auditorDN),
+		})
+		require.NoError(t, cfg.Modify(mod))
+
+		auditor, err := New(tc.Config, auditorDN, "auditor123")
+		require.NoError(t, err)
+		auditor.config.PasswordPolicyDN = policyDN
+
+		for _, dn := range []string{data.ValidUserDN, "uid=abrown," + tc.UsersOU} {
+			state, err := auditor.AccountLockStateFor(ctx, dn)
+			require.NoError(t, err, dn)
+			assert.Equal(t, AccountLockState{Status: AccountLockUnknown}, state,
+				"%s: a reader who cannot see the lock must not be told there is none", dn)
+		}
+	})
+
+	t.Run("missing entry", func(t *testing.T) {
+		_, err := client.AccountLockStateFor(ctx, "uid=nobody,"+tc.UsersOU)
+		require.ErrorIs(t, err, ErrUserNotFound)
 	})
 }
