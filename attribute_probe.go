@@ -1,7 +1,6 @@
 package ldap
 
 import (
-	"context"
 	"regexp"
 	"strings"
 
@@ -36,45 +35,48 @@ func (p *attributeProbe) matchesAbsent(dn, attr string) (bool, error) {
 }
 
 // defines reports whether the subschema that the root DSE names lists the
-// attribute type attr. known is false when the root DSE or the subschema
-// cannot be read; defined is then false too. err is set only when ctx, the
-// context the probe's searches end with, ended during a read, which is no
-// answer about the subschema.
-func (p *attributeProbe) defines(ctx context.Context, attr string) (defined, known bool, err error) {
+// attribute type attr. It returns false without an error when the root DSE
+// names no subschema, the subschema lists no attribute types, or the server
+// answers the read with noSuchObject or insufficientAccessRights: these
+// answers hold for the bound account until the directory changes. Any other
+// failed read, such as a busy server, a lost connection or an ended context,
+// is returned, since a later call may read the subschema.
+func (p *attributeProbe) defines(attr string) (bool, error) {
 	root, err := p.search(ldap.NewSearchRequest(
 		"", ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
 		anyObject, []string{"subschemaSubentry"}, nil,
 	))
 	if err != nil {
-		return false, false, p.contextError(ctx, "read root DSE", err)
+		return false, p.readError("read root DSE", err)
 	}
 	if len(root.Entries) == 0 || root.Entries[0].GetAttributeValue("subschemaSubentry") == "" {
-		return false, false, nil
+		return false, nil
 	}
 	res, err := p.search(ldap.NewSearchRequest(
 		root.Entries[0].GetAttributeValue("subschemaSubentry"), ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
 		"(objectClass=subschema)", []string{"attributeTypes"}, nil,
 	))
 	if err != nil {
-		return false, false, p.contextError(ctx, "read subschema", err)
+		return false, p.readError("read subschema", err)
 	}
-	if len(res.Entries) == 0 || len(res.Entries[0].GetAttributeValues("attributeTypes")) == 0 {
-		return false, false, nil
+	if len(res.Entries) == 0 {
+		return false, nil
 	}
 	for _, description := range res.Entries[0].GetAttributeValues("attributeTypes") {
 		for _, name := range attributeTypeNames(description) {
 			if strings.EqualFold(name, attr) {
-				return true, true, nil
+				return true, nil
 			}
 		}
 	}
-	return false, true, nil
+	return false, nil
 }
 
-// contextError returns err, wrapped, when ctx has ended, and nil for any
-// other failure of a read, which leaves the answer unknown.
-func (p *attributeProbe) contextError(ctx context.Context, operation string, err error) error {
-	if ctx.Err() == nil {
+// readError returns nil for a refusal that is definite for the bound account
+// (noSuchObject, insufficientAccessRights) and err, wrapped, for every other
+// failure.
+func (p *attributeProbe) readError(operation string, err error) error {
+	if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) || ldap.IsErrorWithCode(err, ldap.LDAPResultInsufficientAccessRights) {
 		return nil
 	}
 	return WrapLDAPError(operation, p.server, err)

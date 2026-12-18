@@ -71,9 +71,30 @@ func TestUnlockUser_NonActiveDirectory(t *testing.T) {
 		{name: "probe matches, subschema does not define the attribute",
 			dir:   lockDirectory{user: []fakeAttr{}, schema: []string{"cn"}},
 			check: func(t *testing.T, err error) { assert.Same(t, ErrUnlockNotSupported, err) }},
-		{name: "probe matches, subschema not readable",
-			dir:   lockDirectory{user: []fakeAttr{}, rootCode: ldap.LDAPResultBusy},
+		{name: "probe matches, no subschema named",
+			dir:   lockDirectory{user: []fakeAttr{}},
 			check: func(t *testing.T, err error) { assert.Same(t, ErrUnlockNotSupported, err) }},
+		{name: "probe matches, root DSE not readable for the account",
+			dir:   lockDirectory{user: []fakeAttr{}, schema: ppolicyTypes, rootCode: ldap.LDAPResultInsufficientAccessRights},
+			check: func(t *testing.T, err error) { assert.Same(t, ErrUnlockNotSupported, err) }},
+		{name: "probe matches, subschema not readable for the account",
+			dir:   lockDirectory{user: []fakeAttr{}, schema: ppolicyTypes, schemaCode: ldap.LDAPResultInsufficientAccessRights},
+			check: func(t *testing.T, err error) { assert.Same(t, ErrUnlockNotSupported, err) }},
+		{name: "probe matches, subschema entry missing",
+			dir:   lockDirectory{user: []fakeAttr{}, schema: ppolicyTypes, schemaCode: ldap.LDAPResultNoSuchObject},
+			check: func(t *testing.T, err error) { assert.Same(t, ErrUnlockNotSupported, err) }},
+		{name: "probe matches, root DSE read fails",
+			dir: lockDirectory{user: []fakeAttr{}, schema: ppolicyTypes, rootCode: ldap.LDAPResultBusy},
+			check: func(t *testing.T, err error) {
+				assert.True(t, ldap.IsErrorWithCode(err, ldap.LDAPResultBusy), "want the busy error, got %v", err)
+				assert.NotErrorIs(t, err, ErrUnlockNotSupported)
+			}},
+		{name: "probe matches, subschema read fails",
+			dir: lockDirectory{user: []fakeAttr{}, schema: ppolicyTypes, schemaCode: ldap.LDAPResultUnavailable},
+			check: func(t *testing.T, err error) {
+				assert.ErrorContains(t, err, "read subschema")
+				assert.NotErrorIs(t, err, ErrUnlockNotSupported)
+			}},
 		{name: "administrative lock written as 14 digits",
 			dir:   lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"00000101000000Z"}}}},
 			check: func(t *testing.T, err error) { require.ErrorIs(t, err, ErrAccountAdministrativelyLocked) }},

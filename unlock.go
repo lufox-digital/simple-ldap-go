@@ -65,9 +65,11 @@ var ErrAccountAdministrativelyLocked = errors.New(
 // needs a base search with the filter (!(pwdAccountLockedTime=*)) to match
 // the entry, which needs a bound account that may search the attribute, and
 // a subschema, read from the root DSE, that defines pwdAccountLockedTime.
-// Otherwise, also when the subschema cannot be read, the result is
-// ErrUnlockNotSupported; a context that ends during these reads gives its
-// error.
+// Otherwise the result is ErrUnlockNotSupported, also when the root DSE names
+// no subschema or the server answers its read with noSuchObject or
+// insufficientAccessRights. Any other failed read of the root DSE or the
+// subschema (a busy server, a lost connection, an ended context) is returned
+// as that error.
 func (l *LDAP) UnlockUser(dn string) error {
 	return l.UnlockUserContext(context.Background(), dn)
 }
@@ -135,7 +137,7 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, dn string, includeAdministrati
 	}
 
 	if lockedTime == "" {
-		return l.confirmNotLocked(ctx, search, dn)
+		return l.confirmNotLocked(search, dn)
 	}
 	if !includeAdministrative {
 		if err := administrativeLockError(dn, lockedTime); err != nil {
@@ -166,7 +168,7 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, dn string, includeAdministrati
 // undefined attribute match is not read as "not locked". Otherwise it returns
 // ErrUnlockNotSupported, bare as before, so callers that compare with == keep
 // working.
-func (l *LDAP) confirmNotLocked(ctx context.Context, search searchFunc, dn string) error {
+func (l *LDAP) confirmNotLocked(search searchFunc, dn string) error {
 	probe := &attributeProbe{search: search, server: l.config.Server}
 	matched, err := probe.matchesAbsent(dn, ppolicyLockedTime)
 	if err != nil {
@@ -175,7 +177,7 @@ func (l *LDAP) confirmNotLocked(ctx context.Context, search searchFunc, dn strin
 	if !matched {
 		return ErrUnlockNotSupported
 	}
-	defined, _, err := probe.defines(ctx, ppolicyLockedTime)
+	defined, err := probe.defines(ppolicyLockedTime)
 	if err != nil {
 		return err
 	}
