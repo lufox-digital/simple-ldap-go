@@ -17,9 +17,14 @@ import (
 // the iterator then yields ctx.Err(). An attribute that Active Directory
 // returned in ranges ("member;range=0-1499") is completed on the same
 // connection before its entry is yielded, so an entry carries the whole value
-// list under the plain attribute name; a failed follow-up is yielded as an
-// error instead of the entry. Attributes the request itself names with a range
-// option are passed through unchanged.
+// list under the plain attribute name. A failed follow-up is yielded as an
+// error, which names the entry, instead of that entry, and the iteration goes
+// on with the next entry: a group deleted between the search and its
+// follow-up, or a busy or time-limited answer, costs that one entry, and the
+// caller decides whether to stop. The iteration ends after the error when ctx
+// has ended or the connection is lost, since every later follow-up would fail
+// the same way. Attributes the request itself names with a range option are
+// passed through unchanged.
 func (l *LDAP) SearchIter(ctx context.Context, searchRequest *ldap.SearchRequest) iter.Seq2[*ldap.Entry, error] {
 	return func(yield func(*ldap.Entry, error) bool) {
 		// Get connection with circuit breaker protection
@@ -55,8 +60,12 @@ func (l *LDAP) SearchIter(ctx context.Context, searchRequest *ldap.SearchRequest
 			}
 
 			if err := l.completeEntryRanges(ctx, "SearchIter", search, searchRequest, entry); err != nil {
-				yield(nil, err)
-				return
+				// The error names the entry; the iteration goes on with
+				// the next one unless the connection or ctx is gone.
+				if !yield(nil, err) || rangeErrorEndsSearch(ctx, conn, err) {
+					return
+				}
+				continue
 			}
 
 			if !yield(entry, nil) {
@@ -73,10 +82,11 @@ func (l *LDAP) SearchIter(ctx context.Context, searchRequest *ldap.SearchRequest
 // If circuit breaker is configured, it provides fast failure when LDAP is down.
 //
 // Each page ends when ctx ends, as SearchIter does, and Active Directory
-// ranges are completed in the same way. When ctx ends between two pages, or
-// completing a range fails, the paged search is abandoned on the server with a
-// request for zero entries that carries the last cookie, as the list finders
-// do; the call waits at most 5 seconds for that request's answer.
+// ranges are completed in the same way, including how a failed follow-up is
+// yielded. When ctx ends between two pages, or a follow-up fails because ctx
+// ended or the connection was lost, the paged search is abandoned on the
+// server with a request for zero entries that carries the last cookie, as the
+// list finders do; the call waits at most 5 seconds for that request's answer.
 func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRequest, pageSize uint32) iter.Seq2[*ldap.Entry, error] {
 	return func(yield func(*ldap.Entry, error) bool) {
 		// Get connection with circuit breaker protection
@@ -135,8 +145,14 @@ func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRe
 				}
 
 				if err := l.completeEntryRanges(ctx, "SearchPagedIter", search, searchRequest, entry); err != nil {
-					stop(cookie, err)
-					return
+					if rangeErrorEndsSearch(ctx, conn, err) {
+						stop(cookie, err)
+						return
+					}
+					if !yield(nil, err) {
+						return
+					}
+					continue
 				}
 
 				if !yield(entry, nil) {
@@ -243,4 +259,11 @@ func yieldGroupMembers(ctx context.Context, search searchFunc, entry *ldap.Entry
 	}
 
 	return emit(entry.GetAttributeValues("memberUid")) && emit(entry.GetAttributeValues("uniqueMember"))
+}
+
+// rangeErrorEndsSearch reports whether a failed range follow-up ends the
+// iteration: when ctx has ended or the connection is lost, every later
+// follow-up would fail the same way.
+func rangeErrorEndsSearch(ctx context.Context, conn *ldap.Conn, err error) bool {
+	return ctx.Err() != nil || conn.IsClosing()
 }

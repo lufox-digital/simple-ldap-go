@@ -234,6 +234,10 @@ func pagingControlOf(packet *ber.Packet) *ldap.ControlPaging {
 
 // writeResult writes a search's entries, referrals and done message.
 func (s *fakeLDAPServer) writeResult(conn net.Conn, messageID int64, result fakeResult) {
+	if result.resultCode == resultCloseConnection {
+		_ = conn.Close()
+		return
+	}
 	for _, e := range result.entries {
 		s.write(conn, messageID, ldap.ApplicationSearchResultEntry, &e, 0)
 	}

@@ -174,8 +174,9 @@ func followUpAttributes(server *fakeLDAPServer) []string {
 	return out
 }
 
-// A failed follow-up must not yield the entry with the values read so far.
-func TestSearchIter_RangeErrorIsYielded(t *testing.T) {
+// A failed follow-up must not yield the entry with the values read so far. It
+// costs only that entry: the entries after it still arrive.
+func TestSearchIter_RangeErrorIsYieldedAndIterationContinues(t *testing.T) {
 	t.Parallel()
 
 	dir := rangedEntries()
@@ -187,15 +188,15 @@ func TestSearchIter_RangeErrorIsYielded(t *testing.T) {
 	})
 	client := newFakeClient(t, server, nil)
 
-	entries, err := drainEntries(client.SearchIter(context.Background(), subtreeRequest("cn", "member")))
-	require.Error(t, err)
-	assert.True(t, ldap.IsErrorWithCode(err, ldap.LDAPResultBusy), "want the follow-up's error, got %v", err)
-	for _, entry := range entries {
-		assert.NotEqual(t, bigGroupDN, entry.DN, "the entry with the cut member list must not be yielded")
-	}
+	got, errs := drainAll(client.SearchIter(context.Background(), subtreeRequest("cn", "member")))
+	assert.Equal(t, []string{"CN=a,OU=Groups,DC=example,DC=com", "CN=c,OU=Groups,DC=example,DC=com"}, got,
+		"the entry with the cut member list is left out, the others arrive")
+	require.Len(t, errs, 1)
+	assert.True(t, ldap.IsErrorWithCode(errs[0], ldap.LDAPResultBusy), "want the follow-up's error, got %v", errs[0])
+	assert.Contains(t, errs[0].Error(), bigGroupDN, "the error names the entry")
 }
 
-func TestSearchPagedIter_RangeErrorAbandonsTheSearch(t *testing.T) {
+func TestSearchPagedIter_RangeErrorIsYieldedAndIterationContinues(t *testing.T) {
 	t.Parallel()
 
 	p := &pagedDirectory{dir: rangedEntries(), maxPageSize: 2}
@@ -207,16 +208,121 @@ func TestSearchPagedIter_RangeErrorAbandonsTheSearch(t *testing.T) {
 	})
 	client := newFakeClient(t, server, nil)
 
-	entries, err := drainEntries(client.SearchPagedIter(context.Background(), subtreeRequest("cn", "member"), 2))
-	require.Error(t, err)
-	for _, entry := range entries {
-		assert.NotEqual(t, bigGroupDN, entry.DN, "the entry with the cut member list must not be yielded")
+	got, errs := drainAll(client.SearchPagedIter(context.Background(), subtreeRequest("cn", "member"), 2))
+	assert.Equal(t, []string{"CN=a,OU=Groups,DC=example,DC=com", "CN=c,OU=Groups,DC=example,DC=com"}, got,
+		"the entry on the next page still arrives")
+	require.Len(t, errs, 1)
+	assert.True(t, ldap.IsErrorWithCode(errs[0], ldap.LDAPResultBusy), "got %v", errs[0])
+	for _, s := range server.recorded() {
+		if s.paging != nil {
+			assert.NotZero(t, s.paging.PagingSize, "the search ran to its end, nothing was abandoned")
+		}
 	}
+}
 
-	last := server.recorded()[len(server.recorded())-1]
-	require.NotNil(t, last.paging, "the paged search is abandoned with a request for zero entries")
-	assert.Equal(t, uint32(0), last.paging.PagingSize)
-	assert.Equal(t, "2", string(last.paging.Cookie))
+// A lost connection ends the iteration after its error: every later
+// follow-up would fail the same way.
+func TestSearchIter_LostConnectionEndsIteration(t *testing.T) {
+	t.Parallel()
+
+	dir := twoRangedGroups()
+	server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+		if len(req.attributes) == 1 && strings.Contains(req.attributes[0], ";range=") {
+			return fakeResult{resultCode: resultCloseConnection}
+		}
+		return dir.handle(req)
+	})
+	client := newFakeClient(t, server, nil)
+
+	_, errs := drainAll(client.SearchIter(context.Background(), subtreeRequest("cn", "member")))
+	require.Len(t, errs, 1, "one error, not one per remaining entry")
+	assert.Contains(t, errs[0].Error(), "CN=g1,")
+}
+
+func TestSearchPagedIter_LostConnectionEndsIteration(t *testing.T) {
+	t.Parallel()
+
+	p := &pagedDirectory{dir: twoRangedGroups(), maxPageSize: 10}
+	server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+		if len(req.attributes) == 1 && strings.Contains(req.attributes[0], ";range=") {
+			return fakeResult{resultCode: resultCloseConnection}
+		}
+		return p.handle(req)
+	})
+	client := newFakeClient(t, server, nil)
+
+	_, errs := drainAll(client.SearchPagedIter(context.Background(), subtreeRequest("cn", "member"), 10))
+	require.Len(t, errs, 1, "one error, not one per remaining entry")
+	assert.Contains(t, errs[0].Error(), "CN=g1,")
+}
+
+// A caller that stops at the error is not called again.
+func TestSearchIters_StopAtRangeError(t *testing.T) {
+	t.Parallel()
+
+	for name, iterate := range map[string]func(*LDAP) func(func(*ldap.Entry, error) bool){
+		"SearchIter": func(c *LDAP) func(func(*ldap.Entry, error) bool) {
+			return c.SearchIter(context.Background(), subtreeRequest("cn", "member"))
+		},
+		"SearchPagedIter": func(c *LDAP) func(func(*ldap.Entry, error) bool) {
+			return c.SearchPagedIter(context.Background(), subtreeRequest("cn", "member"), 2)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			p := &pagedDirectory{dir: rangedEntries(), maxPageSize: 2}
+			server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+				switch {
+				case len(req.attributes) == 1 && req.attributes[0] == "member;range=10-*":
+					return fakeResult{resultCode: ldap.LDAPResultBusy}
+				case req.paging == nil:
+					return p.dir.handle(req)
+				default:
+					return p.handle(req)
+				}
+			})
+			client := newFakeClient(t, server, nil)
+
+			calls := 0
+			for _, err := range iterate(client) {
+				calls++
+				if err != nil {
+					break
+				}
+			}
+			assert.Equal(t, 2, calls, "one entry, then the error")
+		})
+	}
+}
+
+// resultCloseConnection makes the fake server close the connection instead of
+// answering the search.
+const resultCloseConnection = -1
+
+// drainAll collects the DNs and the errors an entry iterator yields.
+func drainAll(seq func(func(*ldap.Entry, error) bool)) ([]string, []error) {
+	var dns []string
+	var errs []error
+	for entry, err := range seq {
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		dns = append(dns, entry.DN)
+	}
+	return dns, errs
+}
+
+// twoRangedGroups holds two groups whose member lists are ranged.
+func twoRangedGroups() rangingDirectory {
+	return rangingDirectory{
+		maxValRange: 10,
+		entries: map[string]map[string][]string{
+			"CN=g1,OU=Groups,DC=example,DC=com": {"cn": {"g1"}, "member": memberDNs(25)},
+			"CN=g2,OU=Groups,DC=example,DC=com": {"cn": {"g2"}, "member": memberDNs(25)},
+		},
+	}
 }
 
 // A caller that asks for a range itself reads ranges on its own: the iterator

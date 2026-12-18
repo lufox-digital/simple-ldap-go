@@ -300,13 +300,13 @@ Administrative reset: sets a new password without proving knowledge of the old o
 ```go
 func (l *LDAP) SearchIter(ctx context.Context, searchRequest *ldap.SearchRequest) iter.Seq2[*ldap.Entry, error]
 ```
-Streams a search one entry at a time instead of materialising the whole result. Break out of the range loop to stop early. The search ends when the context ends, also while the server has not answered yet, and the iterator then yields the context's error. An Active Directory attribute range (`member;range=0-1499`) is completed on the same connection before its entry is yielded, so the entry carries the whole value list under the plain attribute name; a failed follow-up is yielded as an error instead of the entry. An attribute the request itself names with a range option is passed through unchanged. `EnforceSizeLimit` is honoured as `Conn.Search` honours it.
+Streams a search one entry at a time instead of materialising the whole result. Break out of the range loop to stop early. The search ends when the context ends, also while the server has not answered yet, and the iterator then yields the context's error. An Active Directory attribute range (`member;range=0-1499`) is completed on the same connection before its entry is yielded, so the entry carries the whole value list under the plain attribute name. A failed follow-up is yielded as an error that names the entry, in place of that entry, and the iteration continues with the next entry: a group deleted between the search and its follow-up, or a busy or time-limited answer, costs only that entry, and the caller decides whether to stop. When the context has ended or the connection is lost, the iteration ends after that error. An attribute the request itself names with a range option is passed through unchanged. `EnforceSizeLimit` is honoured as `Conn.Search` honours it.
 
 #### `SearchPagedIter`
 ```go
 func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRequest, pageSize uint32) iter.Seq2[*ldap.Entry, error]
 ```
-As `SearchIter`, but pages server-side so a large subtree never has to fit in memory at once. Each page obeys the context and ranges are completed as in `SearchIter`. When the context ends between two pages, or a range follow-up fails, the paged search is abandoned with a page request for zero entries and the cookie.
+As `SearchIter`, but pages server-side so a large subtree never has to fit in memory at once. Each page obeys the context and ranges are completed as in `SearchIter`, including how a failed follow-up is yielded. When the context ends, or a range follow-up fails because the connection was lost, the paged search is abandoned with a page request for zero entries and the cookie.
 
 #### `GroupMembersIter`
 ```go
