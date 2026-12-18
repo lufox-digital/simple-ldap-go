@@ -1,6 +1,7 @@
 package ldap
 
 import (
+	"context"
 	"regexp"
 	"strings"
 
@@ -13,6 +14,7 @@ const anyObject = "(objectClass=*)"
 // attributeProbe tells an attribute an entry does not hold from one the bound
 // account may not read: a search result leaves out both.
 type attributeProbe struct {
+	ctx    context.Context // the context search ends with
 	search searchFunc
 	server string
 }
@@ -36,34 +38,46 @@ func (p *attributeProbe) matchesAbsent(dn, attr string) (bool, error) {
 
 // defines reports whether the subschema that the root DSE names lists the
 // attribute type attr. known is false when the root DSE or the subschema
-// cannot be read, whatever the reason; defined is then false too.
-func (p *attributeProbe) defines(attr string) (defined, known bool) {
+// cannot be read; defined is then false too. err is set only when the context
+// ended during a read, which is no answer about the subschema.
+func (p *attributeProbe) defines(attr string) (defined, known bool, err error) {
 	root, err := p.search(ldap.NewSearchRequest(
 		"", ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
 		anyObject, []string{"subschemaSubentry"}, nil,
 	))
-	if err != nil || len(root.Entries) == 0 || root.Entries[0].GetAttributeValue("subschemaSubentry") == "" {
-		return false, false
+	if err != nil {
+		return false, false, p.contextError("read root DSE", err)
+	}
+	if len(root.Entries) == 0 || root.Entries[0].GetAttributeValue("subschemaSubentry") == "" {
+		return false, false, nil
 	}
 	res, err := p.search(ldap.NewSearchRequest(
 		root.Entries[0].GetAttributeValue("subschemaSubentry"), ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
 		"(objectClass=subschema)", []string{"attributeTypes"}, nil,
 	))
-	if err != nil || len(res.Entries) == 0 {
-		return false, false
+	if err != nil {
+		return false, false, p.contextError("read subschema", err)
 	}
-	types := res.Entries[0].GetAttributeValues("attributeTypes")
-	if len(types) == 0 {
-		return false, false
+	if len(res.Entries) == 0 || len(res.Entries[0].GetAttributeValues("attributeTypes")) == 0 {
+		return false, false, nil
 	}
-	for _, description := range types {
+	for _, description := range res.Entries[0].GetAttributeValues("attributeTypes") {
 		for _, name := range attributeTypeNames(description) {
 			if strings.EqualFold(name, attr) {
-				return true, true
+				return true, true, nil
 			}
 		}
 	}
-	return false, true
+	return false, true, nil
+}
+
+// contextError returns err, wrapped, when the probe's context has ended, and
+// nil for any other failure of a read, which leaves the answer unknown.
+func (p *attributeProbe) contextError(operation string, err error) error {
+	if p.ctx.Err() == nil {
+		return nil
+	}
+	return WrapLDAPError(operation, p.server, err)
 }
 
 // attributeTypeNamePattern finds the NAME of an attribute type description

@@ -13,14 +13,17 @@ var generalizedTimePattern = regexp.MustCompile(
 	`^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})?(\d{2})?(?:[.,](\d+))?(Z|[+-]\d{2}(?:\d{2})?)$`,
 )
 
-// parsePpolicyTime reads a GeneralizedTime value of the OpenLDAP ppolicy
-// overlay, such as pwdAccountLockedTime, in UTC and to the second, as the
-// overlay's parse_time does. permanent reports a value parse_time turns into
-// 0, which account_locked reads as a lock that lasts until an administrator
-// removes it: 0000-01-01T00:00:00Z (the documented 000001010000Z) and
-// 1970-01-01T00:00:00Z, in any notation and with any fraction of a second
-// (lutil_tm2time in OpenLDAP 2.6.15). ok is false for a value that is no
-// GeneralizedTime.
+// parsePpolicyTime returns the time the OpenLDAP ppolicy overlay reads from a
+// GeneralizedTime value such as pwdAccountLockedTime: parse_time in
+// slapo-ppolicy with lutil_tm2time in OpenLDAP 2.6.15. That is the time in
+// UTC to the second, except that lutil_tm2time counts every fourth year as a
+// leap year (2100 too) and keeps only the low 32 bits of the seconds since
+// 1970, so a stamp after 2106 or before 1970 reads as another time.
+// permanent reports a value parse_time turns into 0, which account_locked
+// reads as a lock that lasts until an administrator removes it:
+// 0000-01-01T00:00:00Z (the documented 000001010000Z), 1970-01-01T00:00:00Z
+// and every 2^32 seconds from there, in any notation and with any fraction of
+// a second. ok is false for a value that is no GeneralizedTime.
 func parsePpolicyTime(value string) (t time.Time, permanent, ok bool) {
 	m := generalizedTimePattern.FindStringSubmatch(value)
 	if m == nil {
@@ -60,8 +63,28 @@ func parsePpolicyTime(value string) (t time.Time, permanent, ok bool) {
 		t = t.Add(-offset)
 	}
 
-	if t.Equal(time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC)) || t.Equal(time.Unix(0, 0)) {
+	seconds := overlaySeconds(t)
+	if seconds == 0 {
 		return time.Time{}, true, true
 	}
-	return t, false, true
+	return time.Unix(int64(seconds), 0).UTC(), false, true
+}
+
+// daysBeforeMonth is the number of days in a non-leap year before each month,
+// as lutil_tm2time counts them.
+var daysBeforeMonth = [12]int64{0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334}
+
+// overlaySeconds computes tt_sec of lutil_tm2time for the UTC time t: the
+// seconds since 1970 with a leap day in every year divisible by 4, kept to the
+// low 32 bits, and 0 for 0000-01-01T00:00:00.
+func overlaySeconds(t time.Time) uint32 {
+	if t.Equal(time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		return 0
+	}
+	year := int64(t.Year() - 1900) // tm_year
+	days := (year-70)*365 + (year-69)>>2 + daysBeforeMonth[t.Month()-1] + int64(t.Day()-1)
+	if year&3 == 0 && t.Month() > time.February {
+		days++
+	}
+	return uint32(days*86400 + int64(t.Hour()*3600+t.Minute()*60+t.Second())) //nolint:gosec // lutil_tm2time keeps the low 32 bits
 }

@@ -100,10 +100,12 @@ const (
 // subschema defines it. pwdAccountTmpLockoutEnd also counts as absent when
 // the subschema can be read and does not define it, as on OpenLDAP 2.4. A
 // root DSE or subschema that cannot be read gives AccountLockUnknown, not an
-// error. A pwdAccountLockedTime the overlay reads as time 0 is a lock without
-// end (see UnlockUser). An entry the bound account may not read gives
-// AccountLockUnknown too. A dn that does not exist gives
-// an error that matches ErrUserNotFound; a policy entry that does not exist
+// error; a context that ends during the read gives its error. A
+// pwdAccountLockedTime the overlay reads as time 0 is a lock without end (see
+// UnlockUser), and LockedAt is the time the overlay reads, which differs from
+// the calendar before 1970 and after February 2100. An entry the bound
+// account may not read gives AccountLockUnknown too. A dn that does not exist
+// gives an error that matches ErrUserNotFound; a policy entry that does not exist
 // gives one that matches ErrPasswordPolicyNotFound.
 func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockState, error) {
 	c, err := l.GetConnectionContext(ctx)
@@ -123,11 +125,11 @@ func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockS
 		return activeDirectoryLockState(entry), nil
 	}
 
-	return l.ppolicyAccountLockState(search, dn)
+	return l.ppolicyAccountLockState(ctx, search, dn)
 }
 
 // ppolicyAccountLockState is the OpenLDAP branch of AccountLockStateFor.
-func (l *LDAP) ppolicyAccountLockState(search searchFunc, dn string) (AccountLockState, error) {
+func (l *LDAP) ppolicyAccountLockState(ctx context.Context, search searchFunc, dn string) (AccountLockState, error) {
 	entry, err := l.readLockEntry(search, dn, anyObject, ppolicyLockedTime, ppolicyTmpLockoutEnd, ppolicySubentry)
 	if err != nil {
 		return AccountLockState{}, err
@@ -138,7 +140,7 @@ func (l *LDAP) ppolicyAccountLockState(search searchFunc, dn string) (AccountLoc
 		return AccountLockState{Status: AccountLockUnknown}, nil
 	}
 
-	probe := &attributeProbe{search: search, server: l.config.Server}
+	probe := &attributeProbe{ctx: ctx, search: search, server: l.config.Server}
 	lockedTime := entry.GetAttributeValue(ppolicyLockedTime)
 	tmpLockoutEnd := entry.GetAttributeValue(ppolicyTmpLockoutEnd)
 	if absent, err := lockAttributesAbsent(probe, dn, lockedTime, tmpLockoutEnd); err != nil || !absent {
@@ -177,8 +179,8 @@ func lockAttributesAbsent(probe *attributeProbe, dn, lockedTime, tmpLockoutEnd s
 		if err != nil || !matched {
 			return false, err
 		}
-		if defined, _ := probe.defines(ppolicyLockedTime); !defined {
-			return false, nil
+		if defined, _, err := probe.defines(ppolicyLockedTime); err != nil || !defined {
+			return false, err
 		}
 	}
 	if tmpLockoutEnd == "" {
@@ -186,8 +188,8 @@ func lockAttributesAbsent(probe *attributeProbe, dn, lockedTime, tmpLockoutEnd s
 		if err != nil || matched {
 			return matched, err
 		}
-		defined, known := probe.defines(ppolicyTmpLockoutEnd)
-		return known && !defined, nil
+		defined, known, err := probe.defines(ppolicyTmpLockoutEnd)
+		return known && !defined, err
 	}
 	return true, nil
 }

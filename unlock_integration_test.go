@@ -269,20 +269,20 @@ func TestIntegrationUnlock_ModuleWithoutOverlay(t *testing.T) {
 	assert.Equal(t, AccountLockState{Status: AccountNotLocked}, state)
 }
 
-// TestIntegrationAccountLockState_OpenLDAP covers the lock states that need
-// an administrator's write or a restricted reader.
-func TestIntegrationAccountLockState_OpenLDAP(t *testing.T) {
+// TestIntegrationUnlock_AdministrativeLock: UnlockUser leaves every value
+// the overlay reads as a lock without end, and the opt-in removes it.
+func TestIntegrationUnlock_AdministrativeLock(t *testing.T) {
 	tc := SetupTestContainer(t)
 	defer tc.Close(t)
 
 	policyDN := lockoutFixture(t, tc, time.Hour)
 	client := helpdeskClient(t, tc, policyDN)
-	data := tc.GetTestData()
 	ctx := t.Context()
 
 	// The overlay reads every value that parses to time 0 as a lock until an
-	// administrator removes it (parse_time and lutil_tm2time).
-	for _, value := range []string{"000001010000Z", "00000101000000Z", "19700101000000Z"} {
+	// administrator removes it (parse_time and lutil_tm2time, which keeps
+	// the low 32 bits of the seconds and counts 2100 as a leap year).
+	for _, value := range []string{"000001010000Z", "00000101000000Z", "19700101000000Z", "21060206062816Z"} {
 		t.Run("permanent lock "+value, func(t *testing.T) {
 			dn := "uid=asmith," + tc.UsersOU
 			setLockedTime(t, tc, dn, value)
@@ -304,17 +304,33 @@ func TestIntegrationAccountLockState_OpenLDAP(t *testing.T) {
 		})
 	}
 
-	t.Run("one second after the epoch is an expired stamp", func(t *testing.T) {
-		dn := "uid=asmith," + tc.UsersOU
-		setLockedTime(t, tc, dn, "19700101000001Z")
-		require.NoError(t, bindAs(t, tc, dn, "password456"), "the server reads it as a lock that ended")
-		setLockedTime(t, tc, dn, "19700101000001Z")
+	// One second after the epoch, and one day after the 32-bit wrap, are
+	// stamps that ended long ago.
+	for _, value := range []string{"19700101000001Z", "21060207062816Z"} {
+		t.Run("expired stamp "+value, func(t *testing.T) {
+			dn := "uid=asmith," + tc.UsersOU
+			setLockedTime(t, tc, dn, value)
+			require.NoError(t, bindAs(t, tc, dn, "password456"), "the server reads it as a lock that ended")
+			setLockedTime(t, tc, dn, value)
 
-		state, err := client.AccountLockStateFor(ctx, dn)
-		require.NoError(t, err)
-		assert.Equal(t, AccountLockState{Status: AccountNotLocked}, state)
-		require.NoError(t, client.UnlockUserContext(ctx, dn))
-	})
+			state, err := client.AccountLockStateFor(ctx, dn)
+			require.NoError(t, err)
+			assert.Equal(t, AccountLockState{Status: AccountNotLocked}, state)
+			require.NoError(t, client.UnlockUserContext(ctx, dn))
+		})
+	}
+}
+
+// TestIntegrationAccountLockState_OpenLDAP covers the lock states that need
+// an administrator's write or a restricted reader.
+func TestIntegrationAccountLockState_OpenLDAP(t *testing.T) {
+	tc := SetupTestContainer(t)
+	defer tc.Close(t)
+
+	policyDN := lockoutFixture(t, tc, time.Hour)
+	client := helpdeskClient(t, tc, policyDN)
+	data := tc.GetTestData()
+	ctx := t.Context()
 
 	t.Run("delete of a value that is no longer held", func(t *testing.T) {
 		// UnlockUser deletes the value it read. When an administrator

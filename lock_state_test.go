@@ -5,9 +5,7 @@ package ldap
 import (
 	"context"
 	"log/slog"
-	"slices"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -15,52 +13,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func TestParsePpolicyTime(t *testing.T) {
-	t.Parallel()
-
-	at := func(s string) time.Time {
-		v, err := time.Parse(time.RFC3339Nano, s)
-		require.NoError(t, err)
-		return v.UTC()
-	}
-	tests := []struct {
-		value     string
-		want      time.Time
-		permanent bool
-		ok        bool
-	}{
-		{value: "20261218101500Z", want: at("2026-12-18T10:15:00Z"), ok: true},
-		{value: "20261218101500.123456Z", want: at("2026-12-18T10:15:00Z"), ok: true},
-		{value: "20261218101500,5Z", want: at("2026-12-18T10:15:00Z"), ok: true},
-		{value: "202612181015Z", want: at("2026-12-18T10:15:00Z"), ok: true},
-		{value: "2026121810Z", want: at("2026-12-18T10:00:00Z"), ok: true},
-		{value: "2026121810.5Z", want: at("2026-12-18T10:30:00Z"), ok: true},
-		{value: "202612181015.5Z", want: at("2026-12-18T10:15:30Z"), ok: true},
-		{value: "20261218111500+0100", want: at("2026-12-18T10:15:00Z"), ok: true},
-		{value: "20261218091500-01", want: at("2026-12-18T10:15:00Z"), ok: true},
-		{value: "000001010000Z", permanent: true, ok: true},
-		{value: "00000101000000Z", permanent: true, ok: true},
-		{value: "00000101000000.999Z", permanent: true, ok: true},
-		{value: "19700101000000Z", permanent: true, ok: true},
-		{value: "19700101000000.5Z", permanent: true, ok: true},
-		{value: "19700101010000+0100", permanent: true, ok: true},
-		{value: "00000101000001Z", want: time.Date(0, 1, 1, 0, 0, 1, 0, time.UTC), ok: true},
-		{value: ""},
-		{value: "yesterday"},
-		{value: "20261318101500Z"},
-		{value: "20261218241500Z"},
-		{value: "20261218101500"},
-	}
-	for _, tt := range tests {
-		got, permanent, ok := parsePpolicyTime(tt.value)
-		assert.Equal(t, tt.ok, ok, tt.value)
-		assert.Equal(t, tt.permanent, permanent, tt.value)
-		if tt.ok && !tt.permanent {
-			assert.Equal(t, tt.want, got, tt.value)
-		}
-	}
-}
 
 func TestAccountLockStatus_String(t *testing.T) {
 	t.Parallel()
@@ -135,74 +87,6 @@ func TestPpolicyLockState(t *testing.T) {
 			assert.Equal(t, tt.want, ppolicyLockState(tt.locked, tt.tmpEnd, tt.policy, now))
 		})
 	}
-}
-
-// lockDirectory answers the searches of AccountLockStateFor and UnlockUser:
-// the user entry, the policy, the probes for absent attributes (requested as
-// "1.1" with the filter (!(attr=*))), the root DSE and the subschema.
-type lockDirectory struct {
-	user       []fakeAttr // nil: the user does not exist
-	hidden     bool       // the user exists, but its search returns no entry
-	unreadable []string   // attributes whose probe does not match
-	schema     []string   // attribute types the subschema lists; nil: no subschema
-	policy     []fakeAttr // nil: the policy does not exist
-	policyCode int64
-	probeCode  int64 // the answer to every probe when not 0
-	rootCode   int64 // the answer to the root DSE search when not 0
-	schemaCode int64 // the answer to the subschema search when not 0
-}
-
-const (
-	lockUserDN   = "uid=jdoe,ou=people,dc=example,dc=com"
-	lockPolicyDN = "cn=lockout,dc=example,dc=com"
-	lockSchemaDN = "cn=Subschema"
-)
-
-func (d lockDirectory) handle(req fakeSearch) fakeResult {
-	if req.base == "" || req.base == lockSchemaDN {
-		return d.handleSchema(req)
-	}
-	switch {
-	case req.base == lockPolicyDN && d.policyCode != 0:
-		return fakeResult{resultCode: d.policyCode}
-	case req.base == lockPolicyDN && d.policy == nil:
-		return fakeResult{resultCode: ldap.LDAPResultNoSuchObject}
-	case req.base == lockUserDN && d.user == nil:
-		return fakeResult{resultCode: ldap.LDAPResultNoSuchObject}
-	case req.base == lockUserDN && d.hidden:
-		return fakeResult{}
-	case len(req.attributes) == 1 && req.attributes[0] == "1.1" && d.probeCode != 0:
-		return fakeResult{resultCode: d.probeCode}
-	case len(req.attributes) == 1 && req.attributes[0] == "1.1":
-		attr := strings.TrimSuffix(strings.TrimPrefix(req.filter, "(!("), "=*))")
-		if attr == req.filter || slices.Contains(d.unreadable, attr) {
-			return fakeResult{}
-		}
-		return fakeResult{entries: []fakeEntry{{dn: req.base}}}
-	case req.base == lockPolicyDN:
-		return fakeResult{entries: []fakeEntry{{dn: lockPolicyDN, attrs: d.policy}}}
-	default:
-		return fakeResult{entries: []fakeEntry{{dn: req.base, attrs: d.user}}}
-	}
-}
-
-// handleSchema answers the root DSE and the subschema.
-func (d lockDirectory) handleSchema(req fakeSearch) fakeResult {
-	switch {
-	case req.base == "" && d.rootCode != 0:
-		return fakeResult{resultCode: d.rootCode}
-	case req.base == lockSchemaDN && d.schemaCode != 0:
-		return fakeResult{resultCode: d.schemaCode}
-	case req.base == "" && d.schema == nil:
-		return fakeResult{entries: []fakeEntry{{dn: ""}}}
-	case req.base == "":
-		return fakeResult{entries: []fakeEntry{{dn: "", attrs: []fakeAttr{{name: "subschemaSubentry", values: []string{lockSchemaDN}}}}}}
-	}
-	types := make([]string, 0, len(d.schema))
-	for i, name := range d.schema {
-		types = append(types, "( 1.3.6.1.4.1.42."+fmtInt(int64(i))+" NAME '"+name+"' EQUALITY generalizedTimeMatch )")
-	}
-	return fakeResult{entries: []fakeEntry{{dn: lockSchemaDN, attrs: []fakeAttr{{name: "attributeTypes", values: types}}}}}
 }
 
 func TestAccountLockStateFor_OpenLDAP(t *testing.T) {
@@ -361,10 +245,6 @@ func withoutAttr(attrs []fakeAttr, name string) []fakeAttr {
 	return out
 }
 
-// ppolicyTypes are the attribute types of the ppolicy schema the fake
-// subschema lists.
-var ppolicyTypes = []string{"pwdAccountLockedTime", "pwdAccountTmpLockoutEnd", "pwdPolicySubentry"}
-
 // errBusyMatcher marks a case whose error is checked by its LDAP code.
 var errBusyMatcher = &ldap.Error{ResultCode: ldap.LDAPResultBusy}
 
@@ -456,6 +336,38 @@ func TestAccountLockStateFor_DeadlineBoundsTheSearch(t *testing.T) {
 		assertDeadlineError(t, err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("AccountLockStateFor ignored its context deadline")
+	}
+}
+
+// TestAccountLockStateFor_DeadlineDuringSubschemaRead: a context that ends
+// while the subschema is read gives the context's error, not
+// AccountLockUnknown.
+func TestAccountLockStateFor_DeadlineDuringSubschemaRead(t *testing.T) {
+	t.Parallel()
+
+	for name, dir := range map[string]lockDirectory{
+		"pwdAccountLockedTime": {user: []fakeAttr{}, schema: ppolicyTypes},
+		"pwdAccountTmpLockoutEnd": {user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"20261218101500Z"}}},
+			unreadable: []string{"pwdAccountTmpLockoutEnd"}, schema: ppolicyTypes},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			client := blockedRootDSEClient(t, dir)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := client.AccountLockStateFor(ctx, lockUserDN)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				assertDeadlineError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("AccountLockStateFor ignored its context deadline during the subschema read")
+			}
+		})
 	}
 }
 

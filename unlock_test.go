@@ -170,6 +170,42 @@ func TestUnlockUser_DeadlineBoundsTheModify(t *testing.T) {
 	}
 }
 
+// blockedRootDSEClient returns an OpenLDAP client of a server that answers
+// like dir but never answers the root DSE search, so a call waits on the
+// subschema read until its context ends.
+func blockedRootDSEClient(t *testing.T, dir lockDirectory) *LDAP {
+	t.Helper()
+	block := make(chan struct{})
+	server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+		if req.base == "" {
+			<-block
+		}
+		return dir.handle(req)
+	})
+	client := newFakeOpenLDAPClient(t, server)
+	t.Cleanup(func() { close(block) }) // runs before the server's cleanup
+	return client
+}
+
+// TestUnlockUser_DeadlineDuringSubschemaRead: a context that ends while the
+// subschema is read gives the context's error, not ErrUnlockNotSupported.
+func TestUnlockUser_DeadlineDuringSubschemaRead(t *testing.T) {
+	t.Parallel()
+
+	client := blockedRootDSEClient(t, lockDirectory{user: []fakeAttr{}, schema: ppolicyTypes})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- client.UnlockUserContext(ctx, lockUserDN) }()
+	select {
+	case err := <-done:
+		assertDeadlineError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("UnlockUser ignored its context deadline during the subschema read")
+	}
+}
+
 // TestModifyWithContext_EndedContextSendsNothing: a context that ended
 // before the write sends no modify.
 func TestModifyWithContext_EndedContextSendsNothing(t *testing.T) {

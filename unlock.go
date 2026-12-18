@@ -31,12 +31,13 @@ const ppolicyLockedTime = "pwdAccountLockedTime"
 // ErrAccountAdministrativelyLocked is returned by UnlockUser when the account
 // holds the lock an administrator sets on purpose on OpenLDAP, which never
 // expires: a pwdAccountLockedTime the ppolicy overlay reads as time 0, that is
-// 0000-01-01T00:00:00Z (the documented 000001010000Z) or 1970-01-01T00:00:00Z
-// in any GeneralizedTime notation. A value that is no GeneralizedTime gives it
-// too. UnlockUser leaves such a lock in place;
+// 0000-01-01T00:00:00Z (the documented 000001010000Z), 1970-01-01T00:00:00Z or
+// a time 2^32 seconds from it as the overlay counts (such as
+// 21060206062816Z), in any GeneralizedTime notation. A value that is no
+// GeneralizedTime gives it too. UnlockUser leaves such a lock in place;
 // UnlockUserIncludingAdministrativeLock removes it.
 var ErrAccountAdministrativelyLocked = errors.New(
-	"account is locked by an administrator (pwdAccountLockedTime 000001010000Z); " +
+	"account is locked by an administrator (pwdAccountLockedTime reads as time 0, such as 000001010000Z); " +
 		"UnlockUser leaves this lock, UnlockUserIncludingAdministrativeLock removes it",
 )
 
@@ -65,7 +66,8 @@ var ErrAccountAdministrativelyLocked = errors.New(
 // the entry, which needs a bound account that may search the attribute, and
 // a subschema, read from the root DSE, that defines pwdAccountLockedTime.
 // Otherwise, also when the subschema cannot be read, the result is
-// ErrUnlockNotSupported.
+// ErrUnlockNotSupported; a context that ends during these reads gives its
+// error.
 func (l *LDAP) UnlockUser(dn string) error {
 	return l.UnlockUserContext(context.Background(), dn)
 }
@@ -133,7 +135,7 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, dn string, includeAdministrati
 	}
 
 	if lockedTime == "" {
-		return l.confirmNotLocked(search, dn)
+		return l.confirmNotLocked(ctx, search, dn)
 	}
 	if !includeAdministrative {
 		if err := administrativeLockError(dn, lockedTime); err != nil {
@@ -164,8 +166,8 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, dn string, includeAdministrati
 // undefined attribute match is not read as "not locked". Otherwise it returns
 // ErrUnlockNotSupported, bare as before, so callers that compare with == keep
 // working.
-func (l *LDAP) confirmNotLocked(search searchFunc, dn string) error {
-	probe := &attributeProbe{search: search, server: l.config.Server}
+func (l *LDAP) confirmNotLocked(ctx context.Context, search searchFunc, dn string) error {
+	probe := &attributeProbe{ctx: ctx, search: search, server: l.config.Server}
 	matched, err := probe.matchesAbsent(dn, ppolicyLockedTime)
 	if err != nil {
 		return err
@@ -173,7 +175,11 @@ func (l *LDAP) confirmNotLocked(search searchFunc, dn string) error {
 	if !matched {
 		return ErrUnlockNotSupported
 	}
-	if defined, _ := probe.defines(ppolicyLockedTime); !defined {
+	defined, _, err := probe.defines(ppolicyLockedTime)
+	if err != nil {
+		return err
+	}
+	if !defined {
 		return ErrUnlockNotSupported
 	}
 	return nil
