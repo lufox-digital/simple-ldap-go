@@ -86,5 +86,5 @@ func overlaySeconds(t time.Time) uint32 {
 	if year&3 == 0 && t.Month() > time.February {
 		days++
 	}
-	return uint32(days*86400 + int64(t.Hour()*3600+t.Minute()*60+t.Second())) //nolint:gosec // lutil_tm2time keeps the low 32 bits
+	return uint32(days*86400 + int64(t.Hour()*3600+t.Minute()*60+t.Second())) // #nosec G115 -- lutil_tm2time keeps the low 32 bits; the wrap is intended.
 }
