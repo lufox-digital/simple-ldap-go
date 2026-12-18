@@ -493,6 +493,42 @@ func TestUnlockUser_EndedContextDiscardsTheConnection(t *testing.T) {
 	assert.Equal(t, 2, server.dials(), "the next operation needs a new connection")
 }
 
+// TestUnlockUser_EndedContextDuringReadDiscardsTheConnection: when the
+// context ends while the server has not answered the read of the lock, the
+// connection is closed before it goes back, so the pool's health check, which
+// has its own five-second timeout, does not wait on the same silent server.
+func TestUnlockUser_EndedContextDuringReadDiscardsTheConnection(t *testing.T) {
+	t.Parallel()
+
+	dir := lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"20261218101500Z"}}}}
+	block := make(chan struct{})
+	var silent atomic.Bool // set by the read of the lock
+	server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+		if req.base == lockUserDN {
+			silent.Store(true)
+		}
+		if silent.Load() {
+			<-block // the server stops answering
+		}
+		return dir.handle(req)
+	})
+	client, err := New(Config{
+		Server: server.url(),
+		BaseDN: "dc=example,dc=com",
+		Pool:   &PoolConfig{MaxConnections: 1, MinConnections: 1},
+	}, "cn=admin,dc=example,dc=com", "secret")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	t.Cleanup(func() { close(block) }) // runs before the client's cleanup
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	assertDeadlineError(t, client.UnlockUserContext(ctx, lockUserDN))
+	assert.Less(t, time.Since(start), 2*time.Second, "the release waited on a health check")
+	assert.Zero(t, client.connPool.Stats().IdleConnections, "the connection is not back in the pool")
+}
+
 // TestUnlockUser_InvalidDN: an empty or malformed DN is refused before any
 // request; an empty base DN would read the root DSE, which the probe matches,
 // and the call would report an account that is not locked.
