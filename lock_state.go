@@ -214,7 +214,9 @@ type AccountLockState struct {
 	// is in effect, also when Kind names a stronger lock beside it: removing
 	// that lock with UnlockUser leaves the account locked until then. It is
 	// the zero time otherwise, and for a pwdAccountTmpLockoutEnd that is no
-	// time, which locks without a known end.
+	// time, which locks without a known end; slapd refuses such a value on
+	// write (invalidAttributeSyntax, also as rootdn with the Relax control),
+	// so it cannot occur on slapd.
 	TemporaryUntil time.Time
 
 	// AdministrativeLockRecorded is set when pwdAccountLockedTime holds a
@@ -274,10 +276,12 @@ const (
 // an absent pwdPolicySubentry falls back to Config.PasswordPolicyDN; an
 // absent pwdLockout means FALSE and an absent pwdLockoutDuration 0. A
 // pwdAccountTmpLockoutEnd that is no GeneralizedTime locks, as in the
-// overlay. A pwdAccountLockedTime the overlay reads as time 0 is
+// overlay; slapd refuses to store such a value. A pwdAccountLockedTime the overlay reads as time 0 is
 // AccountLockAdministrative (see UnlockUser), and LockedAt is the time the
 // overlay reads, which differs from the calendar before 1970 and after
-// February 2100.
+// February 2100. Lock windows are compared with the client's clock, while
+// slapd uses its own: near a lock's start or end the result depends on the
+// two clocks agreeing.
 //
 // Every case the library cannot decide gives AccountLockUnknown with a
 // Reason, not an error: an entry or attribute the bound account may not
