@@ -112,7 +112,7 @@ user, err := client.CheckPasswordForSAMAccountName("username", "password")
 - 📊 **Structured Errors** - Context-rich error types that make debugging and error handling straightforward
 - 🌐 **Context Support** - Full `context.Context` integration for timeouts, cancellation, and request tracing
 - 📝 **Structured Logging** - Integrated slog support for comprehensive operational visibility
-- 🔓 **Account State** - Enable and disable Active Directory accounts; unlock accounts on Active Directory and on OpenLDAP with the ppolicy overlay; unlocking is separate from password reset, so reset callers need no extra rights
+- 🔓 **Account State** - Enable and disable Active Directory accounts; unlock accounts and read their lock state on Active Directory and on OpenLDAP with the ppolicy overlay; unlocking is separate from password reset, so reset callers need no extra rights
 - 🔁 **Streaming Iterators** - `SearchIter`, `SearchPagedIter` and `GroupMembersIter` return `iter.Seq2` so large result sets never have to fit in memory
 - 📦 **Bulk Operations** - Worker-pool create, modify and delete that report per-item results instead of failing the whole batch
 - ⏳ **Password Expiry** - `PasswordExpiryFor` and `UsersWithExpiringPasswords`, for AD and for ppolicy-configured directories
@@ -218,6 +218,7 @@ err = client.DisableUser(userDN)
 err = client.EnableUser(userDN)
 err = client.UnlockUser(userDN)                        // clears lockoutTime
 err = client.UnlockUserForSAMAccountName("jdoe")
+state, err := client.AccountLockStateFor(ctx, userDN) // Status, Kind, Reason, LockedAt, Until
 
 // Streaming large result sets without materialising them
 for entry, err := range client.SearchPagedIter(ctx, searchRequest, 500) {
