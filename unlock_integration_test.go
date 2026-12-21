@@ -145,6 +145,7 @@ func TestIntegrationUnlock_OpenLDAPPpolicy(t *testing.T) {
 	state, err := client.AccountLockStateFor(t.Context(), data.ValidUserDN)
 	require.NoError(t, err)
 	assert.Equal(t, AccountLocked, state.Status)
+	assert.Equal(t, AccountLockDuration, state.Kind)
 	assert.WithinDuration(t, time.Now(), state.LockedAt, time.Minute)
 	assert.Equal(t, state.LockedAt.Add(time.Hour), state.Until)
 
@@ -244,7 +245,7 @@ func TestIntegrationUnlock_WithoutPpolicy(t *testing.T) {
 
 	state, err := client.AccountLockStateFor(t.Context(), data.ValidUserDN)
 	require.NoError(t, err)
-	assert.Equal(t, AccountLockState{Status: AccountLockUnknown}, state)
+	assert.Equal(t, AccountLockState{Status: AccountLockUnknown, Reason: AccountLockAttributeNotDefined}, state)
 }
 
 // TestIntegrationUnlock_ModuleWithoutOverlay: with the ppolicy module loaded
@@ -292,7 +293,7 @@ func TestIntegrationUnlock_AdministrativeLock(t *testing.T) {
 
 			state, err := client.AccountLockStateFor(ctx, dn)
 			require.NoError(t, err)
-			assert.Equal(t, AccountLockState{Status: AccountLocked}, state)
+			assert.Equal(t, AccountLockState{Status: AccountLocked, Kind: AccountLockAdministrative}, state)
 
 			require.ErrorIs(t, client.UnlockUserContext(ctx, dn), ErrAccountAdministrativelyLocked)
 			locked, _ := lockAttributes(t, tc, dn)
@@ -314,9 +315,10 @@ func TestIntegrationUnlock_AdministrativeLock(t *testing.T) {
 			require.NoError(t, bindAs(t, tc, dn, "password456"), "the server reads it as a lock that ended")
 			setLockedTime(t, tc, dn, value)
 
+			lockedAt, _, _ := parsePpolicyTime(value)
 			state, err := client.AccountLockStateFor(ctx, dn)
 			require.NoError(t, err)
-			assert.Equal(t, AccountLockState{Status: AccountNotLocked}, state)
+			assert.Equal(t, AccountLockState{Status: AccountNotLocked, LockedAt: lockedAt, Until: lockedAt.Add(time.Hour)}, state)
 			require.NoError(t, client.UnlockUserContext(ctx, dn))
 		})
 	}
@@ -356,11 +358,12 @@ func TestIntegrationAccountLockState_OpenLDAP(t *testing.T) {
 
 	t.Run("expired lock", func(t *testing.T) {
 		dn := "uid=bwilson," + tc.UsersOU
-		setLockedTime(t, tc, dn, time.Now().UTC().Add(-2*time.Hour).Format("20060102150405Z"))
+		lockedAt := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
+		setLockedTime(t, tc, dn, lockedAt.Format("20060102150405Z"))
 
 		state, err := client.AccountLockStateFor(ctx, dn)
 		require.NoError(t, err)
-		assert.Equal(t, AccountLockState{Status: AccountNotLocked}, state)
+		assert.Equal(t, AccountLockState{Status: AccountNotLocked, LockedAt: lockedAt, Until: lockedAt.Add(time.Hour)}, state)
 		require.NoError(t, bindAs(t, tc, dn, "password789"), "the server agrees: the lock has ended")
 	})
 
@@ -371,6 +374,7 @@ func TestIntegrationAccountLockState_OpenLDAP(t *testing.T) {
 		state, err := noPolicy.AccountLockStateFor(ctx, data.ValidUserDN)
 		require.NoError(t, err)
 		assert.Equal(t, AccountLockUnknown, state.Status)
+		assert.Equal(t, AccountLockNoPolicy, state.Reason)
 		assert.WithinDuration(t, time.Now(), state.LockedAt, time.Minute)
 	})
 
@@ -400,7 +404,7 @@ func TestIntegrationAccountLockState_OpenLDAP(t *testing.T) {
 		for _, dn := range []string{data.ValidUserDN, "uid=abrown," + tc.UsersOU} {
 			state, err := auditor.AccountLockStateFor(ctx, dn)
 			require.NoError(t, err, dn)
-			assert.Equal(t, AccountLockState{Status: AccountLockUnknown}, state,
+			assert.Equal(t, AccountLockState{Status: AccountLockUnknown, Reason: AccountLockAttributeNotReadable}, state,
 				"%s: a reader who cannot see the lock must not be told there is none", dn)
 		}
 	})

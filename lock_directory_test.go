@@ -20,9 +20,11 @@ type lockDirectory struct {
 	schema     []string   // attribute types the subschema lists; nil: no subschema
 	policy     []fakeAttr // nil: the policy does not exist
 	policyCode int64
-	probeCode  int64 // the answer to every probe when not 0
-	rootCode   int64 // the answer to the root DSE search when not 0
-	schemaCode int64 // the answer to the subschema search when not 0
+	matchedDN  string // the matched DN of the noSuchObject for a missing policy
+	userCode   int64  // the answer to the user entry's read when not 0
+	probeCode  int64  // the answer to every probe when not 0
+	rootCode   int64  // the answer to the root DSE search when not 0
+	schemaCode int64  // the answer to the subschema search when not 0
 }
 
 const (
@@ -39,7 +41,9 @@ func (d lockDirectory) handle(req fakeSearch) fakeResult {
 	case req.base == lockPolicyDN && d.policyCode != 0:
 		return fakeResult{resultCode: d.policyCode}
 	case req.base == lockPolicyDN && d.policy == nil:
-		return fakeResult{resultCode: ldap.LDAPResultNoSuchObject}
+		return fakeResult{resultCode: ldap.LDAPResultNoSuchObject, matchedDN: d.matchedDN}
+	case req.base == lockUserDN && d.userCode != 0 && req.filter == anyObject:
+		return fakeResult{resultCode: d.userCode}
 	case req.base == lockUserDN && d.user == nil:
 		return fakeResult{resultCode: ldap.LDAPResultNoSuchObject}
 	case req.base == lockUserDN && d.hidden:

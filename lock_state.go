@@ -2,6 +2,7 @@ package ldap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -11,21 +12,19 @@ import (
 )
 
 // AccountLockStatus says whether the directory currently refuses an account's
-// sign-in because of failed sign-in attempts.
+// sign-in because of failed sign-in attempts or an administrator's lock.
 type AccountLockStatus int
 
 const (
-	// AccountLockUnknown means the library could not decide: the bound
-	// account may not read the lock attributes or the password policy, no
-	// policy could be resolved, or the directory has no lockout this
-	// library knows.
+	// AccountLockUnknown means the library could not decide. Reason says
+	// why.
 	AccountLockUnknown AccountLockStatus = iota
 
 	// AccountNotLocked means the directory holds no lock that is in effect.
 	AccountNotLocked
 
 	// AccountLocked means the directory refuses the account's sign-in until
-	// the lock ends or an administrator unlocks it.
+	// the lock ends or an administrator unlocks it. Kind says which lock.
 	AccountLocked
 )
 
@@ -43,20 +42,172 @@ func (s AccountLockStatus) String() string {
 	}
 }
 
+// AccountLockKind names the lock that makes an account AccountLocked.
+type AccountLockKind int
+
+const (
+	// AccountLockKindNone is the kind of every state that is not
+	// AccountLocked.
+	AccountLockKindNone AccountLockKind = iota
+
+	// AccountLockTemporary is the temporary lockout of the OpenLDAP
+	// password policy's pwdMinDelay (pwdAccountTmpLockoutEnd). It ends by
+	// itself at Until; no client can lift it, and UnlockUser leaves it.
+	AccountLockTemporary
+
+	// AccountLockDuration is a pwdAccountLockedTime that the policy's
+	// pwdLockoutDuration ends by itself at Until. UnlockUser lifts it.
+	AccountLockDuration
+
+	// AccountLockUntilUnlocked is a pwdAccountLockedTime under a policy
+	// whose pwdLockoutDuration is 0: it lasts until it is removed.
+	// UnlockUser lifts it.
+	AccountLockUntilUnlocked
+
+	// AccountLockAdministrative is a pwdAccountLockedTime the overlay reads
+	// as time 0, such as 000001010000Z: a lock an administrator set on
+	// purpose, which never ends. UnlockUser refuses it with
+	// ErrAccountAdministrativelyLocked;
+	// UnlockUserIncludingAdministrativeLock lifts it.
+	AccountLockAdministrative
+
+	// AccountLockActiveDirectory is the lockout of Active Directory
+	// (UF_LOCKOUT). It ends after the domain's lockout duration, which the
+	// library does not read, so Until is the zero time. UnlockUser lifts
+	// it.
+	AccountLockActiveDirectory
+)
+
+// String renders the kind for logs and error messages.
+func (k AccountLockKind) String() string {
+	switch k {
+	case AccountLockKindNone:
+		return "none"
+	case AccountLockTemporary:
+		return "temporary"
+	case AccountLockDuration:
+		return "duration"
+	case AccountLockUntilUnlocked:
+		return "until-unlocked"
+	case AccountLockAdministrative:
+		return "administrative"
+	case AccountLockActiveDirectory:
+		return "active-directory"
+	default:
+		return "invalid"
+	}
+}
+
+// AccountLockUnknownReason says why the state is AccountLockUnknown.
+type AccountLockUnknownReason int
+
+const (
+	// AccountLockReasonNone is the reason of every state that is not
+	// AccountLockUnknown.
+	AccountLockReasonNone AccountLockUnknownReason = iota
+
+	// AccountLockEntryNotReadable: the entry exists, but the bound account
+	// may not read it: its base search returns no entry, or the server
+	// answers insufficientAccessRights, as OpenLDAP does for an account with
+	// disclose but no read access.
+	AccountLockEntryNotReadable
+
+	// AccountLockAttributeNotReadable: an attribute that decides the lock
+	// shows no value, and the bound account may not search it, so it may
+	// hold one. On OpenLDAP these are pwdAccountLockedTime,
+	// pwdAccountTmpLockoutEnd and pwdPolicySubentry; on Active Directory
+	// msDS-User-Account-Control-Computed.
+	AccountLockAttributeNotReadable
+
+	// AccountLockAttributeNotDefined: the subschema does not define
+	// pwdAccountLockedTime, so the directory has no lockout this library
+	// knows (no ppolicy overlay).
+	AccountLockAttributeNotDefined
+
+	// AccountLockSchemaNotReadable: the root DSE names no subschema, or the
+	// server refused the read of the root DSE or the subschema with
+	// noSuchObject or insufficientAccessRights, or the subschema shows no
+	// attribute types. Without it the library cannot prove that an
+	// attribute it does not see is absent.
+	AccountLockSchemaNotReadable
+
+	// AccountLockNoPolicy: the entry names no pwdPolicySubentry and
+	// Config.PasswordPolicyDN is empty, so the policy that decides is not
+	// known.
+	AccountLockNoPolicy
+
+	// AccountLockPolicyNotReadable: the policy entry may not be read with
+	// the bound account. OpenLDAP answers an entry the bound account has no
+	// disclose access to with noSuchObject without a matched DN. It also
+	// covers insufficientAccessRights, a policy entry without a visible
+	// pwdAttribute, and a pwdLockout or pwdLockoutDuration that is not
+	// visible and not provably absent.
+	AccountLockPolicyNotReadable
+
+	// AccountLockValueNotReadable: a value that decides the lock cannot be
+	// read: a pwdAccountLockedTime that is no GeneralizedTime, a
+	// pwdLockoutDuration that is no integer, or a
+	// msDS-User-Account-Control-Computed that is no integer.
+	AccountLockValueNotReadable
+)
+
+// String renders the reason for logs and error messages.
+func (r AccountLockUnknownReason) String() string {
+	switch r {
+	case AccountLockReasonNone:
+		return "none"
+	case AccountLockEntryNotReadable:
+		return "entry-not-readable"
+	case AccountLockAttributeNotReadable:
+		return "attribute-not-readable"
+	case AccountLockAttributeNotDefined:
+		return "attribute-not-defined"
+	case AccountLockSchemaNotReadable:
+		return "schema-not-readable"
+	case AccountLockNoPolicy:
+		return "no-policy"
+	case AccountLockPolicyNotReadable:
+		return "policy-not-readable"
+	case AccountLockValueNotReadable:
+		return "value-not-readable"
+	default:
+		return "invalid"
+	}
+}
+
 // AccountLockState is the lockout state of one account.
 type AccountLockState struct {
-	// Status classifies the result. Read it before the times.
+	// Status classifies the result. Read it before the other fields.
 	Status AccountLockStatus
 
-	// LockedAt is when the directory locked the account. It is the zero
-	// time when the directory did not record it, and when Status is not
-	// AccountLocked.
+	// Kind names the lock when Status is AccountLocked, and is
+	// AccountLockKindNone otherwise. When several locks are in effect it
+	// names the strongest the bound account can read, in this order:
+	// administrative, until unlocked, duration, temporary.
+	Kind AccountLockKind
+
+	// Reason says why when Status is AccountLockUnknown, and is
+	// AccountLockReasonNone otherwise.
+	Reason AccountLockUnknownReason
+
+	// LockedAt is when the directory locked the account. On OpenLDAP it is
+	// the time in pwdAccountLockedTime whenever that holds a time other
+	// than time 0, whatever Status is: also for a lock that has ended, has
+	// not yet begun, or that a policy without pwdLockout ignores. It is the
+	// zero time when no such time is recorded, for an administrative lock,
+	// and on Active Directory when the account is not locked.
 	LockedAt time.Time
 
-	// Until is when the lock ends by itself. It is the zero time when the
-	// lock lasts until an administrator unlocks the account, when the
-	// library cannot tell (always on Active Directory, whose lockout
-	// duration is a domain policy), and when Status is not AccountLocked.
+	// Until is when the lock ends by itself. On OpenLDAP it is LockedAt
+	// plus pwdLockoutDuration when the policy locks and that is not 0, also
+	// for a lock that has ended or not yet begun; for AccountLockTemporary
+	// it is pwdAccountTmpLockoutEnd, and when that extends an
+	// AccountLockDuration it is the later of the two. It is the zero time
+	// for a lock that lasts until it is removed, when the library cannot
+	// tell (always on Active Directory, and for a pwdAccountTmpLockoutEnd
+	// that is no time), and when no lock is recorded. For
+	// AccountLockDuration it is a lower bound when pwdAccountTmpLockoutEnd
+	// cannot be read, since a temporary lockout may outlast it.
 	Until time.Time
 }
 
@@ -74,41 +225,52 @@ const (
 	ppolicySubentry      = "pwdPolicySubentry"
 )
 
-// AccountLockStateFor reports whether the account dn is locked because of
-// failed sign-in attempts. It reads the directory on every call and never
-// answers from the cache.
+// AccountLockStateFor reports whether the account dn is locked, which lock
+// it is, and, when the library cannot decide, why. It reads the directory on
+// every call and never answers from the cache.
 //
 // On Active Directory the answer is the UF_LOCKOUT bit of the constructed
 // attribute msDS-User-Account-Control-Computed, which applies the domain's
-// lockout duration; Until is always the zero time there.
+// lockout duration; the kind is AccountLockActiveDirectory and Until is
+// always the zero time.
 //
-// On OpenLDAP the answer follows the ppolicy overlay: pwdAccountLockedTime
-// with the pwdLockout and pwdLockoutDuration of the governing policy, and a
-// temporary lockout in pwdAccountTmpLockoutEnd. The policy is taken from the
-// entry's pwdPolicySubentry, falling back to Config.PasswordPolicyDN; without
-// either, a recorded lock gives AccountLockUnknown. pwdStartTime, pwdEndTime
+// On OpenLDAP the answer follows account_locked of the ppolicy overlay in
+// OpenLDAP 2.6.15: pwdAccountLockedTime with the pwdLockout and
+// pwdLockoutDuration of the governing policy, and the temporary lockout in
+// pwdAccountTmpLockoutEnd. The policy is taken from the entry's
+// pwdPolicySubentry, falling back to Config.PasswordPolicyDN. A policy
+// without pwdLockout TRUE ignores both attributes. pwdStartTime, pwdEndTime
 // and pwdMaxIdle also refuse a sign-in, but are no lockout and are not
 // evaluated.
 //
-// An attribute missing from the entry or the policy counts as absent only
-// when a base search with the filter (!(attribute=*)) matches, which needs a
-// bound account that may search it; otherwise the result is
-// AccountLockUnknown, never AccountNotLocked. Only an absent
-// pwdPolicySubentry falls back to Config.PasswordPolicyDN; an absent
-// pwdLockout means FALSE and an absent pwdLockoutDuration 0.
+// A lock in effect is reported as AccountLocked as soon as the attribute
+// that holds it and the policy are read, even when another lock attribute
+// cannot be read. AccountNotLocked needs every lock attribute without a
+// value to be provably absent: a base search with the filter
+// (!(attribute=*)) matches, which needs a bound account that may search it.
 // An empty pwdAccountLockedTime counts as absent only when, in addition, the
-// subschema defines it. pwdAccountTmpLockoutEnd also counts as absent when
-// the subschema can be read and does not define it, as on OpenLDAP 2.4. A
-// root DSE that names no subschema, and a read of the root DSE or the
-// subschema that the server answers with noSuchObject or
-// insufficientAccessRights, give AccountLockUnknown; any other failed read
-// (a busy server, a lost connection, an ended context) is returned. A
-// pwdAccountLockedTime the overlay reads as time 0 is a lock without end (see
-// UnlockUser), and LockedAt is the time the overlay reads, which differs from
-// the calendar before 1970 and after February 2100. An entry the bound
-// account may not read gives AccountLockUnknown too. A dn that does not exist
-// gives an error that matches ErrUserNotFound; a policy entry that does not exist
-// gives one that matches ErrPasswordPolicyNotFound.
+// subschema defines it; pwdAccountTmpLockoutEnd also counts as absent when
+// the subschema can be read and does not define it, as on OpenLDAP 2.4. Only
+// an absent pwdPolicySubentry falls back to Config.PasswordPolicyDN; an
+// absent pwdLockout means FALSE and an absent pwdLockoutDuration 0. A
+// pwdAccountTmpLockoutEnd that is no GeneralizedTime locks, as in the
+// overlay. A pwdAccountLockedTime the overlay reads as time 0 is
+// AccountLockAdministrative (see UnlockUser), and LockedAt is the time the
+// overlay reads, which differs from the calendar before 1970 and after
+// February 2100.
+//
+// Every case the library cannot decide gives AccountLockUnknown with a
+// Reason, not an error: an entry or attribute the bound account may not
+// read, a subschema the server refuses, a policy that cannot be resolved or
+// read, and a value that cannot be read. OpenLDAP answers a policy entry the
+// bound account has no disclose access to with noSuchObject and no matched
+// DN, which gives AccountLockPolicyNotReadable; a noSuchObject that names a
+// matched DN proves the policy entry does not exist and gives an error that
+// matches ErrPasswordPolicyNotFound. A failed read of the root DSE, the
+// subschema or the policy with any other result (a busy server, a lost
+// connection) is returned, as is the error of a context that ends during a
+// read. A dn that does not exist gives an error that matches
+// ErrUserNotFound.
 func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockState, error) {
 	c, err := l.GetConnectionContext(ctx)
 	if err != nil {
@@ -127,11 +289,23 @@ func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockS
 		return activeDirectoryLockState(entry), nil
 	}
 
-	return l.ppolicyAccountLockState(search, dn)
+	return l.ppolicyAccountLockState(search, dn, time.Now())
+}
+
+// unknownLock is the state AccountLockUnknown with reason.
+func unknownLock(reason AccountLockUnknownReason) AccountLockState {
+	return AccountLockState{Status: AccountLockUnknown, Reason: reason}
+}
+
+// lockAttribute is a lock attribute of the entry: its value, or, when it
+// shows none, whether that is proven and why not.
+type lockAttribute struct {
+	value  string
+	reason AccountLockUnknownReason // AccountLockReasonNone: value set or provably absent
 }
 
 // ppolicyAccountLockState is the OpenLDAP branch of AccountLockStateFor.
-func (l *LDAP) ppolicyAccountLockState(search searchFunc, dn string) (AccountLockState, error) {
+func (l *LDAP) ppolicyAccountLockState(search searchFunc, dn string, now time.Time) (AccountLockState, error) {
 	entry, err := l.readLockEntry(search, dn, anyObject, ppolicyLockedTime, ppolicyTmpLockoutEnd, ppolicySubentry)
 	if err != nil {
 		return AccountLockState{}, err
@@ -139,88 +313,128 @@ func (l *LDAP) ppolicyAccountLockState(search searchFunc, dn string) (AccountLoc
 	if entry == nil {
 		// The entry exists but did not match (objectClass=*): the bound
 		// account may not read it.
-		return AccountLockState{Status: AccountLockUnknown}, nil
+		return unknownLock(AccountLockEntryNotReadable), nil
 	}
 
 	probe := &attributeProbe{search: search, server: l.config.Server}
-	lockedTime := entry.GetAttributeValue(ppolicyLockedTime)
-	tmpLockoutEnd := entry.GetAttributeValue(ppolicyTmpLockoutEnd)
-	if absent, err := lockAttributesAbsent(probe, dn, lockedTime, tmpLockoutEnd); err != nil || !absent {
-		return AccountLockState{Status: AccountLockUnknown}, err
+	locked, err := lockedTimeAttribute(probe, dn, entry)
+	if err != nil {
+		return AccountLockState{}, err
 	}
-	if lockedTime == "" && tmpLockoutEnd == "" {
+	tmp, err := tmpLockoutAttribute(probe, dn, entry)
+	if err != nil {
+		return AccountLockState{}, err
+	}
+	if locked.value == "" && tmp.value == "" {
+		for _, a := range []lockAttribute{locked, tmp} {
+			if a.reason != AccountLockReasonNone {
+				return unknownLock(a.reason), nil
+			}
+		}
 		return AccountLockState{Status: AccountNotLocked}, nil
 	}
 
-	policyDN, err := l.lockPolicyDN(probe, dn, entry)
+	policy, reason, err := l.governingLockoutPolicy(search, probe, dn, entry)
 	if err != nil {
 		return AccountLockState{}, err
+	}
+	if policy == nil {
+		state := unknownLock(reason)
+		if at, permanent, ok := parsePpolicyTime(locked.value); ok && !permanent {
+			state.LockedAt = at
+		}
+		return state, nil
+	}
+	return ppolicyLockState(locked, tmp, policy, now), nil
+}
+
+// lockedTimeAttribute reads pwdAccountLockedTime from entry. An empty value
+// is absent when the probe matches and the subschema defines the attribute.
+// When the probe does not match, a readable subschema that does not define
+// the attribute names the reason AccountLockAttributeNotDefined: OpenLDAP
+// evaluates a filter on an undefined attribute as Undefined, so the probe
+// does not match on a server without the ppolicy schema.
+func lockedTimeAttribute(probe *attributeProbe, dn string, entry *ldap.Entry) (lockAttribute, error) {
+	if value := entry.GetAttributeValue(ppolicyLockedTime); value != "" {
+		return lockAttribute{value: value}, nil
+	}
+	absent, reason, err := probe.absentAndDefined(dn, ppolicyLockedTime)
+	if err != nil || absent {
+		return lockAttribute{}, err
+	}
+	if reason == AccountLockAttributeNotReadable {
+		defined, readable, err := probe.lookupType(ppolicyLockedTime)
+		if err != nil {
+			return lockAttribute{}, err
+		}
+		if readable && !defined {
+			reason = AccountLockAttributeNotDefined
+		}
+	}
+	return lockAttribute{reason: reason}, nil
+}
+
+// tmpLockoutAttribute reads pwdAccountTmpLockoutEnd from entry. An empty
+// value is absent when the probe matches, or when the subschema can be read
+// and does not define the attribute: OpenLDAP 2.4 has no temporary lockout,
+// and an attribute the server does not define holds nothing.
+func tmpLockoutAttribute(probe *attributeProbe, dn string, entry *ldap.Entry) (lockAttribute, error) {
+	if value := entry.GetAttributeValue(ppolicyTmpLockoutEnd); value != "" {
+		return lockAttribute{value: value}, nil
+	}
+	matched, err := probe.matchesAbsent(dn, ppolicyTmpLockoutEnd)
+	if err != nil || matched {
+		return lockAttribute{}, err
+	}
+	defined, readable, err := probe.lookupType(ppolicyTmpLockoutEnd)
+	switch {
+	case err != nil:
+		return lockAttribute{}, err
+	case !readable:
+		return lockAttribute{reason: AccountLockSchemaNotReadable}, nil
+	case defined:
+		return lockAttribute{reason: AccountLockAttributeNotReadable}, nil
+	}
+	return lockAttribute{}, nil
+}
+
+// governingLockoutPolicy reads the policy of the entry's pwdPolicySubentry,
+// or of Config.PasswordPolicyDN when the probe proves the entry names none.
+// It returns a nil policy with the reason when the policy cannot be resolved
+// or read.
+func (l *LDAP) governingLockoutPolicy(search searchFunc, probe *attributeProbe, dn string, entry *ldap.Entry) (*lockoutPolicy, AccountLockUnknownReason, error) {
+	policyDN := entry.GetAttributeValue(ppolicySubentry)
+	if policyDN == "" {
+		absent, err := probe.matchesAbsent(dn, ppolicySubentry)
+		if err != nil {
+			return nil, AccountLockReasonNone, err
+		}
+		if !absent {
+			return nil, AccountLockAttributeNotReadable, nil
+		}
+		policyDN = l.config.PasswordPolicyDN
 	}
 	if policyDN == "" {
-		return ppolicyLockState(lockedTime, tmpLockoutEnd, nil, time.Now()), nil
+		return nil, AccountLockNoPolicy, nil
 	}
-
-	policy, err := readLockoutPolicy(search, probe, policyDN)
-	if err != nil {
-		return AccountLockState{}, err
-	}
-	return ppolicyLockState(lockedTime, tmpLockoutEnd, policy, time.Now()), nil
-}
-
-// lockAttributesAbsent reports whether each lock attribute the entry shows
-// without a value provably holds none. An empty pwdAccountLockedTime is
-// absent when its probe matches and the subschema defines it, so that a server
-// that lets the filter on an undefined attribute match is not read as "not
-// locked". An empty pwdAccountTmpLockoutEnd is absent when its probe matches,
-// or when the subschema can be read and does not define it: OpenLDAP 2.4 has
-// no temporary lockout, and an attribute the server does not define holds
-// nothing.
-func lockAttributesAbsent(probe *attributeProbe, dn, lockedTime, tmpLockoutEnd string) (bool, error) {
-	if lockedTime == "" {
-		matched, err := probe.matchesAbsent(dn, ppolicyLockedTime)
-		if err != nil || !matched {
-			return false, err
-		}
-		if defined, _, err := probe.lookupType(ppolicyLockedTime); err != nil || !defined {
-			return false, err
-		}
-	}
-	if tmpLockoutEnd == "" {
-		matched, err := probe.matchesAbsent(dn, ppolicyTmpLockoutEnd)
-		if err != nil || matched {
-			return matched, err
-		}
-		defined, known, err := probe.lookupType(ppolicyTmpLockoutEnd)
-		return known && !defined, err
-	}
-	return true, nil
-}
-
-// lockPolicyDN returns the entry's pwdPolicySubentry, or
-// Config.PasswordPolicyDN when the probe proves the entry has none. It
-// returns "" when neither applies.
-func (l *LDAP) lockPolicyDN(probe *attributeProbe, dn string, entry *ldap.Entry) (string, error) {
-	if policyDN := entry.GetAttributeValue(ppolicySubentry); policyDN != "" {
-		return policyDN, nil
-	}
-	absent, err := probe.matchesAbsent(dn, ppolicySubentry)
-	if err != nil || !absent {
-		return "", err
-	}
-	return l.config.PasswordPolicyDN, nil
+	return readLockoutPolicy(search, probe, policyDN)
 }
 
 // readLockEntry reads the entry dn with a base search. It returns nil when
-// the entry does not match filter, and an error matching ErrUserNotFound when
-// dn does not exist.
+// the entry does not match filter or the server answers
+// insufficientAccessRights (an OpenLDAP account with disclose but no read
+// access), and an error matching ErrUserNotFound when dn does not exist.
 func (l *LDAP) readLockEntry(search searchFunc, dn, filter string, attributes ...string) (*ldap.Entry, error) {
 	res, err := search(ldap.NewSearchRequest(
 		dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
 		filter, attributes, nil,
 	))
 	if err != nil {
-		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+		switch {
+		case ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject):
 			return nil, fmt.Errorf("lock state of %q: %w", dn, ErrUserNotFound)
+		case ldap.IsErrorWithCode(err, ldap.LDAPResultInsufficientAccessRights):
+			return nil, nil
 		}
 		return nil, WrapLDAPError("AccountLockStateFor", l.config.Server, err)
 	}
@@ -230,21 +444,26 @@ func (l *LDAP) readLockEntry(search searchFunc, dn, filter string, attributes ..
 	return res.Entries[0], nil
 }
 
-// activeDirectoryLockState reads the UF_LOCKOUT bit. An entry without the
-// constructed attribute (a bound account that may not read it) is unknown.
+// activeDirectoryLockState reads the UF_LOCKOUT bit. An entry the bound
+// account may not read, or one without the constructed attribute, is
+// unknown.
 func activeDirectoryLockState(entry *ldap.Entry) AccountLockState {
 	if entry == nil {
-		return AccountLockState{Status: AccountLockUnknown}
+		return unknownLock(AccountLockEntryNotReadable)
 	}
-	flags, err := strconv.ParseInt(entry.GetAttributeValue(adComputedAccountControl), 10, 64)
+	raw := entry.GetAttributeValue(adComputedAccountControl)
+	if raw == "" {
+		return unknownLock(AccountLockAttributeNotReadable)
+	}
+	flags, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil {
-		return AccountLockState{Status: AccountLockUnknown}
+		return unknownLock(AccountLockValueNotReadable)
 	}
 	if flags&adLockoutFlag == 0 {
 		return AccountLockState{Status: AccountNotLocked}
 	}
 
-	state := AccountLockState{Status: AccountLocked}
+	state := AccountLockState{Status: AccountLocked, Kind: AccountLockActiveDirectory}
 	if lockedAt := parseFileTimeSeconds(entry.GetAttributeValue("lockoutTime")); lockedAt > 0 {
 		state.LockedAt = time.Unix(lockedAt, 0).UTC()
 	}
@@ -254,27 +473,37 @@ func activeDirectoryLockState(entry *ldap.Entry) AccountLockState {
 // lockoutPolicy is the part of a ppolicy entry that decides a lock.
 type lockoutPolicy struct {
 	lockout  bool          // pwdLockout
-	duration time.Duration // pwdLockoutDuration; 0 locks until an administrator unlocks
+	duration time.Duration // pwdLockoutDuration; 0 locks until the lock is removed
 }
 
-// readLockoutPolicy reads pwdLockout and pwdLockoutDuration. It returns nil
-// when the bound account may not read the policy: pwdAttribute is required in
-// every pwdPolicy entry, so an entry without it was not readable. An empty
-// pwdLockout or pwdLockoutDuration takes its default (FALSE, 0) only when the
-// probe proves the policy does not hold it; otherwise the result is nil too.
-func readLockoutPolicy(search searchFunc, probe *attributeProbe, policyDN string) (*lockoutPolicy, error) {
+// readLockoutPolicy reads pwdLockout and pwdLockoutDuration. It returns a nil
+// policy with AccountLockPolicyNotReadable when the bound account may not
+// read the policy: the server answers insufficientAccessRights, or
+// noSuchObject without a matched DN, or the entry shows no pwdAttribute,
+// which every pwdPolicy entry holds. OpenLDAP answers noSuchObject without a
+// matched DN for an entry the bound account has no disclose access to; a
+// noSuchObject that names a matched DN, the entry's nearest existing
+// ancestor, proves that policyDN does not exist and gives an error matching
+// ErrPasswordPolicyNotFound. An empty pwdLockout or pwdLockoutDuration takes its
+// default (FALSE, 0) only when the probe proves the policy does not hold it.
+// A pwdLockoutDuration that is no integer gives AccountLockValueNotReadable.
+func readLockoutPolicy(search searchFunc, probe *attributeProbe, policyDN string) (*lockoutPolicy, AccountLockUnknownReason, error) {
 	res, err := search(ldap.NewSearchRequest(
 		policyDN, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
 		anyObject, []string{"pwdAttribute", "pwdLockout", "pwdLockoutDuration"}, nil,
 	))
 	if err != nil {
-		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
-			return nil, fmt.Errorf("read password policy %q: %w", policyDN, ErrPasswordPolicyNotFound)
+		var ldapErr *ldap.Error
+		switch {
+		case errors.As(err, &ldapErr) && ldapErr.ResultCode == ldap.LDAPResultNoSuchObject && ldapErr.MatchedDN != "":
+			return nil, AccountLockReasonNone, fmt.Errorf("read password policy %q: %w", policyDN, ErrPasswordPolicyNotFound)
+		case ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject), ldap.IsErrorWithCode(err, ldap.LDAPResultInsufficientAccessRights):
+			return nil, AccountLockPolicyNotReadable, nil
 		}
-		return nil, fmt.Errorf("read password policy %q: %w", policyDN, err)
+		return nil, AccountLockReasonNone, fmt.Errorf("read password policy %q: %w", policyDN, err)
 	}
 	if len(res.Entries) == 0 || res.Entries[0].GetAttributeValue("pwdAttribute") == "" {
-		return nil, nil
+		return nil, AccountLockPolicyNotReadable, nil
 	}
 
 	entry := res.Entries[0]
@@ -282,55 +511,90 @@ func readLockoutPolicy(search searchFunc, probe *attributeProbe, policyDN string
 		if entry.GetAttributeValue(name) != "" {
 			continue
 		}
-		if absent, err := probe.matchesAbsent(policyDN, name); err != nil || !absent {
-			return nil, err
+		absent, err := probe.matchesAbsent(policyDN, name)
+		if err != nil {
+			return nil, AccountLockReasonNone, err
+		}
+		if !absent {
+			return nil, AccountLockPolicyNotReadable, nil
 		}
 	}
 	policy := &lockoutPolicy{lockout: strings.EqualFold(entry.GetAttributeValue("pwdLockout"), "TRUE")}
-	if seconds, err := strconv.ParseInt(entry.GetAttributeValue("pwdLockoutDuration"), 10, 64); err == nil && seconds > 0 {
+	if raw := entry.GetAttributeValue("pwdLockoutDuration"); raw != "" {
+		seconds, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil {
+			return nil, AccountLockValueNotReadable, nil
+		}
 		policy.duration = time.Duration(seconds) * time.Second
 	}
-	return policy, nil
+	return policy, AccountLockReasonNone, nil
 }
 
 // ppolicyLockState decides the lock as the overlay's account_locked does at
-// now, from pwdAccountLockedTime, pwdAccountTmpLockoutEnd and the policy. A
-// nil policy (none resolved or readable) gives AccountLockUnknown with
-// LockedAt set when the stamp holds a time.
-func ppolicyLockState(lockedTime, tmpLockoutEnd string, policy *lockoutPolicy, now time.Time) AccountLockState {
-	lockedAt, permanent, lockedOK := parsePpolicyTime(lockedTime)
-	tmpEnd, _, tmpOK := parsePpolicyTime(tmpLockoutEnd)
-
-	if policy == nil || (lockedTime != "" && !lockedOK) || (tmpLockoutEnd != "" && !tmpOK) {
-		state := AccountLockState{Status: AccountLockUnknown}
-		if lockedOK && !permanent {
-			state.LockedAt = lockedAt
-		}
-		return state
+// now, from pwdAccountLockedTime, pwdAccountTmpLockoutEnd and the policy.
+func ppolicyLockState(locked, tmp lockAttribute, policy *lockoutPolicy, now time.Time) AccountLockState {
+	var state AccountLockState
+	lockedAt, permanent, lockedOK := parsePpolicyTime(locked.value)
+	if lockedOK && !permanent {
+		state.LockedAt = lockedAt
 	}
 	if !policy.lockout {
 		// The overlay ignores both attributes when the policy does not lock.
-		return AccountLockState{Status: AccountNotLocked}
+		state.Status = AccountNotLocked
+		return state
 	}
 
-	state := AccountLockState{Status: AccountNotLocked}
+	unknown := locked.reason
 	switch {
-	case lockedTime == "":
+	case locked.value == "":
+	case !lockedOK:
+		unknown = AccountLockValueNotReadable
 	case permanent:
-		return AccountLockState{Status: AccountLocked}
-	case now.Before(lockedAt):
-		// A stamp in the future is not yet in effect.
+		state.Kind = AccountLockAdministrative
 	case policy.duration == 0:
-		return AccountLockState{Status: AccountLocked, LockedAt: lockedAt}
-	case now.Before(lockedAt.Add(policy.duration)):
-		state = AccountLockState{Status: AccountLocked, LockedAt: lockedAt, Until: lockedAt.Add(policy.duration)}
-	}
-
-	if tmpLockoutEnd != "" && now.Before(tmpEnd) {
-		state.Status = AccountLocked
-		if tmpEnd.After(state.Until) {
-			state.Until = tmpEnd
+		if !now.Before(lockedAt) {
+			state.Kind = AccountLockUntilUnlocked
+		}
+	default:
+		// A stamp in the future is not yet in effect; the overlay compares
+		// with now < then + pwdLockoutDuration, a negative duration too.
+		state.Until = lockedAt.Add(policy.duration)
+		if !now.Before(lockedAt) && now.Before(state.Until) {
+			state.Kind = AccountLockDuration
 		}
 	}
+
+	tmpLocked, tmpEnd := false, time.Time{}
+	if tmp.value != "" {
+		// parse_time gives -1 for a value that is no time, and the overlay
+		// reads that as locked; time 0 is in the past.
+		end, _, ok := parsePpolicyTime(tmp.value)
+		tmpLocked = !ok || now.Before(end)
+		if ok {
+			tmpEnd = end
+		}
+	} else if unknown == AccountLockReasonNone {
+		unknown = tmp.reason
+	}
+
+	switch {
+	case state.Kind == AccountLockDuration:
+		if tmpLocked && tmpEnd.After(state.Until) {
+			state.Until = tmpEnd
+		}
+	case state.Kind != AccountLockKindNone:
+		// A lock without end: Until stays the zero time.
+	case tmpLocked:
+		state.Kind = AccountLockTemporary
+		state.Until = tmpEnd
+	case unknown != AccountLockReasonNone:
+		state.Status = AccountLockUnknown
+		state.Reason = unknown
+		return state
+	default:
+		state.Status = AccountNotLocked
+		return state
+	}
+	state.Status = AccountLocked
 	return state
 }

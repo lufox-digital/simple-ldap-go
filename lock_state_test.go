@@ -24,67 +24,136 @@ func TestAccountLockStatus_String(t *testing.T) {
 	assert.Equal(t, AccountLockUnknown, AccountLockState{}.Status, "the zero value is unknown")
 }
 
+func TestAccountLockKind_String(t *testing.T) {
+	t.Parallel()
+
+	for kind, want := range map[AccountLockKind]string{
+		AccountLockKindNone:        "none",
+		AccountLockTemporary:       "temporary",
+		AccountLockDuration:        "duration",
+		AccountLockUntilUnlocked:   "until-unlocked",
+		AccountLockAdministrative:  "administrative",
+		AccountLockActiveDirectory: "active-directory",
+		AccountLockKind(42):        "invalid",
+	} {
+		assert.Equal(t, want, kind.String())
+	}
+	assert.Equal(t, AccountLockKindNone, AccountLockState{}.Kind, "the zero value names no lock")
+}
+
+func TestAccountLockUnknownReason_String(t *testing.T) {
+	t.Parallel()
+
+	for reason, want := range map[AccountLockUnknownReason]string{
+		AccountLockReasonNone:           "none",
+		AccountLockEntryNotReadable:     "entry-not-readable",
+		AccountLockAttributeNotReadable: "attribute-not-readable",
+		AccountLockAttributeNotDefined:  "attribute-not-defined",
+		AccountLockSchemaNotReadable:    "schema-not-readable",
+		AccountLockNoPolicy:             "no-policy",
+		AccountLockPolicyNotReadable:    "policy-not-readable",
+		AccountLockValueNotReadable:     "value-not-readable",
+		AccountLockUnknownReason(42):    "invalid",
+	} {
+		assert.Equal(t, want, reason.String())
+	}
+	assert.Equal(t, AccountLockReasonNone, AccountLockState{}.Reason, "the zero value names no reason")
+}
+
 func TestPpolicyLockState(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 	stamp := func(d time.Duration) string { return now.Add(d).Format("20060102150405Z") }
+	at := func(d time.Duration) time.Time { return now.Add(d) }
+	value := func(v string) lockAttribute { return lockAttribute{value: v} }
+	hidden := lockAttribute{reason: AccountLockAttributeNotReadable}
 	hourLock := &lockoutPolicy{lockout: true, duration: time.Hour}
+	untilUnlocked := &lockoutPolicy{lockout: true}
 
 	tests := []struct {
 		name   string
-		locked string
-		tmpEnd string
+		locked lockAttribute
+		tmp    lockAttribute
 		policy *lockoutPolicy
 		want   AccountLockState
 	}{
-		{name: "locked within the duration", locked: stamp(-10 * time.Minute), policy: hourLock,
-			want: AccountLockState{Status: AccountLocked, LockedAt: now.Add(-10 * time.Minute), Until: now.Add(50 * time.Minute)}},
-		{name: "fractional stamp", locked: now.Add(-10*time.Minute).Format("20060102150405") + ".123456Z", policy: hourLock,
-			want: AccountLockState{Status: AccountLocked, LockedAt: now.Add(-10 * time.Minute), Until: now.Add(50 * time.Minute)}},
-		{name: "lock has ended", locked: stamp(-2 * time.Hour), policy: hourLock,
+		{name: "locked within the duration", locked: value(stamp(-10 * time.Minute)), policy: hourLock,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockDuration, LockedAt: at(-10 * time.Minute), Until: at(50 * time.Minute)}},
+		{name: "fractional stamp", locked: value(now.Add(-10*time.Minute).Format("20060102150405") + ".123456Z"), policy: hourLock,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockDuration, LockedAt: at(-10 * time.Minute), Until: at(50 * time.Minute)}},
+		{name: "lock has ended", locked: value(stamp(-2 * time.Hour)), policy: hourLock,
+			want: AccountLockState{Status: AccountNotLocked, LockedAt: at(-2 * time.Hour), Until: at(-time.Hour)}},
+		{name: "lock ends exactly now", locked: value(stamp(-time.Hour)), policy: hourLock,
+			want: AccountLockState{Status: AccountNotLocked, LockedAt: at(-time.Hour), Until: now}},
+		{name: "negative duration ends the lock before it starts", locked: value(stamp(-time.Minute)),
+			policy: &lockoutPolicy{lockout: true, duration: -time.Hour},
+			want:   AccountLockState{Status: AccountNotLocked, LockedAt: at(-time.Minute), Until: at(-61 * time.Minute)}},
+		{name: "no duration locks until unlocked", locked: value(stamp(-48 * time.Hour)), policy: untilUnlocked,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockUntilUnlocked, LockedAt: at(-48 * time.Hour)}},
+		{name: "permanent lock", locked: value("000001010000Z"), policy: hourLock,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockAdministrative}},
+		{name: "permanent lock, 14 digits", locked: value("00000101000000Z"), policy: hourLock,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockAdministrative}},
+		{name: "permanent lock, epoch", locked: value("19700101000000Z"), policy: hourLock,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockAdministrative}},
+		{name: "permanent lock, epoch with offset and fraction", locked: value("19700101010000.25+0100"), policy: hourLock,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockAdministrative}},
+		{name: "one second after the epoch is a stamp", locked: value("19700101000001Z"), policy: untilUnlocked,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockUntilUnlocked, LockedAt: time.Unix(1, 0).UTC()}},
+		{name: "stamp in the future is not yet in effect", locked: value(stamp(time.Hour)), policy: hourLock,
+			want: AccountLockState{Status: AccountNotLocked, LockedAt: at(time.Hour), Until: at(2 * time.Hour)}},
+		{name: "stamp in the future without duration", locked: value(stamp(time.Hour)), policy: untilUnlocked,
+			want: AccountLockState{Status: AccountNotLocked, LockedAt: at(time.Hour)}},
+		{name: "policy does not lock", locked: value(stamp(-time.Minute)), tmp: value(stamp(time.Minute)), policy: &lockoutPolicy{},
+			want: AccountLockState{Status: AccountNotLocked, LockedAt: at(-time.Minute)}},
+		{name: "policy does not lock, values not readable", locked: value("yesterday"), tmp: value("soon"), policy: &lockoutPolicy{},
 			want: AccountLockState{Status: AccountNotLocked}},
-		{name: "lock ends exactly now", locked: stamp(-time.Hour), policy: hourLock,
+		{name: "policy does not lock, attributes hidden", locked: hidden, tmp: value(stamp(time.Minute)), policy: &lockoutPolicy{},
 			want: AccountLockState{Status: AccountNotLocked}},
-		{name: "no duration locks until an administrator unlocks", locked: stamp(-48 * time.Hour), policy: &lockoutPolicy{lockout: true},
-			want: AccountLockState{Status: AccountLocked, LockedAt: now.Add(-48 * time.Hour)}},
-		{name: "permanent lock", locked: "000001010000Z", policy: hourLock,
-			want: AccountLockState{Status: AccountLocked}},
-		{name: "permanent lock, 14 digits", locked: "00000101000000Z", policy: hourLock,
-			want: AccountLockState{Status: AccountLocked}},
-		{name: "permanent lock, epoch", locked: "19700101000000Z", policy: hourLock,
-			want: AccountLockState{Status: AccountLocked}},
-		{name: "permanent lock, epoch with offset and fraction", locked: "19700101010000.25+0100", policy: hourLock,
-			want: AccountLockState{Status: AccountLocked}},
-		{name: "one second after the epoch is a stamp", locked: "19700101000001Z", policy: &lockoutPolicy{lockout: true},
-			want: AccountLockState{Status: AccountLocked, LockedAt: time.Unix(1, 0).UTC()}},
-		{name: "stamp in the future is not yet in effect", locked: stamp(time.Hour), policy: hourLock,
+		{name: "temporary lockout", tmp: value(stamp(5 * time.Minute)), policy: hourLock,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockTemporary, Until: at(5 * time.Minute)}},
+		{name: "temporary lockout has ended", tmp: value(stamp(-time.Minute)), policy: hourLock,
 			want: AccountLockState{Status: AccountNotLocked}},
-		{name: "policy does not lock", locked: stamp(-time.Minute), tmpEnd: stamp(time.Minute), policy: &lockoutPolicy{},
+		{name: "temporary lockout at time 0 has ended", tmp: value("000001010000Z"), policy: hourLock,
 			want: AccountLockState{Status: AccountNotLocked}},
-		{name: "temporary lockout", tmpEnd: stamp(5 * time.Minute), policy: hourLock,
-			want: AccountLockState{Status: AccountLocked, Until: now.Add(5 * time.Minute)}},
-		{name: "temporary lockout has ended", tmpEnd: stamp(-time.Minute), policy: hourLock,
-			want: AccountLockState{Status: AccountNotLocked}},
-		{name: "temporary lockout outlasts the lock", locked: stamp(-50 * time.Minute), tmpEnd: stamp(20 * time.Minute), policy: hourLock,
-			want: AccountLockState{Status: AccountLocked, LockedAt: now.Add(-50 * time.Minute), Until: now.Add(20 * time.Minute)}},
-		{name: "lock outlasts the temporary lockout", locked: stamp(-10 * time.Minute), tmpEnd: stamp(time.Minute), policy: hourLock,
-			want: AccountLockState{Status: AccountLocked, LockedAt: now.Add(-10 * time.Minute), Until: now.Add(50 * time.Minute)}},
-		{name: "permanent lock beside a temporary lockout", locked: "000001010000Z", tmpEnd: stamp(time.Minute), policy: hourLock,
-			want: AccountLockState{Status: AccountLocked}},
-		{name: "no policy", locked: stamp(-time.Minute), policy: nil,
-			want: AccountLockState{Status: AccountLockUnknown, LockedAt: now.Add(-time.Minute)}},
-		{name: "no policy, permanent lock", locked: "000001010000Z", policy: nil,
-			want: AccountLockState{Status: AccountLockUnknown}},
-		{name: "unparsable stamp", locked: "yesterday", policy: hourLock,
-			want: AccountLockState{Status: AccountLockUnknown}},
-		{name: "unparsable temporary lockout", locked: stamp(-time.Minute), tmpEnd: "soon", policy: hourLock,
-			want: AccountLockState{Status: AccountLockUnknown, LockedAt: now.Add(-time.Minute)}},
+		{name: "temporary lockout that is no time locks", tmp: value("soon"), policy: hourLock,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockTemporary}},
+		{name: "temporary lockout outlasts the lock", locked: value(stamp(-50 * time.Minute)), tmp: value(stamp(20 * time.Minute)), policy: hourLock,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockDuration, LockedAt: at(-50 * time.Minute), Until: at(20 * time.Minute)}},
+		{name: "lock outlasts the temporary lockout", locked: value(stamp(-10 * time.Minute)), tmp: value(stamp(time.Minute)), policy: hourLock,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockDuration, LockedAt: at(-10 * time.Minute), Until: at(50 * time.Minute)}},
+		{name: "lock beside a temporary lockout that is no time", locked: value(stamp(-10 * time.Minute)), tmp: value("soon"), policy: hourLock,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockDuration, LockedAt: at(-10 * time.Minute), Until: at(50 * time.Minute)}},
+		{name: "permanent lock beside a temporary lockout", locked: value("000001010000Z"), tmp: value(stamp(time.Minute)), policy: hourLock,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockAdministrative}},
+		{name: "lock until unlocked beside a temporary lockout", locked: value(stamp(-time.Hour)), tmp: value(stamp(time.Minute)), policy: untilUnlocked,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockUntilUnlocked, LockedAt: at(-time.Hour)}},
+		{name: "ended lock beside a temporary lockout", locked: value(stamp(-2 * time.Hour)), tmp: value(stamp(time.Minute)), policy: hourLock,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockTemporary, LockedAt: at(-2 * time.Hour), Until: at(time.Minute)}},
+		{name: "unparsable stamp", locked: value("yesterday"), policy: hourLock,
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockValueNotReadable}},
+		{name: "unparsable stamp beside a temporary lockout", locked: value("yesterday"), tmp: value(stamp(time.Minute)), policy: hourLock,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockTemporary, Until: at(time.Minute)}},
+		{name: "permanent lock, temporary lockout hidden", locked: value("000001010000Z"), tmp: hidden, policy: hourLock,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockAdministrative}},
+		{name: "lock until unlocked, temporary lockout hidden", locked: value(stamp(-time.Hour)), tmp: hidden, policy: untilUnlocked,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockUntilUnlocked, LockedAt: at(-time.Hour)}},
+		{name: "active lock, temporary lockout hidden", locked: value(stamp(-10 * time.Minute)), tmp: hidden, policy: hourLock,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockDuration, LockedAt: at(-10 * time.Minute), Until: at(50 * time.Minute)}},
+		{name: "ended lock, temporary lockout hidden", locked: value(stamp(-2 * time.Hour)), tmp: hidden, policy: hourLock,
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockAttributeNotReadable, LockedAt: at(-2 * time.Hour), Until: at(-time.Hour)}},
+		{name: "ended lock, subschema not readable", locked: value(stamp(-2 * time.Hour)), tmp: lockAttribute{reason: AccountLockSchemaNotReadable}, policy: hourLock,
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockSchemaNotReadable, LockedAt: at(-2 * time.Hour), Until: at(-time.Hour)}},
+		{name: "temporary lockout, lock attribute hidden", locked: hidden, tmp: value(stamp(time.Minute)), policy: hourLock,
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockTemporary, Until: at(time.Minute)}},
+		{name: "ended temporary lockout, lock attribute hidden", locked: hidden, tmp: value(stamp(-time.Minute)), policy: hourLock,
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockAttributeNotReadable}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tt.want, ppolicyLockState(tt.locked, tt.tmpEnd, tt.policy, now))
+			assert.Equal(t, tt.want, ppolicyLockState(tt.locked, tt.tmp, tt.policy, now))
 		})
 	}
 }
@@ -94,7 +163,10 @@ func TestAccountLockStateFor_OpenLDAP(t *testing.T) {
 
 	lockedAt := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
 	stamp := lockedAt.Format("20060102150405Z")
-	expiredStamp := lockedAt.Add(-2 * time.Hour).Format("20060102150405Z")
+	expiredAt := lockedAt.Add(-2 * time.Hour)
+	expiredStamp := expiredAt.Format("20060102150405Z")
+	tmpEnd := time.Now().UTC().Add(10 * time.Minute).Truncate(time.Second)
+	tmpEndStamp := tmpEnd.Format("20060102150405Z")
 	readablePolicy := []fakeAttr{
 		{name: "pwdAttribute", values: []string{"2.5.4.35"}},
 		{name: "pwdLockout", values: []string{"TRUE"}},
@@ -111,60 +183,101 @@ func TestAccountLockStateFor_OpenLDAP(t *testing.T) {
 		{name: "locked, policy from the configuration",
 			dir:      lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}}, policy: readablePolicy},
 			policyDN: lockPolicyDN,
-			want:     AccountLockState{Status: AccountLocked, LockedAt: lockedAt, Until: lockedAt.Add(time.Hour)}},
+			want:     AccountLockState{Status: AccountLocked, Kind: AccountLockDuration, LockedAt: lockedAt, Until: lockedAt.Add(time.Hour)}},
 		{name: "locked, policy from the entry",
 			dir: lockDirectory{user: []fakeAttr{
 				{name: "pwdAccountLockedTime", values: []string{stamp}},
 				{name: "pwdPolicySubentry", values: []string{lockPolicyDN}},
 			}, policy: readablePolicy},
-			want: AccountLockState{Status: AccountLocked, LockedAt: lockedAt, Until: lockedAt.Add(time.Hour)}},
+			want: AccountLockState{Status: AccountLocked, Kind: AccountLockDuration, LockedAt: lockedAt, Until: lockedAt.Add(time.Hour)}},
 		{name: "locked, no policy resolvable",
 			dir:  lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}}},
-			want: AccountLockState{Status: AccountLockUnknown, LockedAt: lockedAt}},
-		{name: "locked, policy not readable",
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockNoPolicy, LockedAt: lockedAt}},
+		{name: "locked, policy shows no pwdAttribute",
 			dir:      lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}}, policy: []fakeAttr{}},
 			policyDN: lockPolicyDN,
-			want:     AccountLockState{Status: AccountLockUnknown, LockedAt: lockedAt}},
-		{name: "locked, policy missing",
-			dir:      lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}}},
+			want:     AccountLockState{Status: AccountLockUnknown, Reason: AccountLockPolicyNotReadable, LockedAt: lockedAt}},
+		{name: "locked, policy missing below a matched DN",
+			dir:      lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}}, matchedDN: "dc=example,dc=com"},
 			policyDN: lockPolicyDN,
 			wantErr:  ErrPasswordPolicyNotFound},
+		{name: "entry refused",
+			dir:  lockDirectory{user: []fakeAttr{}, userCode: ldap.LDAPResultInsufficientAccessRights},
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockEntryNotReadable}},
+		{name: "locked, policy answers noSuchObject without a matched DN",
+			dir:      lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}}},
+			policyDN: lockPolicyDN,
+			want:     AccountLockState{Status: AccountLockUnknown, Reason: AccountLockPolicyNotReadable, LockedAt: lockedAt}},
+		{name: "locked, policy answers insufficientAccessRights",
+			dir:      lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}}, policyCode: ldap.LDAPResultInsufficientAccessRights},
+			policyDN: lockPolicyDN,
+			want:     AccountLockState{Status: AccountLockUnknown, Reason: AccountLockPolicyNotReadable, LockedAt: lockedAt}},
 		{name: "locked, policy read fails",
 			dir:      lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}}, policyCode: ldap.LDAPResultBusy},
 			policyDN: lockPolicyDN,
 			wantErr:  errBusyMatcher},
+		{name: "locked, pwdLockoutDuration is no integer",
+			dir: lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}}, policy: append(withoutAttr(readablePolicy, "pwdLockoutDuration"),
+				fakeAttr{name: "pwdLockoutDuration", values: []string{"one hour"}})},
+			policyDN: lockPolicyDN,
+			want:     AccountLockState{Status: AccountLockUnknown, Reason: AccountLockValueNotReadable, LockedAt: lockedAt}},
+		{name: "permanent lock",
+			dir:      lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"000001010000Z"}}}, policy: readablePolicy},
+			policyDN: lockPolicyDN,
+			want:     AccountLockState{Status: AccountLocked, Kind: AccountLockAdministrative}},
+		{name: "temporary lockout",
+			dir:      lockDirectory{user: []fakeAttr{{name: "pwdAccountTmpLockoutEnd", values: []string{tmpEndStamp}}}, schema: ppolicyTypes, policy: readablePolicy},
+			policyDN: lockPolicyDN,
+			want:     AccountLockState{Status: AccountLocked, Kind: AccountLockTemporary, Until: tmpEnd}},
+		{name: "temporary lockout, lock attribute hidden",
+			dir: lockDirectory{user: []fakeAttr{{name: "pwdAccountTmpLockoutEnd", values: []string{tmpEndStamp}}},
+				unreadable: []string{"pwdAccountLockedTime"}, schema: ppolicyTypes, policy: readablePolicy},
+			policyDN: lockPolicyDN,
+			want:     AccountLockState{Status: AccountLocked, Kind: AccountLockTemporary, Until: tmpEnd}},
 		{name: "no lock attributes, probes match",
 			dir:  lockDirectory{user: []fakeAttr{}, schema: ppolicyTypes},
 			want: AccountLockState{Status: AccountNotLocked}},
 		{name: "no lock attributes visible, probes do not match",
 			dir:  lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountLockedTime", "pwdAccountTmpLockoutEnd"}},
-			want: AccountLockState{Status: AccountLockUnknown}},
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockAttributeNotReadable}},
+		{name: "lock attribute hidden, subschema defines it",
+			dir:  lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountLockedTime"}, schema: ppolicyTypes},
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockAttributeNotReadable}},
 		{name: "probe fails",
 			dir:     lockDirectory{user: []fakeAttr{}, probeCode: ldap.LDAPResultBusy},
 			wantErr: errBusyMatcher},
 		{name: "root DSE read fails",
 			dir:     lockDirectory{user: []fakeAttr{}, rootCode: ldap.LDAPResultBusy},
 			wantErr: errBusyMatcher},
+		{name: "root DSE refused",
+			dir:  lockDirectory{user: []fakeAttr{}, rootCode: ldap.LDAPResultInsufficientAccessRights},
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockSchemaNotReadable}},
+		{name: "root DSE answers noSuchObject",
+			dir:  lockDirectory{user: []fakeAttr{}, rootCode: ldap.LDAPResultNoSuchObject},
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockSchemaNotReadable}},
 		{name: "subschema read fails",
 			dir:     lockDirectory{user: []fakeAttr{}, schema: ppolicyTypes, schemaCode: ldap.LDAPResultBusy},
 			wantErr: errBusyMatcher},
 		{name: "subschema refused",
 			dir:  lockDirectory{user: []fakeAttr{}, schema: ppolicyTypes, schemaCode: ldap.LDAPResultInsufficientAccessRights},
-			want: AccountLockState{Status: AccountLockUnknown}},
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockSchemaNotReadable}},
+		{name: "subschema answers noSuchObject",
+			dir:  lockDirectory{user: []fakeAttr{}, schema: ppolicyTypes, schemaCode: ldap.LDAPResultNoSuchObject},
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockSchemaNotReadable}},
 		{name: "lock attribute probe matches, subschema does not define it",
 			dir:  lockDirectory{user: []fakeAttr{}, schema: []string{"cn"}},
-			want: AccountLockState{Status: AccountLockUnknown}},
-		{name: "lock attribute probe matches, subschema not readable",
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockAttributeNotDefined}},
+		{name: "lock attribute probe matches, root DSE names no subschema",
 			dir:  lockDirectory{user: []fakeAttr{}},
-			want: AccountLockState{Status: AccountLockUnknown}},
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockSchemaNotReadable}},
 		{name: "subschema attribute types not readable",
 			dir: lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{expiredStamp}}},
 				unreadable: []string{"pwdAccountTmpLockoutEnd"}, schema: []string{}, policy: readablePolicy},
 			policyDN: lockPolicyDN,
-			want:     AccountLockState{Status: AccountLockUnknown}},
+			want:     AccountLockState{Status: AccountLockUnknown, Reason: AccountLockSchemaNotReadable, LockedAt: expiredAt, Until: expiredAt.Add(time.Hour)}},
 		{name: "entry not readable",
 			dir:  lockDirectory{user: []fakeAttr{}, hidden: true},
-			want: AccountLockState{Status: AccountLockUnknown}},
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockEntryNotReadable}},
 		{name: "temporary lockout not defined by the server (OpenLDAP 2.4)",
 			dir: lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountTmpLockoutEnd"},
 				schema: []string{"pwdAccountLockedTime", "pwdPolicySubentry"}},
@@ -173,44 +286,53 @@ func TestAccountLockStateFor_OpenLDAP(t *testing.T) {
 			dir: lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{expiredStamp}}},
 				unreadable: []string{"pwdAccountTmpLockoutEnd"}, policy: readablePolicy},
 			policyDN: lockPolicyDN,
-			want:     AccountLockState{Status: AccountLockUnknown}},
+			want:     AccountLockState{Status: AccountLockUnknown, Reason: AccountLockSchemaNotReadable, LockedAt: expiredAt, Until: expiredAt.Add(time.Hour)}},
 		{name: "lock attribute not defined by the server",
 			dir: lockDirectory{user: []fakeAttr{}, unreadable: []string{"pwdAccountLockedTime", "pwdAccountTmpLockoutEnd"},
 				schema: []string{"cn"}},
-			want: AccountLockState{Status: AccountLockUnknown}},
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockAttributeNotDefined}},
 		{name: "lock expired, temporary lockout hidden",
 			dir: lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{expiredStamp}}},
-				unreadable: []string{"pwdAccountTmpLockoutEnd"}, schema: []string{"pwdAccountLockedTime", "pwdAccountTmpLockoutEnd"},
-				policy: readablePolicy},
+				unreadable: []string{"pwdAccountTmpLockoutEnd"}, schema: ppolicyTypes, policy: readablePolicy},
 			policyDN: lockPolicyDN,
-			want:     AccountLockState{Status: AccountLockUnknown}},
+			want:     AccountLockState{Status: AccountLockUnknown, Reason: AccountLockAttributeNotReadable, LockedAt: expiredAt, Until: expiredAt.Add(time.Hour)}},
+		{name: "lock in effect, temporary lockout hidden",
+			dir: lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}},
+				unreadable: []string{"pwdAccountTmpLockoutEnd"}, schema: ppolicyTypes, policy: readablePolicy},
+			policyDN: lockPolicyDN,
+			want:     AccountLockState{Status: AccountLocked, Kind: AccountLockDuration, LockedAt: lockedAt, Until: lockedAt.Add(time.Hour)}},
+		{name: "permanent lock, temporary lockout hidden",
+			dir: lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{"000001010000Z"}}},
+				unreadable: []string{"pwdAccountTmpLockoutEnd"}, schema: ppolicyTypes, policy: readablePolicy},
+			policyDN: lockPolicyDN,
+			want:     AccountLockState{Status: AccountLocked, Kind: AccountLockAdministrative}},
 		{name: "lock expired, temporary lockout absent",
 			dir:      lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{expiredStamp}}}, policy: readablePolicy},
 			policyDN: lockPolicyDN,
-			want:     AccountLockState{Status: AccountNotLocked}},
+			want:     AccountLockState{Status: AccountNotLocked, LockedAt: expiredAt, Until: expiredAt.Add(time.Hour)}},
 		{name: "pwdPolicySubentry not readable",
 			dir: lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}},
 				unreadable: []string{"pwdPolicySubentry"}, policy: readablePolicy},
 			policyDN: lockPolicyDN,
-			want:     AccountLockState{Status: AccountLockUnknown, LockedAt: lockedAt}},
+			want:     AccountLockState{Status: AccountLockUnknown, Reason: AccountLockAttributeNotReadable, LockedAt: lockedAt}},
 		{name: "pwdLockout not readable",
 			dir: lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}},
 				unreadable: []string{"pwdLockout"}, policy: withoutAttr(readablePolicy, "pwdLockout")},
 			policyDN: lockPolicyDN,
-			want:     AccountLockState{Status: AccountLockUnknown, LockedAt: lockedAt}},
+			want:     AccountLockState{Status: AccountLockUnknown, Reason: AccountLockPolicyNotReadable, LockedAt: lockedAt}},
 		{name: "pwdLockout absent means FALSE",
 			dir:      lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}}, policy: withoutAttr(readablePolicy, "pwdLockout")},
 			policyDN: lockPolicyDN,
-			want:     AccountLockState{Status: AccountNotLocked}},
+			want:     AccountLockState{Status: AccountNotLocked, LockedAt: lockedAt}},
 		{name: "pwdLockoutDuration not readable",
 			dir: lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}},
 				unreadable: []string{"pwdLockoutDuration"}, policy: withoutAttr(readablePolicy, "pwdLockoutDuration")},
 			policyDN: lockPolicyDN,
-			want:     AccountLockState{Status: AccountLockUnknown, LockedAt: lockedAt}},
-		{name: "pwdLockoutDuration absent locks until an administrator unlocks",
+			want:     AccountLockState{Status: AccountLockUnknown, Reason: AccountLockPolicyNotReadable, LockedAt: lockedAt}},
+		{name: "pwdLockoutDuration absent locks until unlocked",
 			dir:      lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}}, policy: withoutAttr(readablePolicy, "pwdLockoutDuration")},
 			policyDN: lockPolicyDN,
-			want:     AccountLockState{Status: AccountLocked, LockedAt: lockedAt}},
+			want:     AccountLockState{Status: AccountLocked, Kind: AccountLockUntilUnlocked, LockedAt: lockedAt}},
 		{name: "user missing",
 			dir:     lockDirectory{},
 			wantErr: ErrUserNotFound},
@@ -265,10 +387,10 @@ func TestAccountLockStateFor_ActiveDirectory(t *testing.T) {
 		{name: "locked", user: []fakeAttr{
 			{name: "msDS-User-Account-Control-Computed", values: []string{"16"}},
 			{name: "lockoutTime", values: []string{fmtInt(fileTime)}},
-		}, want: AccountLockState{Status: AccountLocked, LockedAt: lockedAt}},
+		}, want: AccountLockState{Status: AccountLocked, Kind: AccountLockActiveDirectory, LockedAt: lockedAt}},
 		{name: "locked without lockoutTime", user: []fakeAttr{
 			{name: "msDS-User-Account-Control-Computed", values: []string{"16"}},
-		}, want: AccountLockState{Status: AccountLocked}},
+		}, want: AccountLockState{Status: AccountLocked, Kind: AccountLockActiveDirectory}},
 		{name: "lock has ended though lockoutTime is set", user: []fakeAttr{
 			{name: "msDS-User-Account-Control-Computed", values: []string{"0"}},
 			{name: "lockoutTime", values: []string{fmtInt(fileTime)}},
@@ -277,13 +399,26 @@ func TestAccountLockStateFor_ActiveDirectory(t *testing.T) {
 			{name: "msDS-User-Account-Control-Computed", values: []string{"8388608"}},
 		}, want: AccountLockState{Status: AccountNotLocked}},
 		{name: "computed attribute not readable", user: []fakeAttr{},
-			want: AccountLockState{Status: AccountLockUnknown}},
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockAttributeNotReadable}},
+		{name: "computed attribute is no integer", user: []fakeAttr{
+			{name: "msDS-User-Account-Control-Computed", values: []string{"locked"}},
+		}, want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockValueNotReadable}},
+		{name: "entry refused", user: []fakeAttr{{name: "refuse"}},
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockEntryNotReadable}},
+		{name: "entry not readable", user: nil,
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockEntryNotReadable}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
 			server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+				if tt.user == nil {
+					return fakeResult{}
+				}
+				if len(tt.user) == 1 && tt.user[0].name == "refuse" {
+					return fakeResult{resultCode: ldap.LDAPResultInsufficientAccessRights}
+				}
 				return fakeResult{entries: []fakeEntry{{dn: req.base, attrs: tt.user}}}
 			})
 			client := newFakeClient(t, server, nil)

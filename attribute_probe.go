@@ -22,7 +22,7 @@ type attributeProbe struct {
 // search attr and the entry holds none of it; an attribute the server does not
 // define makes the filter Undefined there, so it does not match. Other servers
 // may evaluate an undefined attribute differently, so a match proves that the
-// attribute is defined only together with defines.
+// attribute is defined only together with lookupType.
 func (p *attributeProbe) matchesAbsent(dn, attr string) (bool, error) {
 	res, err := p.search(ldap.NewSearchRequest(
 		dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
@@ -32,18 +32,6 @@ func (p *attributeProbe) matchesAbsent(dn, attr string) (bool, error) {
 		return false, WrapLDAPError("probe "+attr, p.server, err)
 	}
 	return len(res.Entries) > 0, nil
-}
-
-// defines reports whether the subschema that the root DSE names lists the
-// attribute type attr. It returns false without an error when the root DSE
-// names no subschema, the subschema lists no attribute types, or the server
-// answers the read with noSuchObject or insufficientAccessRights: these
-// answers hold for the bound account until the directory changes. Any other
-// failed read, such as a busy server, a lost connection or an ended context,
-// is returned, since a later call may read the subschema.
-func (p *attributeProbe) defines(attr string) (bool, error) {
-	defined, _, err := p.lookupType(attr)
-	return defined, err
 }
 
 // lookupType reports whether the subschema that the root DSE names lists the
@@ -82,6 +70,35 @@ func (p *attributeProbe) lookupType(attr string) (defined, readable bool, err er
 		}
 	}
 	return false, true, nil
+}
+
+// absentAndDefined reports whether dn provably holds no value of attr: the
+// probe (!(attr=*)) matches, and the subschema defines attr, so that a server
+// that lets a filter on an undefined attribute match is not read as "holds
+// none". When it is not proven, reason says why: the probe did not match
+// (AccountLockAttributeNotReadable), the subschema could not be read
+// (AccountLockSchemaNotReadable), or it does not define attr
+// (AccountLockAttributeNotDefined). The subschema is read only after the probe
+// matched.
+func (p *attributeProbe) absentAndDefined(dn, attr string) (absent bool, reason AccountLockUnknownReason, err error) {
+	matched, err := p.matchesAbsent(dn, attr)
+	if err != nil {
+		return false, AccountLockReasonNone, err
+	}
+	if !matched {
+		return false, AccountLockAttributeNotReadable, nil
+	}
+	defined, readable, err := p.lookupType(attr)
+	switch {
+	case err != nil:
+		return false, AccountLockReasonNone, err
+	case defined:
+		return true, AccountLockReasonNone, nil
+	case !readable:
+		return false, AccountLockSchemaNotReadable, nil
+	default:
+		return false, AccountLockAttributeNotDefined, nil
+	}
 }
 
 // readError returns nil for a refusal that is definite for the bound account

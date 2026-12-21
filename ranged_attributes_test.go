@@ -50,6 +50,7 @@ type fakeResult struct {
 	entries    []fakeEntry
 	referrals  []string
 	resultCode int64
+	matchedDN  string              // sent with SearchResultDone
 	paging     *ldap.ControlPaging // sent with SearchResultDone when not nil
 }
 
@@ -283,14 +284,14 @@ func (s *fakeLDAPServer) writeDone(conn net.Conn, messageID int64, result fakeRe
 		controls = ber.Encode(ber.ClassContext, ber.TypeConstructed, 0, nil, "Controls")
 		controls.AppendChild(result.paging.Encode())
 	}
-	s.writeWithControls(conn, messageID, ldap.ApplicationSearchResultDone, nil, result.resultCode, controls)
+	s.writeWithControls(conn, messageID, ldap.ApplicationSearchResultDone, nil, result.resultCode, result.matchedDN, controls)
 }
 
 func (s *fakeLDAPServer) write(conn net.Conn, messageID int64, tag ber.Tag, entry *fakeEntry, resultCode int64) {
-	s.writeWithControls(conn, messageID, tag, entry, resultCode, nil)
+	s.writeWithControls(conn, messageID, tag, entry, resultCode, "", nil)
 }
 
-func (s *fakeLDAPServer) writeWithControls(conn net.Conn, messageID int64, tag ber.Tag, entry *fakeEntry, resultCode int64, controls *ber.Packet) {
+func (s *fakeLDAPServer) writeWithControls(conn net.Conn, messageID int64, tag ber.Tag, entry *fakeEntry, resultCode int64, matchedDN string, controls *ber.Packet) {
 	envelope := ber.Encode(ber.ClassUniversal, ber.TypeConstructed, ber.TagSequence, nil, "LDAP Response")
 	envelope.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagInteger, messageID, "MessageID"))
 
@@ -311,7 +312,7 @@ func (s *fakeLDAPServer) writeWithControls(conn net.Conn, messageID int64, tag b
 		op.AppendChild(attrs)
 	} else {
 		op.AppendChild(ber.NewInteger(ber.ClassUniversal, ber.TypePrimitive, ber.TagEnumerated, resultCode, "resultCode"))
-		op.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "matchedDN"))
+		op.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, matchedDN, "matchedDN"))
 		op.AppendChild(ber.NewString(ber.ClassUniversal, ber.TypePrimitive, ber.TagOctetString, "", "diagnosticMessage"))
 	}
 	envelope.AppendChild(op)

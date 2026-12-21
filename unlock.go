@@ -265,18 +265,11 @@ func (l *LDAP) logUnlockOutcome(operation, dn string, outcome unlockOutcome, err
 // working.
 func (l *LDAP) confirmNotLocked(search searchFunc, dn string) error {
 	probe := &attributeProbe{search: search, server: l.config.Server}
-	matched, err := probe.matchesAbsent(dn, ppolicyLockedTime)
+	absent, _, err := probe.absentAndDefined(dn, ppolicyLockedTime)
 	if err != nil {
 		return err
 	}
-	if !matched {
-		return ErrUnlockNotSupported
-	}
-	defined, err := probe.defines(ppolicyLockedTime)
-	if err != nil {
-		return err
-	}
-	if !defined {
+	if !absent {
 		return ErrUnlockNotSupported
 	}
 	return nil
