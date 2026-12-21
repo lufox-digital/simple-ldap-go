@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **`AccountLockStateFor` and `UnlockUser` match attribute names case-insensitively.** LDAP attribute descriptions are case-insensitive (RFC 4512, section 2.5), but the lock-state and unlock code read the returned attributes with go-ldap's case-sensitive `Entry.GetAttributeValue`. A server that returned a name in another case than the library requested it, such as `MSDS-USER-ACCOUNT-CONTROL-COMPUTED: 16`, made `AccountLockStateFor` report an unknown state with `AccountLockAttributeNotReadable` for a locked account. The same applied to `lockoutTime`, `pwdAccountLockedTime`, `pwdAccountTmpLockoutEnd`, `pwdPolicySubentry`, the policy attributes `pwdAttribute`, `pwdLockout` and `pwdLockoutDuration`, and `subschemaSubentry` and `attributeTypes` in the check whether the server defines an attribute; `UnlockUser` on OpenLDAP could treat a locked account as not locked or report `ErrUnlockNotSupported`. These reads now use `GetEqualFoldAttributeValue(s)` ([#311](https://github.com/lufox-digital/simple-ldap-go/pull/311)).
+
 ## [v1.22.0] - 2026-12-21
 
 ### Added

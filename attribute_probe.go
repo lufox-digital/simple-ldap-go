@@ -49,20 +49,20 @@ func (p *attributeProbe) lookupType(attr string) (defined, readable bool, err er
 	if err != nil {
 		return false, false, p.readError("read root DSE", err)
 	}
-	if len(root.Entries) == 0 || root.Entries[0].GetAttributeValue("subschemaSubentry") == "" {
+	if len(root.Entries) == 0 || root.Entries[0].GetEqualFoldAttributeValue("subschemaSubentry") == "" {
 		return false, false, nil
 	}
 	res, err := p.search(ldap.NewSearchRequest(
-		root.Entries[0].GetAttributeValue("subschemaSubentry"), ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
+		root.Entries[0].GetEqualFoldAttributeValue("subschemaSubentry"), ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
 		"(objectClass=subschema)", []string{"attributeTypes"}, nil,
 	))
 	if err != nil {
 		return false, false, p.readError("read subschema", err)
 	}
-	if len(res.Entries) == 0 || len(res.Entries[0].GetAttributeValues("attributeTypes")) == 0 {
+	if len(res.Entries) == 0 || len(res.Entries[0].GetEqualFoldAttributeValues("attributeTypes")) == 0 {
 		return false, false, nil
 	}
-	for _, description := range res.Entries[0].GetAttributeValues("attributeTypes") {
+	for _, description := range res.Entries[0].GetEqualFoldAttributeValues("attributeTypes") {
 		for _, name := range attributeTypeNames(description) {
 			if strings.EqualFold(name, attr) {
 				return true, true, nil

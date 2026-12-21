@@ -175,7 +175,7 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, operation, dn string, includeA
 	if len(res.Entries) == 0 {
 		return fmt.Errorf("%w: %s", ErrUserNotFound, dn)
 	}
-	lockedTime := res.Entries[0].GetAttributeValue(ppolicyLockedTime)
+	lockedTime := res.Entries[0].GetEqualFoldAttributeValue(ppolicyLockedTime)
 
 	if lockedTime == "" {
 		return l.confirmNotLocked(search, dn)
@@ -216,7 +216,7 @@ func lockRemoved(search searchFunc, dn string) bool {
 		dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
 		anyObject, []string{ppolicyLockedTime}, nil,
 	))
-	return err == nil && len(res.Entries) > 0 && res.Entries[0].GetAttributeValue(ppolicyLockedTime) == ""
+	return err == nil && len(res.Entries) > 0 && res.Entries[0].GetEqualFoldAttributeValue(ppolicyLockedTime) == ""
 }
 
 // unlockOutcome is what unlockPpolicy did when it returns nil, and whether
