@@ -409,7 +409,7 @@ func unknownPolicyLock(reason AccountLockUnknownReason, locked lockAttribute) Ac
 // evaluates a filter on an undefined attribute as Undefined, so the probe
 // does not match on a server without the ppolicy schema.
 func lockedTimeAttribute(probe *attributeProbe, dn string, entry *ldap.Entry) (lockAttribute, error) {
-	if value := entry.GetAttributeValue(ppolicyLockedTime); value != "" {
+	if value := entry.GetEqualFoldAttributeValue(ppolicyLockedTime); value != "" {
 		return lockAttribute{value: value}, nil
 	}
 	absent, reason, err := probe.absentAndDefined(dn, ppolicyLockedTime)
@@ -433,7 +433,7 @@ func lockedTimeAttribute(probe *attributeProbe, dn string, entry *ldap.Entry) (l
 // and does not define the attribute: OpenLDAP 2.4 has no temporary lockout,
 // and an attribute the server does not define holds nothing.
 func tmpLockoutAttribute(probe *attributeProbe, dn string, entry *ldap.Entry) (lockAttribute, error) {
-	if value := entry.GetAttributeValue(ppolicyTmpLockoutEnd); value != "" {
+	if value := entry.GetEqualFoldAttributeValue(ppolicyTmpLockoutEnd); value != "" {
 		return lockAttribute{value: value}, nil
 	}
 	matched, err := probe.matchesAbsent(dn, ppolicyTmpLockoutEnd)
@@ -459,7 +459,7 @@ func tmpLockoutAttribute(probe *attributeProbe, dn string, entry *ldap.Entry) (l
 // policy without lockout: ppolicy_get then applies no policy, not the
 // default one, and the overlay accepts the bind.
 func (l *LDAP) governingLockoutPolicy(search searchFunc, probe *attributeProbe, dn string, entry *ldap.Entry) (*lockoutPolicy, AccountLockUnknownReason, error) {
-	if policyDN := entry.GetAttributeValue(ppolicySubentry); policyDN != "" {
+	if policyDN := entry.GetEqualFoldAttributeValue(ppolicySubentry); policyDN != "" {
 		policy, reason, err := readLockoutPolicy(search, probe, policyDN)
 		if errors.Is(err, ErrPasswordPolicyNotFound) {
 			return &lockoutPolicy{}, AccountLockReasonNone, nil
@@ -510,7 +510,7 @@ func activeDirectoryLockState(entry *ldap.Entry) AccountLockState {
 	if entry == nil {
 		return unknownLock(AccountLockEntryNotReadable)
 	}
-	raw := entry.GetAttributeValue(adComputedAccountControl)
+	raw := entry.GetEqualFoldAttributeValue(adComputedAccountControl)
 	if raw == "" {
 		return unknownLock(AccountLockAttributeNotReadable)
 	}
@@ -523,7 +523,7 @@ func activeDirectoryLockState(entry *ldap.Entry) AccountLockState {
 	}
 
 	state := AccountLockState{Status: AccountLocked, Kind: AccountLockActiveDirectory}
-	if lockedAt := parseFileTimeSeconds(entry.GetAttributeValue("lockoutTime")); lockedAt > 0 {
+	if lockedAt := parseFileTimeSeconds(entry.GetEqualFoldAttributeValue("lockoutTime")); lockedAt > 0 {
 		state.LockedAt = time.Unix(lockedAt, 0).UTC()
 	}
 	return state
@@ -555,7 +555,7 @@ func readLockoutPolicy(search searchFunc, probe *attributeProbe, policyDN string
 		reason, err := policyReadError(policyDN, err)
 		return nil, reason, err
 	}
-	if len(res.Entries) == 0 || res.Entries[0].GetAttributeValue("pwdAttribute") == "" {
+	if len(res.Entries) == 0 || res.Entries[0].GetEqualFoldAttributeValue("pwdAttribute") == "" {
 		return nil, AccountLockPolicyNotReadable, nil
 	}
 
@@ -563,8 +563,8 @@ func readLockoutPolicy(search searchFunc, probe *attributeProbe, policyDN string
 	if reason, err := lockoutSettingsReadable(probe, policyDN, entry); err != nil || reason != AccountLockReasonNone {
 		return nil, reason, err
 	}
-	policy := &lockoutPolicy{lockout: strings.EqualFold(entry.GetAttributeValue("pwdLockout"), "TRUE")}
-	if raw := entry.GetAttributeValue("pwdLockoutDuration"); raw != "" {
+	policy := &lockoutPolicy{lockout: strings.EqualFold(entry.GetEqualFoldAttributeValue("pwdLockout"), "TRUE")}
+	if raw := entry.GetEqualFoldAttributeValue("pwdLockoutDuration"); raw != "" {
 		seconds, err := strconv.ParseInt(raw, 10, 32)
 		if err != nil {
 			return nil, AccountLockValueNotReadable, nil
@@ -595,7 +595,7 @@ func policyReadError(policyDN string, err error) (AccountLockUnknownReason, erro
 // not prove it absent, and AccountLockReasonNone otherwise.
 func lockoutSettingsReadable(probe *attributeProbe, policyDN string, entry *ldap.Entry) (AccountLockUnknownReason, error) {
 	for _, name := range []string{"pwdLockout", "pwdLockoutDuration"} {
-		if entry.GetAttributeValue(name) != "" {
+		if entry.GetEqualFoldAttributeValue(name) != "" {
 			continue
 		}
 		absent, err := probe.matchesAbsent(policyDN, name)
