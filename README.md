@@ -218,6 +218,7 @@ err = client.DisableUser(userDN)
 err = client.EnableUser(userDN)
 err = client.UnlockUser(userDN)                        // clears lockoutTime
 err = client.UnlockUserForSAMAccountName("jdoe")
+state, err := client.AccountLockStateFor(ctx, userDN) // Status, Kind, Reason, LockedAt, Until
 
 // Streaming large result sets without materialising them
 for entry, err := range client.SearchPagedIter(ctx, searchRequest, 500) {

@@ -248,7 +248,43 @@ Resolves the sAMAccountName (on OpenLDAP the uid) to a DN and unlocks that accou
 ```go
 func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockState, error)
 ```
-Reports whether an account is locked because of failed sign-ins, read live from the directory. `AccountLockState.Status` is `AccountLocked`, `AccountNotLocked` or `AccountLockUnknown` (the zero value); `LockedAt` and `Until` are set when the directory records them. On Active Directory the answer is the lockout bit of `msDS-User-Account-Control-Computed`, and `Until` stays zero. On OpenLDAP it follows the ppolicy overlay: `pwdAccountLockedTime` and `pwdAccountTmpLockoutEnd` with `pwdLockout` and `pwdLockoutDuration` of the policy named by the entry's `pwdPolicySubentry` or `Config.PasswordPolicyDN`. An attribute missing from the entry or the policy counts as absent only when a base search with the filter `(!(attribute=*))` matches, which needs a bound account that may search it; otherwise the result is `AccountLockUnknown`, never `AccountNotLocked`. This covers `pwdAccountLockedTime`, `pwdAccountTmpLockoutEnd`, `pwdPolicySubentry` (only an absent one falls back to `Config.PasswordPolicyDN`), `pwdLockout` (absent means `FALSE`) and `pwdLockoutDuration` (absent means 0, a lock until an administrator unlocks). An empty `pwdAccountLockedTime` counts as absent only when, in addition, the subschema defines it. `pwdAccountTmpLockoutEnd` also counts as absent when the subschema can be read and does not define it, as on OpenLDAP 2.4. A root DSE that names no subschema, and a read of the root DSE or the subschema that the server answers with `noSuchObject` or `insufficientAccessRights`, give `AccountLockUnknown`; any other failed read (a busy server, a lost connection, an ended context) is returned as an error. A `pwdAccountLockedTime` the overlay reads as time 0 (see `UnlockUser`) is a lock without end. Times are read as the overlay reads them, which differs from the calendar for stamps before 1970 or after February 2100 (see `UnlockUser`). An entry the bound account may not read, and a lock recorded without a readable policy, give `AccountLockUnknown` too. `pwdStartTime`, `pwdEndTime` and `pwdMaxIdle` are not evaluated. A missing entry matches `ErrUserNotFound`, a missing policy entry `ErrPasswordPolicyNotFound`.
+Reports whether an account is locked, which lock it is, and why the library cannot decide when it cannot, read live from the directory on every call.
+
+```go
+type AccountLockState struct {
+    Status   AccountLockStatus        // AccountLockUnknown (zero value), AccountNotLocked, AccountLocked
+    Kind     AccountLockKind          // set when Status is AccountLocked
+    Reason   AccountLockUnknownReason // set when Status is AccountLockUnknown
+    LockedAt time.Time
+    Until    time.Time
+}
+```
+
+`Kind` is one of:
+
+- `AccountLockTemporary`: the temporary lockout of `pwdMinDelay` (`pwdAccountTmpLockoutEnd`); it ends at `Until`, and `UnlockUser` cannot lift it.
+- `AccountLockDuration`: a `pwdAccountLockedTime` that `pwdLockoutDuration` ends at `Until`; `UnlockUser` lifts it.
+- `AccountLockUntilUnlocked`: a `pwdAccountLockedTime` under a policy whose `pwdLockoutDuration` is 0; `UnlockUser` lifts it.
+- `AccountLockAdministrative`: a `pwdAccountLockedTime` the overlay reads as time 0 (see `UnlockUser`); `UnlockUser` refuses it with `ErrAccountAdministrativelyLocked`, `UnlockUserIncludingAdministrativeLock` lifts it.
+- `AccountLockActiveDirectory`: the Active Directory lockout; `Until` stays zero because the domain's lockout duration is not read.
+
+When several locks are in effect, `Kind` names the strongest one the bound account can read, in the order administrative, until unlocked, duration, temporary; `Until` is the later end of a duration lock and a temporary lockout.
+
+`Reason` is one of:
+
+- `AccountLockEntryNotReadable`: the entry exists, but the bound account may not read it (no entry returned, or `insufficientAccessRights`).
+- `AccountLockAttributeNotReadable`: `pwdAccountLockedTime`, `pwdAccountTmpLockoutEnd` or `pwdPolicySubentry` (on Active Directory `msDS-User-Account-Control-Computed`) shows no value and is not provably absent.
+- `AccountLockAttributeNotDefined`: the subschema does not define `pwdAccountLockedTime`; the directory has no ppolicy overlay.
+- `AccountLockSchemaNotReadable`: the root DSE names no subschema, or the server answers the read of the root DSE or the subschema with `noSuchObject` or `insufficientAccessRights`.
+- `AccountLockNoPolicy`: neither `pwdPolicySubentry` nor `Config.PasswordPolicyDN` names a policy.
+- `AccountLockPolicyNotReadable`: the policy entry may not be read: `noSuchObject` without a matched DN (OpenLDAP's answer for an entry the bound account has no disclose access to), `insufficientAccessRights`, no visible `pwdAttribute`, or a hidden `pwdLockout` or `pwdLockoutDuration`.
+- `AccountLockValueNotReadable`: a `pwdAccountLockedTime` that is no GeneralizedTime, a `pwdLockoutDuration` or `msDS-User-Account-Control-Computed` that is no integer.
+
+On Active Directory the answer is the lockout bit of `msDS-User-Account-Control-Computed`. On OpenLDAP it follows `account_locked` of the ppolicy overlay in OpenLDAP 2.6.15: `pwdAccountLockedTime` and `pwdAccountTmpLockoutEnd` with `pwdLockout` and `pwdLockoutDuration` of the policy named by the entry's `pwdPolicySubentry` or `Config.PasswordPolicyDN`. A policy without `pwdLockout` TRUE ignores both attributes. A lock in effect is reported as soon as the attribute that holds it and the policy are read, even when another lock attribute cannot be read; for `AccountLockDuration`, `Until` is then a lower bound. `AccountNotLocked` needs every lock attribute without a value to be provably absent: a base search with the filter `(!(attribute=*))` matches, which needs a bound account that may search it. An empty `pwdAccountLockedTime` counts as absent only when, in addition, the subschema defines it; `pwdAccountTmpLockoutEnd` also counts as absent when the subschema can be read and does not define it, as on OpenLDAP 2.4. An absent `pwdPolicySubentry` falls back to `Config.PasswordPolicyDN`; an absent `pwdLockout` means `FALSE` and an absent `pwdLockoutDuration` 0, each only when proven absent. A `pwdAccountTmpLockoutEnd` that is no GeneralizedTime locks, as in the overlay.
+
+`LockedAt` is the time in `pwdAccountLockedTime` whenever it holds one other than time 0, also for a lock that has ended, has not begun, or that a policy without `pwdLockout` ignores; `Until` is `LockedAt` plus a non-zero `pwdLockoutDuration` in the same cases, so a caller can show "locked from ... until ..." for a lock that is not in effect. Times are read as the overlay reads them, which differs from the calendar for stamps before 1970 or after February 2100 (see `UnlockUser`). On Active Directory `LockedAt` is `lockoutTime` while the account is locked.
+
+A failed read of the root DSE, the subschema or the policy with any other result (a busy server, a lost connection) is returned as an error, as is the error of a context that ends during a read. A missing entry matches `ErrUserNotFound`. A policy DN that the server answers with `noSuchObject` and a matched DN does not exist and gives `ErrPasswordPolicyNotFound`. `pwdStartTime`, `pwdEndTime` and `pwdMaxIdle` are not evaluated.
 
 ### Bulk Operations
 

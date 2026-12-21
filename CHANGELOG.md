@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`AccountLockStateFor` reports whether an account is locked.** It reads the lock live from Active Directory (`msDS-User-Account-Control-Computed`) or from the OpenLDAP password policy overlay and returns locked, not locked or unknown ([#300](https://github.com/lufox-digital/simple-ldap-go/pull/300)).
+- **`AccountLockStateFor` reports whether an account is locked, by which lock, and why the library cannot decide when it cannot.** It reads the lock live from Active Directory (`msDS-User-Account-Control-Computed`) or from the OpenLDAP password policy overlay and returns an `AccountLockState`: `Status` (locked, not locked, unknown), `Kind` (`AccountLockTemporary`, `AccountLockDuration`, `AccountLockUntilUnlocked`, `AccountLockAdministrative`, `AccountLockActiveDirectory`), `Reason` for an unknown state (`AccountLockEntryNotReadable`, `AccountLockAttributeNotReadable`, `AccountLockAttributeNotDefined`, `AccountLockSchemaNotReadable`, `AccountLockNoPolicy`, `AccountLockPolicyNotReadable`, `AccountLockValueNotReadable`), and `LockedAt` and `Until`. A lock in effect is reported as locked even when another lock attribute cannot be read. A policy entry the bound account may not see (OpenLDAP answers `noSuchObject` without a matched DN) gives an unknown state with `AccountLockPolicyNotReadable`; only a `noSuchObject` with a matched DN gives `ErrPasswordPolicyNotFound`. `pwdStartTime`, `pwdEndTime` and `pwdMaxIdle` are not evaluated ([#300](https://github.com/lufox-digital/simple-ldap-go/pull/300)).
 
 ## [v1.21.0] - 2026-12-18
 
