@@ -593,39 +593,12 @@ func ppolicyLockState(locked, tmp lockAttribute, policy *lockoutPolicy, now time
 		return state
 	}
 
-	unknown := locked.reason
-	switch {
-	case locked.value == "":
-	case !lockedOK:
-		unknown = AccountLockValueNotReadable
-	case permanent:
-		state.Kind = AccountLockAdministrative
-	case policy.duration == 0:
-		if !now.Before(lockedAt) {
-			state.Kind = AccountLockUntilUnlocked
-		}
-	default:
-		// A stamp in the future is not yet in effect; the overlay compares
-		// with now < then + pwdLockoutDuration, a negative duration too.
-		state.Until = lockedAt.Add(policy.duration)
-		if !now.Before(lockedAt) && now.Before(state.Until) {
-			state.Kind = AccountLockDuration
-		}
+	unknown := applyStampLock(&state, locked, policy, now)
+	tmpLocked, tmpEnd := temporaryLockout(tmp.value, now)
+	if tmpLocked {
+		state.TemporaryUntil = tmpEnd
 	}
-
-	tmpLocked, tmpEnd := false, time.Time{}
-	if tmp.value != "" {
-		// parse_time gives -1 for a value that is no time, and the overlay
-		// reads that as locked; time 0 is in the past.
-		end, _, ok := parsePpolicyTime(tmp.value)
-		tmpLocked = !ok || now.Before(end)
-		if ok {
-			tmpEnd = end
-		}
-		if tmpLocked {
-			state.TemporaryUntil = tmpEnd
-		}
-	} else if unknown == AccountLockReasonNone {
+	if tmp.value == "" && unknown == AccountLockReasonNone {
 		unknown = tmp.reason
 	}
 
@@ -649,4 +622,46 @@ func ppolicyLockState(locked, tmp lockAttribute, policy *lockoutPolicy, now time
 	}
 	state.Status = AccountLocked
 	return state
+}
+
+// applyStampLock sets Kind and Until of state from pwdAccountLockedTime under
+// a policy that locks. It returns why the stamp leaves the state unknown:
+// the attribute's reason when it shows no value, AccountLockValueNotReadable
+// when the value is no time, and AccountLockReasonNone otherwise.
+func applyStampLock(state *AccountLockState, locked lockAttribute, policy *lockoutPolicy, now time.Time) AccountLockUnknownReason {
+	lockedAt, permanent, lockedOK := parsePpolicyTime(locked.value)
+	switch {
+	case locked.value == "":
+		return locked.reason
+	case !lockedOK:
+		return AccountLockValueNotReadable
+	case permanent:
+		state.Kind = AccountLockAdministrative
+	case policy.duration == 0:
+		if !now.Before(lockedAt) {
+			state.Kind = AccountLockUntilUnlocked
+		}
+	default:
+		// A stamp in the future is not yet in effect; the overlay compares
+		// with now < then + pwdLockoutDuration, a negative duration too.
+		state.Until = lockedAt.Add(policy.duration)
+		if !now.Before(lockedAt) && now.Before(state.Until) {
+			state.Kind = AccountLockDuration
+		}
+	}
+	return locked.reason
+}
+
+// temporaryLockout reports whether pwdAccountTmpLockoutEnd locks at now and
+// its end. parse_time gives -1 for a value that is no time, and the overlay
+// reads that as locked with no known end; time 0 is in the past.
+func temporaryLockout(value string, now time.Time) (bool, time.Time) {
+	if value == "" {
+		return false, time.Time{}
+	}
+	end, _, ok := parsePpolicyTime(value)
+	if !ok {
+		return true, time.Time{}
+	}
+	return now.Before(end), end
 }
