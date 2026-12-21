@@ -365,12 +365,7 @@ func (l *LDAP) ppolicyAccountLockState(search searchFunc, dn string, now time.Ti
 		return AccountLockState{}, err
 	}
 	if locked.value == "" && tmp.value == "" {
-		for _, a := range []lockAttribute{locked, tmp} {
-			if a.reason != AccountLockReasonNone {
-				return unknownLock(a.reason), nil
-			}
-		}
-		return AccountLockState{Status: AccountNotLocked}, nil
+		return noLockRecorded(locked, tmp), nil
 	}
 
 	policy, reason, err := l.governingLockoutPolicy(search, probe, dn, entry)
@@ -378,16 +373,33 @@ func (l *LDAP) ppolicyAccountLockState(search searchFunc, dn string, now time.Ti
 		return AccountLockState{}, err
 	}
 	if policy == nil {
-		state := unknownLock(reason)
-		if at, permanent, ok := parsePpolicyTime(locked.value); ok {
-			state.AdministrativeLockRecorded = permanent
-			if !permanent {
-				state.LockedAt = at
-			}
-		}
-		return state, nil
+		return unknownPolicyLock(reason, locked), nil
 	}
 	return ppolicyLockState(locked, tmp, policy, now), nil
+}
+
+// noLockRecorded is the state when neither lock attribute shows a value: the
+// first reason one of them is not provably absent, or AccountNotLocked.
+func noLockRecorded(locked, tmp lockAttribute) AccountLockState {
+	for _, a := range []lockAttribute{locked, tmp} {
+		if a.reason != AccountLockReasonNone {
+			return unknownLock(a.reason)
+		}
+	}
+	return AccountLockState{Status: AccountNotLocked}
+}
+
+// unknownPolicyLock is the state when the policy cannot be resolved or read:
+// AccountLockUnknown with reason, and what pwdAccountLockedTime records.
+func unknownPolicyLock(reason AccountLockUnknownReason, locked lockAttribute) AccountLockState {
+	state := unknownLock(reason)
+	if at, permanent, ok := parsePpolicyTime(locked.value); ok {
+		state.AdministrativeLockRecorded = permanent
+		if !permanent {
+			state.LockedAt = at
+		}
+	}
+	return state
 }
 
 // lockedTimeAttribute reads pwdAccountLockedTime from entry. An empty value
@@ -540,31 +552,16 @@ func readLockoutPolicy(search searchFunc, probe *attributeProbe, policyDN string
 		anyObject, []string{"pwdAttribute", "pwdLockout", "pwdLockoutDuration"}, nil,
 	))
 	if err != nil {
-		var ldapErr *ldap.Error
-		switch {
-		case errors.As(err, &ldapErr) && ldapErr.ResultCode == ldap.LDAPResultNoSuchObject && ldapErr.MatchedDN != "":
-			return nil, AccountLockReasonNone, fmt.Errorf("read password policy %q: %w", policyDN, ErrPasswordPolicyNotFound)
-		case ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject), ldap.IsErrorWithCode(err, ldap.LDAPResultInsufficientAccessRights):
-			return nil, AccountLockPolicyNotReadable, nil
-		}
-		return nil, AccountLockReasonNone, fmt.Errorf("read password policy %q: %w", policyDN, err)
+		reason, err := policyReadError(policyDN, err)
+		return nil, reason, err
 	}
 	if len(res.Entries) == 0 || res.Entries[0].GetAttributeValue("pwdAttribute") == "" {
 		return nil, AccountLockPolicyNotReadable, nil
 	}
 
 	entry := res.Entries[0]
-	for _, name := range []string{"pwdLockout", "pwdLockoutDuration"} {
-		if entry.GetAttributeValue(name) != "" {
-			continue
-		}
-		absent, err := probe.matchesAbsent(policyDN, name)
-		if err != nil {
-			return nil, AccountLockReasonNone, err
-		}
-		if !absent {
-			return nil, AccountLockPolicyNotReadable, nil
-		}
+	if reason, err := lockoutSettingsReadable(probe, policyDN, entry); err != nil || reason != AccountLockReasonNone {
+		return nil, reason, err
 	}
 	policy := &lockoutPolicy{lockout: strings.EqualFold(entry.GetAttributeValue("pwdLockout"), "TRUE")}
 	if raw := entry.GetAttributeValue("pwdLockoutDuration"); raw != "" {
@@ -575,6 +572,41 @@ func readLockoutPolicy(search searchFunc, probe *attributeProbe, policyDN string
 		policy.duration = time.Duration(seconds) * time.Second
 	}
 	return policy, AccountLockReasonNone, nil
+}
+
+// policyReadError classifies a failed read of the policy entry: a
+// noSuchObject with a matched DN proves policyDN does not exist and gives an
+// error matching ErrPasswordPolicyNotFound; a noSuchObject without one and
+// insufficientAccessRights give AccountLockPolicyNotReadable; any other
+// failure is returned.
+func policyReadError(policyDN string, err error) (AccountLockUnknownReason, error) {
+	var ldapErr *ldap.Error
+	switch {
+	case errors.As(err, &ldapErr) && ldapErr.ResultCode == ldap.LDAPResultNoSuchObject && ldapErr.MatchedDN != "":
+		return AccountLockReasonNone, fmt.Errorf("read password policy %q: %w", policyDN, ErrPasswordPolicyNotFound)
+	case ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject), ldap.IsErrorWithCode(err, ldap.LDAPResultInsufficientAccessRights):
+		return AccountLockPolicyNotReadable, nil
+	}
+	return AccountLockReasonNone, fmt.Errorf("read password policy %q: %w", policyDN, err)
+}
+
+// lockoutSettingsReadable returns AccountLockPolicyNotReadable when the
+// policy entry shows no pwdLockout or pwdLockoutDuration and the probe does
+// not prove it absent, and AccountLockReasonNone otherwise.
+func lockoutSettingsReadable(probe *attributeProbe, policyDN string, entry *ldap.Entry) (AccountLockUnknownReason, error) {
+	for _, name := range []string{"pwdLockout", "pwdLockoutDuration"} {
+		if entry.GetAttributeValue(name) != "" {
+			continue
+		}
+		absent, err := probe.matchesAbsent(policyDN, name)
+		if err != nil {
+			return AccountLockReasonNone, err
+		}
+		if !absent {
+			return AccountLockPolicyNotReadable, nil
+		}
+	}
+	return AccountLockReasonNone, nil
 }
 
 // ppolicyLockState decides the lock as the overlay's account_locked does at
