@@ -209,6 +209,26 @@ type AccountLockState struct {
 	// AccountLockDuration it is a lower bound when pwdAccountTmpLockoutEnd
 	// cannot be read, since a temporary lockout may outlast it.
 	Until time.Time
+
+	// TemporaryUntil is pwdAccountTmpLockoutEnd while that temporary lockout
+	// is in effect, also when Kind names a stronger lock beside it: removing
+	// that lock with UnlockUser leaves the account locked until then. It is
+	// the zero time otherwise, and for a pwdAccountTmpLockoutEnd that is no
+	// time, which locks without a known end.
+	TemporaryUntil time.Time
+
+	// AdministrativeLockRecorded is set when pwdAccountLockedTime holds a
+	// value the overlay reads as time 0 (see UnlockUser), whatever Status
+	// is: also when the policy cannot be read or does not enforce lockout.
+	AdministrativeLockRecorded bool
+
+	// LockoutNotEnforced is set with AccountNotLocked when a lock attribute
+	// holds a value that the overlay ignores: the governing policy does not
+	// have pwdLockout TRUE, or the entry's pwdPolicySubentry names a policy
+	// entry that does not exist, for which the overlay applies no policy.
+	// When neither lock attribute holds a value the policy is not read and
+	// this stays false.
+	LockoutNotEnforced bool
 }
 
 // Active Directory: msDS-User-Account-Control-Computed is a constructed
@@ -265,18 +285,33 @@ const (
 // read, and a value that cannot be read. OpenLDAP answers a policy entry the
 // bound account has no disclose access to with noSuchObject and no matched
 // DN, which gives AccountLockPolicyNotReadable; a noSuchObject that names a
-// matched DN proves the policy entry does not exist and gives an error that
-// matches ErrPasswordPolicyNotFound. A failed read of the root DSE, the
+// matched DN proves the policy entry does not exist (see below). A failed read of the root DSE, the
 // subschema or the policy with any other result (a busy server, a lost
 // connection) is returned, as is the error of a context that ends during a
 // read. A dn that does not exist gives an error that matches
-// ErrUserNotFound.
+// ErrUserNotFound, and an empty or malformed dn (as ValidateDN judges it)
+// gives ErrInvalidDN before any request. A pwdPolicySubentry that names a
+// policy entry that does not exist is no error: the overlay then applies no
+// policy and accepts the bind, so the state is AccountNotLocked with
+// LockoutNotEnforced. Only a missing Config.PasswordPolicyDN gives
+// ErrPasswordPolicyNotFound.
 func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockState, error) {
+	if _, err := ValidateDN(dn); err != nil {
+		return AccountLockState{}, fmt.Errorf("%w: %w", ErrInvalidDN, err)
+	}
+
 	c, err := l.GetConnectionContext(ctx)
 	if err != nil {
 		return AccountLockState{}, connectionError("lock state", "user", err)
 	}
 	defer func() {
+		if ctx.Err() != nil {
+			// A search the server has not answered may still be on the
+			// wire, and Put's health check would wait up to five seconds on
+			// the same server; a closed connection fails that check and is
+			// dropped (see unlockPpolicy).
+			_ = c.Close()
+		}
 		l.logConnectionReleaseError("AccountLockStateFor", l.ReleaseConnection(c))
 	}()
 	search := boundedSearch(ctx, c)
@@ -340,8 +375,11 @@ func (l *LDAP) ppolicyAccountLockState(search searchFunc, dn string, now time.Ti
 	}
 	if policy == nil {
 		state := unknownLock(reason)
-		if at, permanent, ok := parsePpolicyTime(locked.value); ok && !permanent {
-			state.LockedAt = at
+		if at, permanent, ok := parsePpolicyTime(locked.value); ok {
+			state.AdministrativeLockRecorded = permanent
+			if !permanent {
+				state.LockedAt = at
+			}
 		}
 		return state, nil
 	}
@@ -401,23 +439,28 @@ func tmpLockoutAttribute(probe *attributeProbe, dn string, entry *ldap.Entry) (l
 // governingLockoutPolicy reads the policy of the entry's pwdPolicySubentry,
 // or of Config.PasswordPolicyDN when the probe proves the entry names none.
 // It returns a nil policy with the reason when the policy cannot be resolved
-// or read.
+// or read. A pwdPolicySubentry naming an entry that does not exist gives a
+// policy without lockout: ppolicy_get then applies no policy, not the
+// default one, and the overlay accepts the bind.
 func (l *LDAP) governingLockoutPolicy(search searchFunc, probe *attributeProbe, dn string, entry *ldap.Entry) (*lockoutPolicy, AccountLockUnknownReason, error) {
-	policyDN := entry.GetAttributeValue(ppolicySubentry)
-	if policyDN == "" {
-		absent, err := probe.matchesAbsent(dn, ppolicySubentry)
-		if err != nil {
-			return nil, AccountLockReasonNone, err
+	if policyDN := entry.GetAttributeValue(ppolicySubentry); policyDN != "" {
+		policy, reason, err := readLockoutPolicy(search, probe, policyDN)
+		if errors.Is(err, ErrPasswordPolicyNotFound) {
+			return &lockoutPolicy{}, AccountLockReasonNone, nil
 		}
-		if !absent {
-			return nil, AccountLockAttributeNotReadable, nil
-		}
-		policyDN = l.config.PasswordPolicyDN
+		return policy, reason, err
 	}
-	if policyDN == "" {
+	absent, err := probe.matchesAbsent(dn, ppolicySubentry)
+	if err != nil {
+		return nil, AccountLockReasonNone, err
+	}
+	if !absent {
+		return nil, AccountLockAttributeNotReadable, nil
+	}
+	if l.config.PasswordPolicyDN == "" {
 		return nil, AccountLockNoPolicy, nil
 	}
-	return readLockoutPolicy(search, probe, policyDN)
+	return readLockoutPolicy(search, probe, l.config.PasswordPolicyDN)
 }
 
 // readLockEntry reads the entry dn with a base search. It returns nil when
@@ -538,9 +581,11 @@ func ppolicyLockState(locked, tmp lockAttribute, policy *lockoutPolicy, now time
 	if lockedOK && !permanent {
 		state.LockedAt = lockedAt
 	}
+	state.AdministrativeLockRecorded = lockedOK && permanent
 	if !policy.lockout {
 		// The overlay ignores both attributes when the policy does not lock.
 		state.Status = AccountNotLocked
+		state.LockoutNotEnforced = true
 		return state
 	}
 
@@ -572,6 +617,9 @@ func ppolicyLockState(locked, tmp lockAttribute, policy *lockoutPolicy, now time
 		tmpLocked = !ok || now.Before(end)
 		if ok {
 			tmpEnd = end
+		}
+		if tmpLocked {
+			state.TemporaryUntil = tmpEnd
 		}
 	} else if unknown == AccountLockReasonNone {
 		unknown = tmp.reason

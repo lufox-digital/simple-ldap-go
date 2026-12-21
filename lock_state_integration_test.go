@@ -250,3 +250,115 @@ func TestIntegrationAccountLockState_UnknownReasons(t *testing.T) {
 		})
 	}
 }
+
+// overlayDN returns the DN of the ppolicy overlay's cn=config entry.
+func overlayDN(t *testing.T, tc *TestContainer) string {
+	t.Helper()
+	cfg := configConn(t, tc)
+	defer func() { _ = cfg.Close() }()
+	res, err := cfg.Search(ldap.NewSearchRequest("olcDatabase={1}mdb,cn=config", ldap.ScopeSingleLevel,
+		ldap.NeverDerefAliases, 0, 0, false, "(objectClass=olcPPolicyConfig)", []string{"dn"}, nil))
+	require.NoError(t, err, "find the ppolicy overlay")
+	require.Len(t, res.Entries, 1)
+	return res.Entries[0].DN
+}
+
+// TestIntegrationAccountLockState_MissingPolicySubentry measures what slapd
+// does with a lock stamp whose pwdPolicySubentry names a deleted policy, with
+// and without olcPPolicyDefault, next to the same stamp under a policy that
+// exists, and checks that the library follows: ppolicy_get applies no
+// policy, so the bind succeeds and the state is AccountNotLocked.
+func TestIntegrationAccountLockState_MissingPolicySubentry(t *testing.T) {
+	tc := SetupTestContainer(t)
+	defer tc.Close(t)
+
+	defaultPolicy := lockoutFixture(t, tc, time.Hour)
+	client := helpdeskClient(t, tc, defaultPolicy)
+	stamp := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	gone := addPolicy(t, tc, "gone", map[string]string{"pwdLockout": "TRUE", "pwdLockoutDuration": "3600"})
+	control, dn := "uid=bwilson,"+tc.UsersOU, "uid=asmith,"+tc.UsersOU
+	for _, user := range []string{control, dn} {
+		assignPolicy(t, tc, user, gone)
+		setLockedTime(t, tc, user, stamp.Format("20060102150405Z"))
+	}
+	require.True(t, ldap.IsErrorWithCode(bindAs(t, tc, control, "password789"), ldap.LDAPResultInvalidCredentials),
+		"control: the stamp locks while the policy exists")
+
+	admin := adminConn(t, tc)
+	defer func() { _ = admin.Close() }()
+	require.NoError(t, admin.Del(ldap.NewDelRequest(gone, nil)), "delete the policy")
+
+	check := func(t *testing.T) {
+		t.Helper()
+		require.NoError(t, bindAs(t, tc, dn, "password456"), "slapd applies no policy and accepts the bind")
+		setLockedTime(t, tc, dn, stamp.Format("20060102150405Z")) // a successful bind may clear it
+		state, err := client.AccountLockStateFor(t.Context(), dn)
+		require.NoError(t, err)
+		assert.Equal(t, AccountLockState{Status: AccountNotLocked, LockedAt: stamp, LockoutNotEnforced: true}, state)
+	}
+	t.Run("with olcPPolicyDefault", check)
+	t.Run("without olcPPolicyDefault", func(t *testing.T) {
+		cfg := configConn(t, tc)
+		defer func() { _ = cfg.Close() }()
+		mod := ldap.NewModifyRequest(overlayDN(t, tc), nil)
+		mod.Delete("olcPPolicyDefault", nil)
+		require.NoError(t, cfg.Modify(mod), "remove the default policy")
+		check(t)
+	})
+}
+
+// TestIntegrationAccountLockState_Parity covers the fields a caller needs to
+// word the state as ldap-manager does: a time-0 stamp under a policy without
+// lockout, which slapd ignores, and a temporary lockout beside a stamp lock,
+// which outlives UnlockUser.
+func TestIntegrationAccountLockState_Parity(t *testing.T) {
+	tc := SetupTestContainer(t)
+	defer tc.Close(t)
+
+	defaultPolicy := lockoutFixture(t, tc, time.Hour)
+	client := helpdeskClient(t, tc, defaultPolicy)
+	ctx := t.Context()
+
+	t.Run("administrative stamp, policy without lockout", func(t *testing.T) {
+		dn := "uid=asmith," + tc.UsersOU
+		assignPolicy(t, tc, dn, addPolicy(t, tc, "off", map[string]string{"pwdLockout": "FALSE"}))
+		setLockedTime(t, tc, dn, "000001010000Z")
+		require.NoError(t, bindAs(t, tc, dn, "password456"), "slapd ignores the stamp when pwdLockout is FALSE")
+
+		state, err := client.AccountLockStateFor(ctx, dn)
+		require.NoError(t, err)
+		assert.Equal(t, AccountLockState{Status: AccountNotLocked, AdministrativeLockRecorded: true, LockoutNotEnforced: true}, state)
+	})
+
+	t.Run("temporary lockout beside a stamp lock", func(t *testing.T) {
+		dn := "uid=bwilson," + tc.UsersOU
+		assignPolicy(t, tc, dn, addPolicy(t, tc, "both", map[string]string{
+			"pwdLockout":         "TRUE",
+			"pwdMaxFailure":      "10",
+			"pwdLockoutDuration": "3600",
+			"pwdMinDelay":        "120",
+			"pwdMaxDelay":        "120",
+		}))
+		// A failed bind sets the temporary lockout; slapd sets the stamp
+		// only at pwdMaxFailure and then no temporary lockout, so the stamp
+		// comes from an administrator, as a help desk sets it.
+		err := bindAs(t, tc, dn, "wrong-password")
+		require.True(t, ldap.IsErrorWithCode(err, ldap.LDAPResultInvalidCredentials), "failed bind: %v", err)
+		setLockedTime(t, tc, dn, time.Now().UTC().Format("20060102150405Z"))
+
+		state, err := client.AccountLockStateFor(ctx, dn)
+		require.NoError(t, err)
+		assert.Equal(t, AccountLocked, state.Status)
+		assert.Equal(t, AccountLockDuration, state.Kind, "the stamp lock is the stronger one")
+		assert.WithinDuration(t, time.Now().Add(2*time.Minute), state.TemporaryUntil, time.Minute)
+		assert.Equal(t, state.LockedAt.Add(time.Hour), state.Until)
+
+		require.NoError(t, client.UnlockUserContext(ctx, dn), "UnlockUser lifts the stamp")
+		require.True(t, ldap.IsErrorWithCode(bindAs(t, tc, dn, "password789"), ldap.LDAPResultInvalidCredentials),
+			"the temporary lockout still refuses the right password")
+		after, err := client.AccountLockStateFor(ctx, dn)
+		require.NoError(t, err)
+		assert.Equal(t, AccountLockTemporary, after.Kind)
+		assert.Equal(t, state.TemporaryUntil, after.Until)
+	})
+}

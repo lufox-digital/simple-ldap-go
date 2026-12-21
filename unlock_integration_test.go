@@ -293,7 +293,7 @@ func TestIntegrationUnlock_AdministrativeLock(t *testing.T) {
 
 			state, err := client.AccountLockStateFor(ctx, dn)
 			require.NoError(t, err)
-			assert.Equal(t, AccountLockState{Status: AccountLocked, Kind: AccountLockAdministrative}, state)
+			assert.Equal(t, AccountLockState{Status: AccountLocked, Kind: AccountLockAdministrative, AdministrativeLockRecorded: true}, state)
 
 			require.ErrorIs(t, client.UnlockUserContext(ctx, dn), ErrAccountAdministrativelyLocked)
 			locked, _ := lockAttributes(t, tc, dn)
