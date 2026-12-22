@@ -189,7 +189,7 @@ func ValidateDN(dn string) (string, error) {
 
 // dnSeparators returns the offsets of the commas in dn that separate RDNs. A
 // comma after an odd number of backslashes is escaped and belongs to the
-// value (RFC 4514, section 2.4), as in cn=Doe\\,,ou=People.
+// value (RFC 4514, section 2.4), as in cn=Doe\,,ou=People.
 func dnSeparators(dn string) []int {
 	var separators []int
 	backslashes := 0
