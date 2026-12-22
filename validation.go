@@ -147,8 +147,7 @@ func (v *Validator) ValidateDNSyntax(dn string) *ValidationResult {
 
 	// Add component count to metadata
 	if result.Valid {
-		components := strings.Split(strings.ReplaceAll(dn, " ", ""), ",")
-		result.Metadata["component_count"] = len(components)
+		result.Metadata["component_count"] = len(dnSeparators(dn)) + 1
 	}
 
 	return result
@@ -633,7 +632,7 @@ func (v *Validator) isValidDNFormat(dn string) bool {
 	}
 
 	// Check for empty components (double commas)
-	if strings.Contains(dn, ",,") {
+	if hasEmptyDNComponent(dn) {
 		return false
 	}
 

@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **`ValidateDN` and `Validator.ValidateDN` accept a DN whose RDN value ends in an escaped comma.** Both rejected every DN containing `,,` as having an empty component, and `ValidateDN` rejected every DN ending in `,`. A comma after an odd number of backslashes belongs to the value (RFC 4514, section 2.4), so `cn=Doe\,,ou=People,dc=example,dc=org` and `cn=Doe\,` are valid; `AccountLockStateFor`, `UnlockUser` and `UnlockUserIncludingAdministrativeLock` returned `ErrInvalidDN` for such an account. The checks now skip escaped commas and accept every DN they accepted before. `Validator.ValidateDNSyntax` no longer counts an escaped comma as a separator in `component_count`: `CN=O'Neill\, John,DC=example,DC=com` has 3 components, not 4 ([#314](https://github.com/lufox-digital/simple-ldap-go/pull/314)).
+
 ## [v1.22.1] - 2026-12-21
 
 ### Fixed

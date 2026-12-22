@@ -71,6 +71,12 @@ func TestValidator_ValidateDNSyntax(t *testing.T) {
 			expectValid:  false,
 			expectThreat: false,
 		},
+		{
+			name:         "Escaped comma at the end of a value",
+			dn:           "cn=Doe\\,,ou=People,dc=example,dc=org",
+			expectValid:  true,
+			expectThreat: false,
+		},
 	}
 
 	for _, tt := range tests {
