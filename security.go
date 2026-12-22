@@ -172,12 +172,12 @@ func ValidateDN(dn string) (string, error) {
 	}
 
 	// Check for empty components (double commas)
-	if strings.Contains(dn, ",,") {
+	if hasEmptyDNComponent(dn) {
 		return "", fmt.Errorf("DN format invalid: contains empty component")
 	}
 
 	// Check for trailing comma
-	if strings.HasSuffix(dn, ",") {
+	if separators := dnSeparators(dn); len(separators) > 0 && separators[len(separators)-1] == len(dn)-1 {
 		return "", fmt.Errorf("DN format invalid: trailing comma")
 	}
 
@@ -185,6 +185,38 @@ func ValidateDN(dn string) (string, error) {
 	normalized := strings.TrimSpace(dn)
 
 	return normalized, nil
+}
+
+// dnSeparators returns the offsets of the commas in dn that separate RDNs. A
+// comma after an odd number of backslashes is escaped and belongs to the
+// value (RFC 4514, section 2.4), as in cn=Doe\,,ou=People.
+func dnSeparators(dn string) []int {
+	var separators []int
+	backslashes := 0
+	for i := 0; i < len(dn); i++ {
+		switch dn[i] {
+		case '\\':
+			backslashes++
+			continue
+		case ',':
+			if backslashes%2 == 0 {
+				separators = append(separators, i)
+			}
+		}
+		backslashes = 0
+	}
+	return separators
+}
+
+// hasEmptyDNComponent reports whether a separating comma of dn is followed
+// directly by another comma, which leaves an empty RDN between them.
+func hasEmptyDNComponent(dn string) bool {
+	for _, i := range dnSeparators(dn) {
+		if i+1 < len(dn) && dn[i+1] == ',' {
+			return true
+		}
+	}
+	return false
 }
 
 // ValidateLDAPFilter validates LDAP search filters for security

@@ -26,6 +26,8 @@ func TestValidateDN(t *testing.T) {
 		{"Control characters", "CN=test\x00,DC=com", false, true},
 		{"Too long DN", strings.Repeat("CN="+strings.Repeat("a", 1000)+",", 10) + "DC=com", false, true},
 		{"Special characters", "CN=O'Neill\\, John,DC=example,DC=com", true, false},
+		{"Escaped comma at the end of a value", "cn=Doe\\,,ou=People,dc=example,dc=org", true, false},
+		{"Escaped comma at the end of the DN", "cn=Doe\\,", true, false},
 	}
 
 	for _, tt := range tests {
