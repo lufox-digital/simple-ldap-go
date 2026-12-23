@@ -1,0 +1,42 @@
+name: Cognitive complexity
+
+# Same limit as SonarCloud's go:S3776, for the functions a pull request adds or
+# makes more complex. The shared go-check.yml cannot run this: its golangci-lint job
+# checks out one commit, so it has no base to compare with.
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+
+permissions: {}
+
+jobs:
+  cognitive-complexity:
+    name: Cognitive complexity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Install gocognit
+        run: go install github.com/uudashr/gocognit/cmd/gocognit@latest
+
+      - name: Compare with the base branch
+        run: scripts/check-cognitive-complexity.sh origin/main

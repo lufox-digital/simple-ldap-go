@@ -183,6 +183,9 @@ lint: ## Run golangci-lint (requires golangci-lint)
 		echo "⚠️  golangci-lint not found. Install with: go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest"; \
 	fi
 
+lint-complexity: ## Check the cognitive complexity of changed functions (requires gocognit)
+	@scripts/check-cognitive-complexity.sh
+
 fmt: ## Format code
 	@echo "Formatting code..."
 	go fmt ./...
