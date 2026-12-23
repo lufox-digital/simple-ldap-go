@@ -2,6 +2,10 @@ package ldap
 
 import (
 	"context"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,13 +51,17 @@ func TestPoolGet_TakesBackThePlacesOfClosedConnections(t *testing.T) {
 	})
 }
 
-// The pool is not told that a caller closes its connection, so a caller that
-// waits already looks for it.
+// The pool is not told that a caller closes its connection, so it looks for
+// closed ones while other callers wait, also without the leak monitor.
 func TestPoolGet_WaiterGetsThePlaceOfAClosedConnection(t *testing.T) {
 	t.Parallel()
 
 	forEachGetter(t, func(t *testing.T, get func(*ConnectionPool, context.Context) (*ldap.Conn, error)) {
-		pool := growingPool(t, answeringServer(t), 0, 1, 10*time.Second)
+		pool, err := NewConnectionPool(&PoolConfig{
+			MaxConnections: 1, GetTimeout: 10 * time.Second, HealthCheckInterval: time.Hour, MaxIdleTime: time.Hour,
+		}, Config{Server: answeringServer(t).url(), BaseDN: "DC=example,DC=com"}, setupUser, setupPassword, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = pool.Close() })
 		conn, err := get(pool, context.Background())
 		require.NoError(t, err)
 
@@ -69,4 +77,79 @@ func TestPoolGet_WaiterGetsThePlaceOfAClosedConnection(t *testing.T) {
 		assert.Less(t, time.Since(start), 5*time.Second)
 		assert.Equal(t, poolCounts{tracked: 1, checkedOut: 1, total: 1, active: 1}, countPool(pool))
 	})
+}
+
+// waitingCallersOf counts the goroutines started by the test named test that
+// wait for a connection.
+func waitingCallersOf(test string) int {
+	buf := make([]byte, 1<<20)
+	n := 0
+	for g := range strings.SplitSeq(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		if strings.Contains(g, "[select") && strings.Contains(g, ").waitForIdle(") && strings.Contains(g, test) {
+			n++
+		}
+	}
+	return n
+}
+
+// Callers that wait get the connection in the order in which they came,
+// however long they wait.
+func TestPoolGet_ServesWaitersInOrder(t *testing.T) {
+	t.Parallel()
+
+	const callers = 10
+	pool := growingPool(t, answeringServer(t), 1, 1, 20*time.Second)
+	held, err := pool.Get(context.Background())
+	require.NoError(t, err)
+
+	served := make(chan int, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Go(func() {
+			conn, err := pool.Get(context.Background())
+			if assert.NoError(t, err) {
+				served <- i
+				assert.NoError(t, pool.Put(conn))
+			}
+		})
+		require.Eventually(t, func() bool { return waitingCallersOf("TestPoolGet_ServesWaitersInOrder") == i+1 },
+			5*time.Second, time.Millisecond)
+		time.Sleep(closedCheckInterval / callers)
+	}
+	time.Sleep(closedCheckInterval / 2)
+	require.NoError(t, pool.Put(held))
+	wg.Wait()
+	close(served)
+
+	var order []int
+	for i := range served {
+		order = append(order, i)
+	}
+	assert.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, order)
+}
+
+// While connections come back all the time, no caller waits until GetTimeout.
+func TestPoolGet_NoCallerStarvesUnderLoad(t *testing.T) {
+	t.Parallel()
+
+	const maximum, callers, rounds = 4, 100, 10
+	pool := growingPool(t, answeringServer(t), 0, maximum, 1500*time.Millisecond)
+	var exhausted atomic.Int32
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Go(func() {
+			for range rounds {
+				conn, err := pool.Get(context.Background())
+				if err != nil {
+					assert.ErrorIs(t, err, ErrPoolExhausted)
+					exhausted.Add(1)
+					continue
+				}
+				time.Sleep(10 * time.Millisecond)
+				assert.NoError(t, pool.Put(conn))
+			}
+		})
+	}
+	wg.Wait()
+	assert.Zero(t, exhausted.Load(), "callers that got no connection")
 }

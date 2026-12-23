@@ -25,8 +25,8 @@ var (
 // defaultPoolConnectionTimeout is the default of PoolConfig.ConnectionTimeout.
 const defaultPoolConnectionTimeout = 30 * time.Second
 
-// closedCheckInterval is how often a caller that waits at MaxConnections looks
-// for lent connections that were closed, which the pool is not told about.
+// closedCheckInterval is how often a pool at MaxConnections looks for lent
+// connections that were closed, which it is not told about.
 const closedCheckInterval = 100 * time.Millisecond
 
 // PoolConfig holds configuration options for the connection pool
@@ -297,8 +297,9 @@ func (p *ConnectionPool) nextOrWait(ctx context.Context, creds *ConnectionCreden
 
 // waitForIdle waits at MaxConnections for an idle connection, whatever its
 // credentials: acquire closes one with other credentials to make room. It
-// returns nil when a place became free instead, or after closedCheckInterval,
-// and ctx's error when ctx ends first.
+// returns nil when a place became free instead, and ctx's error when ctx ends
+// first. A caller keeps its turn as long as it waits here: the channel serves
+// the callers in the order in which they came.
 func (p *ConnectionPool) waitForIdle(ctx context.Context, freed <-chan struct{}) (*pooledConnection, error) {
 	select {
 	case conn, ok := <-p.available:
@@ -308,8 +309,6 @@ func (p *ConnectionPool) waitForIdle(ctx context.Context, freed <-chan struct{})
 		}
 		return conn, nil
 	case <-freed:
-		return nil, nil
-	case <-time.After(closedCheckInterval):
 		return nil, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -363,6 +362,17 @@ func (p *ConnectionPool) next(creds *ConnectionCredentials, preferIdle bool) (id
 // p.mu.
 func (p *ConnectionPool) fullLocked() bool {
 	return len(p.connections)+p.opening >= p.config.MaxConnections
+}
+
+// dropClosedWhenFull is dropClosedLocked for a pool at MaxConnections. It wakes
+// the callers that wait when it frees a place.
+func (p *ConnectionPool) dropClosedWhenFull() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if !p.closed && p.fullLocked() {
+		p.dropClosedLocked()
+	}
 }
 
 // dropClosedLocked removes the lent connections that are closed, which makes
@@ -969,53 +979,32 @@ func (p *ConnectionPool) untrackLocked(conn *pooledConnection) {
 
 // startBackgroundTasks starts health checking and cleanup routines
 func (p *ConnectionPool) startBackgroundTasks() {
-	// Health check routine
-	p.wg.Go(func() {
-		ticker := time.NewTicker(p.config.HealthCheckInterval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ticker.C:
-				p.performHealthChecks()
-			case <-p.healthCheckStop:
-				return
-			}
-		}
-	})
-
-	// Cleanup routine for idle connections
-	p.wg.Go(func() {
-		ticker := time.NewTicker(p.config.MaxIdleTime / 2) // Check twice per idle period
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ticker.C:
-				p.cleanupIdleConnections()
-			case <-p.cleanupStop:
-				return
-			}
-		}
-	})
+	p.runEvery(p.config.HealthCheckInterval, p.healthCheckStop, p.performHealthChecks)
+	p.runEvery(p.config.MaxIdleTime/2, p.cleanupStop, p.cleanupIdleConnections) // twice per idle period
+	p.runEvery(closedCheckInterval, p.cleanupStop, p.dropClosedWhenFull)
 
 	// Leak monitoring routine for self-healing
 	if p.config.EnableSelfHealing {
-		p.wg.Go(func() {
-			// Run leak detection every half of the detection threshold to catch leaks early
-			ticker := time.NewTicker(p.config.LeakDetectionThreshold / 2)
-			defer ticker.Stop()
-
-			for {
-				select {
-				case <-ticker.C:
-					p.monitorLeaks()
-				case <-p.cleanupStop: // Reuse cleanup stop channel
-					return
-				}
-			}
-		})
+		// Every half of the detection threshold, to catch leaks early
+		p.runEvery(p.config.LeakDetectionThreshold/2, p.cleanupStop, p.monitorLeaks)
 	}
+}
+
+// runEvery runs task in the background every interval until stop is closed.
+func (p *ConnectionPool) runEvery(interval time.Duration, stop <-chan struct{}, task func()) {
+	p.wg.Go(func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ticker.C:
+				task()
+			case <-stop:
+				return
+			}
+		}
+	})
 }
 
 // performHealthChecks checks the connections that are idle when it starts, one
