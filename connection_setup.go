@@ -16,6 +16,10 @@ import (
 // which bounds a dial without a dialer of its own.
 var defaultBindTimeout = 60 * time.Second
 
+// closeWait is how long closing a connection with an unanswered bind waits for
+// go-ldap to finish a write.
+const closeWait = 100 * time.Millisecond
+
 // setDialTimeout makes config dial with a net.Dialer that gives up after
 // timeout. A dial option added later can replace that dialer.
 func (config *Config) setDialTimeout(timeout time.Duration) {
@@ -101,6 +105,10 @@ func bindContext(ctx context.Context, conn *ldap.Conn, bindDN, bindPassword stri
 	closed := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(closed)
+		// Close waits for go-ldap's writer before it closes the socket, and
+		// the writer may be blocked on a peer that does not read. The request
+		// timeout bounds that wait.
+		conn.SetTimeout(closeWait)
 		_ = conn.Close()
 	})
 	err := conn.Bind(bindDN, bindPassword)

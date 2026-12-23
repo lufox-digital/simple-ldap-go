@@ -431,7 +431,43 @@ func TestPoolGet_HealthCheckEndsWithTheContext(t *testing.T) {
 		_, err := pool.Get(ctx)
 		return err
 	})
+	stats := pool.Stats()
+	assert.Zero(t, stats.TotalConnections)
+	assert.Zero(t, stats.IdleConnections, "the closed connection still counts as idle")
 	require.NoError(t, pool.Close())
+}
+
+// The limit also covers the health check of the last connection a pool opens:
+// a pool that closed it has not reached its minimum.
+func TestNewConnectionPool_LimitDuringTheLastHealthCheck(t *testing.T) {
+	t.Parallel()
+
+	block := make(chan struct{})
+	server := newFakeLDAPServer(t, silentDirectory(block))
+	t.Cleanup(func() { close(block) })
+	ctx, cancel := context.WithTimeout(context.Background(), setupLimit)
+	defer cancel()
+	assertSetupEnds(t, func() error {
+		_, err := newConnectionPoolContext(ctx, &PoolConfig{MaxConnections: 1, MinConnections: 1},
+			Config{Server: server.url(), BaseDN: "DC=example,DC=com"}, setupUser, setupPassword, nil)
+		return err
+	})
+}
+
+// A peer that does not even read blocks go-ldap while it writes the request.
+// The bind ends with the context all the same.
+func TestBindContext_EndsABlockedWrite(t *testing.T) {
+	t.Parallel()
+
+	client, peer := net.Pipe() // unbuffered: a write waits for a read
+	t.Cleanup(func() { _ = peer.Close() })
+	conn := ldap.NewConn(client, false)
+	conn.Start()
+	assertSetupEnds(t, func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), setupLimit)
+		defer cancel()
+		return bindContext(ctx, conn, setupUser, setupPassword)
+	})
 }
 
 // A cancelled context ends a bind that has no other limit.

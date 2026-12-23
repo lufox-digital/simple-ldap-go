@@ -257,6 +257,7 @@ func (p *ConnectionPool) Get(ctx context.Context) (*ldap.Conn, error) {
 		// Connection was unhealthy, create a new one
 		if conn != nil {
 			p.closeConnection(conn)
+			atomic.AddInt32(&p.stats.IdleConnections, -1)
 		}
 		// Try to create a new connection
 		return p.createConnection(ctx)
@@ -701,6 +702,10 @@ func (p *ConnectionPool) warmPool(ctx context.Context) error {
 				slog.Int("attempt", i+1),
 				slog.String("error", err.Error()))
 			// Continue warming pool even if Put fails
+		}
+		// The health check closes a connection it could not finish in time.
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
 
