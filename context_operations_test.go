@@ -277,6 +277,7 @@ func (s *stallingServer) client(t *testing.T, ad bool, pool *PoolConfig) *LDAP {
 		Server: s.url(), BaseDN: "DC=example,DC=com", IsActiveDirectory: ad, Pool: pool, EnableBulkOps: true,
 	}, setupUser, setupPassword)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
 	return client
 }
 
