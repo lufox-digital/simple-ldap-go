@@ -363,6 +363,13 @@ func plainDN(dn string) string {
 	return dn
 }
 
+// completedMemberships returns the membership attributes whose ranges a generic
+// search completes: not one that req itself requests with a range option, whose
+// type reads the ranges on its own.
+func completedMemberships(req *ldap.SearchRequest) []string {
+	return slices.DeleteFunc([]string{"member", "memberOf"}, func(name string) bool { return requestsRange(req, name) })
+}
+
 // requestsRange reports whether req asks for the attribute name with a range
 // option.
 func requestsRange(req *ldap.SearchRequest, name string) bool {

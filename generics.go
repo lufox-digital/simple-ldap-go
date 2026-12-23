@@ -147,7 +147,7 @@ func Search[T LDAPObject](ctx context.Context, l *LDAP, filter string, baseDN st
 	}
 	defer func() { _ = l.releaseConnectionContext(ctx, conn) }()
 
-	result, err := l.searchPagedWithRanges(ctx, "Search", conn, boundedSearch(ctx, conn), searchReq, "member", "memberOf")
+	result, err := l.searchPagedWithRanges(ctx, "Search", conn, boundedSearch(ctx, conn), searchReq, completedMemberships(searchReq)...)
 	if err != nil {
 		return nil, fmt.Errorf("search failed: %w", WrapLDAPError("Search", l.config.Server, err))
 	}
@@ -413,7 +413,7 @@ func FindByDN[T LDAPObject](ctx context.Context, l *LDAP, dn string) (found T, e
 	}
 	defer func() { _ = l.releaseConnectionContext(ctx, conn) }()
 
-	result, err := l.searchWithRanges(ctx, "FindByDN", boundedSearch(ctx, conn), searchReq, "member", "memberOf")
+	result, err := l.searchWithRanges(ctx, "FindByDN", boundedSearch(ctx, conn), searchReq, completedMemberships(searchReq)...)
 	if err != nil {
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
 			return zero, ErrObjectNotFound
