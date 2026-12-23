@@ -1574,8 +1574,9 @@ func (l *LDAP) BulkCreateUsers(users []FullUser, password string) ([]WorkResult[
 //
 // Returns:
 //   - []WorkResult[FullUser]: Results for each user creation attempt
-//   - error: Critical error that prevented the operation from starting, or the context's error when
-//     the context ended before every item had a result
+//   - error: Critical error that prevented the operation from starting, or an error when an item has
+//     no result: the context's error when ctx or config.Timeout ended the call, another one when
+//     config.FailFast did
 func (l *LDAP) BulkCreateUsersContext(ctx context.Context, users []FullUser, password string, config *WorkerPoolConfig) ([]WorkResult[FullUser], error) {
 	if !l.config.EnableBulkOps {
 		return nil, fmt.Errorf("bulk operations are not enabled")
@@ -1594,13 +1595,9 @@ func (l *LDAP) BulkCreateUsersContext(ctx context.Context, users []FullUser, pas
 		}()
 	}
 
-	// Create worker pool
-	pool := newWorkerPoolContext[FullUser](ctx, l, config)
-
-	// Submit work items - continue on submission failures
-	submissionFailures := 0
+	items := make([]WorkItem[FullUser], len(users))
 	for i, user := range users {
-		item := WorkItem[FullUser]{
+		items[i] = WorkItem[FullUser]{
 			ID:   fmt.Sprintf("user_%d_%s", i, user.CN),
 			Data: user,
 			Fn: func(ctx context.Context, client *LDAP, data FullUser) error {
@@ -1608,49 +1605,53 @@ func (l *LDAP) BulkCreateUsersContext(ctx context.Context, users []FullUser, pas
 				return err
 			},
 		}
-		if err := pool.Submit(item); err != nil {
-			// Track submission failure but continue processing
-			submissionFailures++
-			l.logger.Error("bulk_create_submit_failed",
-				slog.String("user", user.CN),
-				slog.String("error", err.Error()))
-		}
 	}
+	return runBulk(ctx, l, config, "BulkCreateUsers", items)
+}
 
-	// Close the pool in a goroutine once all items are submitted. Close()
-	// closes the work channel, waits for workers to finish draining, then
-	// closes the result channel — which lets the range loop below terminate.
-	// Running it in a goroutine avoids a deadlock when the number of work
-	// items exceeds the result-channel buffer: workers block on the full
-	// buffer, wg.Wait() never returns, so if we called Close() before the
-	// range loop the range would never start.
-	go pool.Close()
+// runBulk processes items in a worker pool and returns their results. The
+// error is not nil when an item has no result.
+func runBulk[T any](ctx context.Context, l *LDAP, config *WorkerPoolConfig, operation string, items []WorkItem[T]) ([]WorkResult[T], error) {
+	pool := newWorkerPoolContext[T](ctx, l, config)
 
-	// Collect results
-	var results []WorkResult[FullUser]
-	resultsChan := pool.Results()
-	for result := range resultsChan {
+	// The items are submitted while the results are collected below: the
+	// workers stop when nobody takes their results, and the buffers of the
+	// pool can be smaller than the number of items.
+	go func() {
+		defer pool.Close()
+		for _, item := range items {
+			if err := pool.Submit(item); err != nil {
+				l.logger.Error("bulk_submit_failed",
+					slog.String("operation", operation),
+					slog.String("item_id", item.ID),
+					slog.String("error", err.Error()))
+			}
+		}
+	}()
+
+	results := make([]WorkResult[T], 0, len(items))
+	for result := range pool.Results() {
 		results = append(results, result)
 	}
-
-	// Log summary if there were failures
-	if submissionFailures > 0 {
-		l.logger.Warn("bulk_create_completed_with_failures",
-			slog.Int("submission_failures", submissionFailures),
-			slog.Int("total_users", len(users)),
-			slog.Int("results_collected", len(results)))
-	}
-
-	return results, unprocessedError(ctx, len(users)-len(results))
+	return results, unprocessedError(ctx, pool.ctx, len(items)-len(results))
 }
 
 // unprocessedError returns the error of a bulk call that has no result for
-// missing of its items because ctx ended, and nil otherwise.
-func unprocessedError(ctx context.Context, missing int) error {
-	if missing > 0 && ctx.Err() != nil {
-		return matchContextErrors(fmt.Errorf("%d items without a result: %w", missing, ctx.Err()))
+// missing of its items, and nil when none is missing. Its cause is the end of
+// the caller's context, or of the pool's own timeout. Without either, the pool
+// stopped at a failed item (WorkerPoolConfig.FailFast).
+func unprocessedError(ctx, poolCtx context.Context, missing int) error {
+	if missing <= 0 {
+		return nil
 	}
-	return nil
+	cause := ctx.Err()
+	if cause == nil && errors.Is(poolCtx.Err(), context.DeadlineExceeded) {
+		cause = context.DeadlineExceeded
+	}
+	if cause == nil {
+		return fmt.Errorf("%d items without a result: the worker pool stopped before them", missing)
+	}
+	return matchContextErrors(fmt.Errorf("%d items without a result: %w", missing, cause))
 }
 
 // UserModification represents a modification to apply to a user.
@@ -1680,8 +1681,9 @@ func (l *LDAP) BulkModifyUsers(modifications []UserModification) ([]WorkResult[U
 //
 // Returns:
 //   - []WorkResult[UserModification]: Results for each modification attempt
-//   - error: Critical error that prevented the operation from starting, or the context's error when
-//     the context ended before every item had a result
+//   - error: Critical error that prevented the operation from starting, or an error when an item has
+//     no result: the context's error when ctx or config.Timeout ended the call, another one when
+//     config.FailFast did
 func (l *LDAP) BulkModifyUsersContext(ctx context.Context, modifications []UserModification, config *WorkerPoolConfig) ([]WorkResult[UserModification], error) {
 	if !l.config.EnableBulkOps {
 		return nil, fmt.Errorf("bulk operations are not enabled")
@@ -1700,37 +1702,11 @@ func (l *LDAP) BulkModifyUsersContext(ctx context.Context, modifications []UserM
 		}()
 	}
 
-	// Create worker pool
-	pool := newWorkerPoolContext[UserModification](ctx, l, config)
-
-	// Submit work items
+	items := make([]WorkItem[UserModification], len(modifications))
 	for i, mod := range modifications {
-		item := WorkItem[UserModification]{
-			ID:   fmt.Sprintf("mod_%d_%s", i, mod.DN),
-			Data: mod,
-			Fn:   bulkModifyUser,
-		}
-		if err := pool.Submit(item); err != nil {
-			// Track submission failure but continue processing
-			l.logger.Error("bulk_modify_submit_failed",
-				slog.String("dn", mod.DN),
-				slog.String("error", err.Error()))
-		}
+		items[i] = WorkItem[UserModification]{ID: fmt.Sprintf("mod_%d_%s", i, mod.DN), Data: mod, Fn: bulkModifyUser}
 	}
-
-	// Close the pool once all items are submitted so the result channel
-	// will be closed after workers drain. See BulkCreateUsersContext for
-	// the full rationale on why this must run in a goroutine.
-	go pool.Close()
-
-	// Collect results
-	var results []WorkResult[UserModification]
-	resultsChan := pool.Results()
-	for result := range resultsChan {
-		results = append(results, result)
-	}
-
-	return results, unprocessedError(ctx, len(modifications)-len(results))
+	return runBulk(ctx, l, config, "BulkModifyUsers", items)
 }
 
 // bulkModifyUser is the work function of BulkModifyUsersContext: it replaces
@@ -1783,8 +1759,9 @@ func (l *LDAP) BulkDeleteUsers(dns []string) ([]WorkResult[string], error) {
 //
 // Returns:
 //   - []WorkResult[string]: Results for each deletion attempt
-//   - error: Critical error that prevented the operation from starting, or the context's error when
-//     the context ended before every item had a result
+//   - error: Critical error that prevented the operation from starting, or an error when an item has
+//     no result: the context's error when ctx or config.Timeout ended the call, another one when
+//     config.FailFast did
 func (l *LDAP) BulkDeleteUsersContext(ctx context.Context, dns []string, config *WorkerPoolConfig) ([]WorkResult[string], error) {
 	if !l.config.EnableBulkOps {
 		return nil, fmt.Errorf("bulk operations are not enabled")
@@ -1803,37 +1780,15 @@ func (l *LDAP) BulkDeleteUsersContext(ctx context.Context, dns []string, config 
 		}()
 	}
 
-	// Create worker pool
-	pool := newWorkerPoolContext[string](ctx, l, config)
-
-	// Submit work items
+	items := make([]WorkItem[string], len(dns))
 	for i, dn := range dns {
-		item := WorkItem[string]{
+		items[i] = WorkItem[string]{
 			ID:   fmt.Sprintf("del_%d_%s", i, dn),
 			Data: dn,
 			Fn: func(ctx context.Context, client *LDAP, data string) error {
 				return client.DeleteUserContext(ctx, data)
 			},
 		}
-		if err := pool.Submit(item); err != nil {
-			// Track submission failure but continue processing
-			l.logger.Error("bulk_delete_submit_failed",
-				slog.String("dn", dn),
-				slog.String("error", err.Error()))
-		}
 	}
-
-	// Close the pool once all items are submitted so the result channel
-	// will be closed after workers drain. See BulkCreateUsersContext for
-	// the full rationale on why this must run in a goroutine.
-	go pool.Close()
-
-	// Collect results
-	var results []WorkResult[string]
-	resultsChan := pool.Results()
-	for result := range resultsChan {
-		results = append(results, result)
-	}
-
-	return results, unprocessedError(ctx, len(dns)-len(results))
+	return runBulk(ctx, l, config, "BulkDeleteUsers", items)
 }
