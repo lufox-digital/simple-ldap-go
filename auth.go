@@ -152,7 +152,7 @@ func (l *LDAP) rebindPooledConnToService(ctx context.Context, c *ldap.Conn, oper
 	if err := l.bind(ctx, c, l.user, l.password); err != nil {
 		l.logger.Warn("connection_service_rebind_failed",
 			slog.String("operation", operation),
-			slog.String("error", err.Error()))
+			slog.String("error", l.clientBindError(err).Error()))
 		_ = c.Close()
 	}
 }

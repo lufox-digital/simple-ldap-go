@@ -250,7 +250,7 @@ func (l *LDAP) checkConnection(ctx context.Context) error {
 	}
 	conn, err := get(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to get connection from pool: %w", err)
+		return fmt.Errorf("failed to get connection from pool: %w", l.clientBindError(err))
 	}
 	// The check took a connection out of the pool; without this it stays
 	// checked out for the life of the client, so ActiveConnections never falls

@@ -31,6 +31,7 @@ type LDAP struct {
 	circuitBreaker   *CircuitBreaker
 	operationTimeout time.Duration // Limit for a connection setup and for a bind (set via WithTimeout or WithConnectionOptions)
 	policies         *policyCache  // memoised ppolicy pwdMaxAge per policy DN
+	userCredentials  bool          // user and password are those of a user (set by WithCredentials)
 }
 
 // Config contains the configuration for LDAP connections
@@ -381,7 +382,7 @@ func (l *LDAP) GetConnectionContext(ctx context.Context) (*ldap.Conn, error) {
 				slog.String("server", l.config.Server),
 				slog.String("error", err.Error()),
 				slog.Duration("duration", time.Since(start)))
-			return nil, bareContextError(ctx, fmt.Errorf("failed to get connection from pool: %w", err))
+			return nil, bareContextError(ctx, fmt.Errorf("failed to get connection from pool: %w", l.clientBindError(err)))
 		}
 
 		l.logger.Debug("connection_retrieved_from_pool",
@@ -503,6 +504,7 @@ func (l *LDAP) GetPerformanceStats() PerformanceStats {
 func (l *LDAP) WithCredentials(dn, password string) (*LDAP, error) {
 	return New(*l.config, dn, password, func(client *LDAP) {
 		client.operationTimeout = l.operationTimeout
+		client.userCredentials = true
 	})
 }
 
@@ -796,7 +798,19 @@ func (l *LDAP) BulkFindUsersBySAMAccountName(ctx context.Context, samAccountName
 // createDirectConnection creates a new LDAP connection without using the pool,
 // bound as the client's configured service account.
 func (l *LDAP) createDirectConnection(ctx context.Context) (*ldap.Conn, error) {
-	return l.dialAndBind(ctx, l.user, l.password)
+	conn, err := l.dialAndBind(ctx, l.user, l.password)
+	return conn, l.clientBindError(err)
+}
+
+// clientBindError makes err, from opening a connection with the client's own
+// credentials, match ErrClientBindRejected when the directory has answered the
+// bind with a refusal. The codes from ErrorNetwork on are go-ldap's own.
+func (l *LDAP) clientBindError(err error) error {
+	refusal, ok := errors.AsType[*ldap.Error](err)
+	if l.userCredentials || !ok || refusal.ResultCode >= ldap.ErrorNetwork {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrClientBindRejected, err)
 }
 
 // dialAndBind creates a new unpooled connection bound as the given identity.
