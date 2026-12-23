@@ -103,7 +103,8 @@ type Modifiable[T LDAPObject] interface {
 //	for _, group := range groups {
 //	    fmt.Printf("Found group: %s\n", group.CN())
 //	}
-func Search[T LDAPObject](ctx context.Context, l *LDAP, filter string, baseDN string) ([]T, error) {
+func Search[T LDAPObject](ctx context.Context, l *LDAP, filter string, baseDN string) (objects []T, err error) {
+	defer func() { err = matchContextErrors(err) }()
 	if baseDN == "" {
 		baseDN = l.config.BaseDN
 	}
@@ -152,7 +153,7 @@ func Search[T LDAPObject](ctx context.Context, l *LDAP, filter string, baseDN st
 	}
 
 	// Convert entries to typed objects
-	objects := make([]T, 0, len(result.Entries))
+	objects = make([]T, 0, len(result.Entries))
 	for _, entry := range result.Entries {
 		obj, err := searchable.FromEntry(entry)
 		if err != nil {
@@ -194,7 +195,8 @@ func Search[T LDAPObject](ctx context.Context, l *LDAP, filter string, baseDN st
 //	    return err
 //	}
 //	fmt.Printf("Created user with DN: %s\n", dn)
-func Create[T LDAPObject](ctx context.Context, l *LDAP, obj T) (string, error) {
+func Create[T LDAPObject](ctx context.Context, l *LDAP, obj T) (dn string, err error) {
+	defer func() { err = matchContextErrors(err) }()
 	creatable, ok := any(obj).(interface {
 		ToAddRequest() (*ldap.AddRequest, error)
 		Validate() error
@@ -253,7 +255,8 @@ func Create[T LDAPObject](ctx context.Context, l *LDAP, obj T) (string, error) {
 //	if err != nil {
 //	    return err
 //	}
-func Modify[T LDAPObject](ctx context.Context, l *LDAP, obj T, changes map[string][]string) error {
+func Modify[T LDAPObject](ctx context.Context, l *LDAP, obj T, changes map[string][]string) (err error) {
+	defer func() { err = matchContextErrors(err) }()
 	modifiable, ok := any(obj).(interface {
 		ToModifyRequest(changes map[string][]string) (*ldap.ModifyRequest, error)
 		GetModifiableAttributes() []string
@@ -330,7 +333,8 @@ func Delete[T LDAPObject](ctx context.Context, l *LDAP, obj T) error {
 //
 // Returns:
 //   - error: Any error encountered during the deletion operation
-func DeleteByDN(ctx context.Context, l *LDAP, dn string) error {
+func DeleteByDN(ctx context.Context, l *LDAP, dn string) (err error) {
+	defer func() { err = matchContextErrors(err) }()
 	delReq := ldap.NewDelRequest(dn, nil)
 
 	conn, err := l.GetConnectionContext(ctx)
@@ -369,7 +373,8 @@ func DeleteByDN(ctx context.Context, l *LDAP, dn string) error {
 //	    return err
 //	}
 //	fmt.Printf("Found user: %s\n", user.CN())
-func FindByDN[T LDAPObject](ctx context.Context, l *LDAP, dn string) (T, error) {
+func FindByDN[T LDAPObject](ctx context.Context, l *LDAP, dn string) (found T, err error) {
+	defer func() { err = matchContextErrors(err) }()
 	var zero T
 
 	// Get the zero value of T to access its methods

@@ -186,7 +186,7 @@ func (l *LDAP) CheckPasswordForSAMAccountName(sAMAccountName, password string) (
 // The identifier is validated per server type: sAMAccountName rules when
 // Config.IsActiveDirectory is set, relaxed uid rules (see ValidateUID) otherwise.
 // It is commonly used for login validation in Active Directory environments.
-func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAccountName, password string) (*User, error) {
+func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAccountName, password string) (user *User, err error) {
 	if err := l.validateAccountIdentifier(sAMAccountName); err != nil {
 		return nil, err
 	}
@@ -195,6 +195,7 @@ func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 	if err := l.checkContextCancellation(ctx, "CheckPasswordForSAMAccountName", sAMAccountName, "start"); err != nil {
 		return nil, ctx.Err()
 	}
+	defer func() { err = matchContextErrors(err) }()
 
 	start := time.Now()
 
@@ -367,7 +368,8 @@ func (l *LDAP) CheckPasswordForDN(dn, password string) (*User, error) {
 //     or context cancellation error
 //
 // This method is useful when you already have the user's DN and want to validate their password.
-func (l *LDAP) CheckPasswordForDNContext(ctx context.Context, dn, password string) (*User, error) {
+func (l *LDAP) CheckPasswordForDNContext(ctx context.Context, dn, password string) (user *User, err error) {
+	defer func() { err = matchContextErrors(err) }()
 	start := time.Now()
 
 	// Create secure credential for password handling (use DN as identifier)
@@ -575,6 +577,7 @@ func (l *LDAP) ChangePasswordForSAMAccountName(sAMAccountName, oldPassword, newP
 // The password change uses the Microsoft-specific unicodePwd attribute with proper UTF-16LE encoding.
 // Reference: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/6e803168-f140-4d23-b2d3-c3a8ab5917d2
 func (l *LDAP) ChangePasswordForSAMAccountNameContext(ctx context.Context, sAMAccountName, oldPassword, newPassword string) (err error) {
+	defer func() { err = matchContextErrors(err) }()
 	start := time.Now()
 
 	if err := l.validateAccountIdentifier(sAMAccountName); err != nil {
@@ -777,7 +780,8 @@ func (l *LDAP) ResetPasswordForSAMAccountName(sAMAccountName, newPassword string
 }
 
 // ResetPasswordForSAMAccountNameContext performs an administrative password reset with context support.
-func (l *LDAP) ResetPasswordForSAMAccountNameContext(ctx context.Context, sAMAccountName, newPassword string) error {
+func (l *LDAP) ResetPasswordForSAMAccountNameContext(ctx context.Context, sAMAccountName, newPassword string) (err error) {
+	defer func() { err = matchContextErrors(err) }()
 	if err := l.validateAccountIdentifier(sAMAccountName); err != nil {
 		return err
 	}
