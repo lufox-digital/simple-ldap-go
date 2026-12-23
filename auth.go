@@ -175,7 +175,7 @@ func (l *LDAP) warnCleartextPasswordWrite(operation, maskedUsername string) {
 		slog.String("username_masked", maskedUsername),
 		slog.String("server", l.config.Server),
 		slog.String("risk", "the new password is transmitted unencrypted"),
-		slog.String("recommendation", "use ldaps:// or StartTLS, or ensure the transport is otherwise encrypted"))
+		slog.String("recommendation", "use ldaps://, or ensure the transport is otherwise encrypted; the library does not support StartTLS"))
 }
 
 // CheckPasswordForSAMAccountName validates a user's password by attempting to bind with their credentials.
