@@ -2,6 +2,7 @@ package ldap
 
 import (
 	"fmt"
+	"log/slog"
 	"math"
 	"net"
 	"regexp"
@@ -55,7 +56,11 @@ type ValidationSummary struct {
 
 // ValidationConfig contains configuration for input validation
 type ValidationConfig struct {
-	// Enable strict validation mode
+	// StrictMode is not read; setting it has no effect. NewValidator logs a
+	// warning when it is set.
+	//
+	// Deprecated: use the other fields, such as the lengths, AllowedAttributes
+	// and the custom patterns, to refuse more input.
 	StrictMode bool `json:"strict_mode"`
 
 	// Maximum lengths for various inputs
@@ -120,7 +125,6 @@ type Validator struct {
 // DefaultValidationConfig returns a ValidationConfig with sensible defaults
 func DefaultValidationConfig() *ValidationConfig {
 	return &ValidationConfig{
-		StrictMode:              false,
 		MaxDNLength:             MaxDNLength,     // Use constant from security.go
 		MaxFilterLength:         MaxFilterLength, // Use constant from security.go
 		MaxAttributeLength:      256,
@@ -133,10 +137,15 @@ func DefaultValidationConfig() *ValidationConfig {
 	}
 }
 
-// NewValidator creates a new validator with the given configuration
+// NewValidator creates a new validator with the given configuration. It logs a
+// warning to slog.Default when StrictMode is set, which has no effect.
 func NewValidator(config *ValidationConfig) *Validator {
 	if config == nil {
 		config = DefaultValidationConfig()
+	}
+	if config.StrictMode {
+		slog.Default().Warn("validation_strict_mode_has_no_effect",
+			slog.String("hint", "ValidationConfig.StrictMode is deprecated and not read; use its other fields"))
 	}
 	return &Validator{config: config}
 }

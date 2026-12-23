@@ -455,27 +455,6 @@ func TestValidator_ValidateCredentials(t *testing.T) {
 }
 
 func TestValidator_Configuration(t *testing.T) {
-	t.Run("Strict mode validation", func(t *testing.T) {
-		strictConfig := DefaultValidationConfig()
-		strictConfig.StrictMode = true
-		strictValidator := NewValidator(strictConfig)
-
-		lenientConfig := DefaultValidationConfig()
-		lenientConfig.StrictMode = false
-		lenientValidator := NewValidator(lenientConfig)
-
-		// Test with a marginally valid DN component
-		dn := "CN=test user,DC=example,DC=com"
-
-		strictResult := strictValidator.ValidateDNSyntax(dn)
-		lenientResult := lenientValidator.ValidateDNSyntax(dn)
-
-		// Both should be valid for this test case, but strict might have more warnings
-		if !strictResult.Valid || !lenientResult.Valid {
-			t.Error("Both validators should accept valid DN")
-		}
-	})
-
 	t.Run("Custom patterns", func(t *testing.T) {
 		config := DefaultValidationConfig()
 		config.CustomDNPattern = regexp.MustCompile(`^CN=[A-Z][a-z]+`)

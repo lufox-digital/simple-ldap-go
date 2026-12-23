@@ -907,13 +907,28 @@ type PerformanceConfig struct {
 #### ValidationConfig
 ```go
 type ValidationConfig struct {
-    StrictMode      bool
-    AllowEmptyDN    bool
-    MaxDNLength     int
-    MaxFilterLength int
-    CustomPatterns  map[string]string
+    StrictMode bool // Deprecated: not read
+
+    MaxDNLength        int
+    MaxFilterLength    int
+    MaxAttributeLength int
+    MaxValueLength     int
+
+    AllowedAttributes    []string // empty allows all
+    AllowedObjectClasses []string // not read
+
+    CustomDNPattern        *regexp.Regexp
+    CustomAttributePattern *regexp.Regexp
+
+    BlockSuspiciousPatterns bool
+    ValidateUTF8            bool
+    NormalizeInput          bool
 }
 ```
+
+`StrictMode` has no effect, and `NewValidator` logs a warning when it is set. Use the other fields to refuse more input.
+
+No configuration sets a rate limiter for the client. To limit password checks, create one with `NewRateLimiter` and call it from your application, as the example in [SECURITY.md](../SECURITY.md#rate-limiting-and-dos-prevention) does.
 
 ### Interface Definitions
 
