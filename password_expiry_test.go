@@ -218,11 +218,11 @@ func TestPpolicyExpiry_UsesTheCachedPolicy(t *testing.T) {
 func TestPpolicyExpiry_ZeroMaxAgeNeverExpires(t *testing.T) {
 	const policyDN = "cn=nolapse,ou=policies,dc=example,dc=com"
 
-	cfg := Config{PasswordPolicyDN: policyDN}
+	cfg := Config{}
 	client := &LDAP{config: &cfg, policies: newPolicyCache()}
 	client.policies.put(policyDN, 0)
 
-	got, err := client.ppolicyExpiry(t.Context(), &User{PwdChangedAt: 1750000000})
+	got, err := client.ppolicyExpiry(t.Context(), &User{PwdChangedAt: 1750000000, PasswordPolicyDN: policyDN})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -273,6 +273,17 @@ func TestPolicyCache_NilReceiverIsSafe(t *testing.T) {
 		t.Error("a nil cache must not report a hit")
 	}
 	c.put("cn=whatever", time.Hour)
+	c.putFailure("cn=whatever", ErrPasswordPolicyNotReadable)
+	if err := c.failure("cn=whatever"); err != nil {
+		t.Errorf("a nil cache must not report a failure, got %v", err)
+	}
+	c.putNames(map[string]bool{"uid=whoever": true})
+	if _, known := c.nameAbsent("uid=whoever"); known {
+		t.Error("a nil cache must not know a user")
+	}
+	if c.listNames() {
+		t.Error("a nil cache keeps no list, so none is to be read")
+	}
 }
 
 func TestSortExpiringUsers(t *testing.T) {
@@ -356,9 +367,8 @@ func unreachableClient(t *testing.T) *LDAP {
 // resolve to a deadline. The policy is not cached, so passwordMaxAge dials.
 func TestPpolicyExpiry_ConnectionErrorPropagates(t *testing.T) {
 	client := unreachableClient(t)
-	client.config.PasswordPolicyDN = "cn=default,dc=example,dc=org"
 
-	_, err := client.PasswordExpiryFor(t.Context(), &User{PwdChangedAt: 1750000000})
+	_, err := client.PasswordExpiryFor(t.Context(), &User{PwdChangedAt: 1750000000, PasswordPolicyDN: "cn=default,dc=example,dc=org"})
 	if err == nil {
 		t.Fatal("expected a connection error to propagate from the policy read")
 	}

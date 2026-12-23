@@ -4,6 +4,7 @@ package ldap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -40,7 +41,7 @@ func (d expiryDirectory) handle(req fakeSearch) fakeResult {
 	}
 	res := fakeResult{}
 	for _, dn := range d.users {
-		if req.scope == ldap.ScopeBaseObject && req.base != dn {
+		if req.scope == ldap.ScopeBaseObject && !strings.EqualFold(req.base, dn) {
 			continue
 		}
 		if strings.Contains(req.filter, noPolicyName) && (slices.Contains(d.hidden, dn) || d.named[dn] != "") {
@@ -76,6 +77,137 @@ func maxAgeAttr(value string) []fakeAttr {
 // changedUser is a user with a password change time and no visible policy.
 func changedUser(dn string) *User {
 	return &User{Object: Object{dn: dn}, PwdChangedAt: 1750000000}
+}
+
+// TestPasswordExpiryFor_HiddenPolicyName: the default policy governs a user
+// only when the entry provably names no other policy.
+func TestPasswordExpiryFor_HiddenPolicyName(t *testing.T) {
+	t.Parallel()
+
+	dir := expiryDirectory{users: []string{governedUserDN}, policies: map[string][]fakeAttr{defaultPolicyDN: maxAgeAttr("0")}}
+
+	client, _ := dir.client(t)
+	got, err := client.PasswordExpiryFor(context.Background(), changedUser(governedUserDN))
+	require.NoError(t, err)
+	assert.Equal(t, "never-expires", got.Status.String(), "the entry provably names no policy")
+
+	dir.hidden = dir.users
+	client, _ = dir.client(t)
+	got, err = client.PasswordExpiryFor(context.Background(), changedUser(governedUserDN))
+	require.NoError(t, err)
+	assert.Equal(t, "unknown", got.Status.String(), "the entry may name another policy")
+	assert.Equal(t, "policy-subentry-not-readable", got.Reason.String())
+}
+
+// TestPasswordExpiryFor_PolicyNameEdges covers the answers about
+// pwdPolicySubentry beside a plain yes and no.
+func TestPasswordExpiryFor_PolicyNameEdges(t *testing.T) {
+	t.Parallel()
+
+	refused := fakeResult{resultCode: ldap.LDAPResultInsufficientAccessRights}
+	gone := fakeResult{resultCode: ldap.LDAPResultNoSuchObject}
+	for name, answer := range map[string]fakeResult{"refused": refused, "gone": gone} {
+		dir := expiryDirectory{answers: map[string]fakeResult{governedUserDN: answer}}
+		client, _ := dir.client(t)
+		got, err := client.PasswordExpiryFor(context.Background(), changedUser(governedUserDN))
+		require.NoError(t, err, name)
+		assert.Equal(t, PasswordExpiryPolicySubentryNotReadable, got.Reason, name)
+	}
+
+	busy := expiryDirectory{answers: map[string]fakeResult{governedUserDN: {resultCode: ldap.LDAPResultBusy}}}
+	client, _ := busy.client(t)
+	_, err := client.PasswordExpiryFor(context.Background(), changedUser(governedUserDN))
+	require.True(t, ldap.IsErrorWithCode(err, ldap.LDAPResultBusy), "got %v", err)
+
+	noDefault := expiryDirectory{users: []string{governedUserDN}}
+	client, _ = noDefault.client(t)
+	client.config.PasswordPolicyDN = ""
+	got, err := client.PasswordExpiryFor(context.Background(), changedUser(governedUserDN))
+	require.NoError(t, err)
+	assert.Equal(t, PasswordExpiryNoPolicy, got.Reason)
+}
+
+// TestPasswordExpiryFor_PolicyNameList: the list of all users gives the same
+// answers as the probes for one user, a user it does not hold is asked about
+// alone, a directory that refuses the list still answers, and the answers are
+// asked for again after policyRecheckAfter.
+func TestPasswordExpiryFor_PolicyNameList(t *testing.T) {
+	t.Parallel()
+
+	const outsideDN = "uid=outside,dc=other"
+	dir := expiryDirectory{policies: map[string][]fakeAttr{defaultPolicyDN: maxAgeAttr("0")},
+		answers: map[string]fakeResult{outsideDN: {entries: []fakeEntry{{dn: outsideDN}}}}}
+	for i := range 20 {
+		dn := fmt.Sprintf("uid=u%02d,ou=people,dc=example,dc=com", i)
+		dir.users = append(dir.users, dn)
+		if i%2 == 0 {
+			dir.hidden = append(dir.hidden, dn)
+		}
+	}
+	refusing := dir
+	refusing.answers = map[string]fakeResult{"dc=example,dc=com": {resultCode: ldap.LDAPResultSizeLimitExceeded}}
+
+	for name, d := range map[string]expiryDirectory{"listed": dir, "list refused": refusing} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			client, server := d.client(t)
+			check := func() {
+				for _, dn := range d.users {
+					got, err := client.PasswordExpiryFor(context.Background(), changedUser(strings.ToUpper(dn)))
+					require.NoError(t, err)
+					want := PasswordNeverExpires
+					if slices.Contains(d.hidden, dn) {
+						want = PasswordExpiryUnknown
+					}
+					assert.Equal(t, want, got.Status, dn)
+				}
+			}
+			check()
+			before := len(server.recorded())
+			check()
+			assert.Len(t, server.recorded(), before, "the answers are remembered")
+
+			start := time.Now()
+			client.policies.mu.Lock()
+			client.policies.now = func() time.Time { return start.Add(policyRecheckAfter) }
+			client.policies.mu.Unlock()
+			check()
+			assert.Greater(t, len(server.recorded()), before, "and asked for again later")
+		})
+	}
+
+	client, _ := dir.client(t)
+	for _, dn := range append(slices.Clone(dir.users), outsideDN) {
+		got, err := client.PasswordExpiryFor(context.Background(), changedUser(dn))
+		require.NoError(t, err)
+		if dn == outsideDN {
+			assert.Equal(t, PasswordNeverExpires, got.Status, "the list does not hold the user")
+		}
+	}
+}
+
+// TestUsersWithExpiringPasswords_HiddenPolicyName: a user whose
+// pwdPolicySubentry is hidden is named in the error, and the scan proves all
+// users with one search.
+func TestUsersWithExpiringPasswords_HiddenPolicyName(t *testing.T) {
+	t.Parallel()
+
+	dir := expiryDirectory{policies: map[string][]fakeAttr{defaultPolicyDN: maxAgeAttr("3600")}}
+	for i := range 50 {
+		dir.users = append(dir.users, fmt.Sprintf("uid=u%02d,ou=people,dc=example,dc=com", i))
+	}
+	dir.hidden = dir.users[:20]
+	client, server := dir.client(t)
+
+	got, err := client.UsersWithExpiringPasswords(context.Background(), time.Hour)
+	require.ErrorIs(t, err, ErrPasswordPolicyNotReadable)
+	var unresolved *UnresolvedExpiryError
+	require.True(t, errors.As(err, &unresolved))
+	assert.Len(t, unresolved.Users, 20)
+	assert.Equal(t, "policy-subentry-not-readable", unresolved.Users[0].Expiry.Reason.String())
+	assert.Len(t, got, 30)
+	assert.Len(t, server.recorded(), 3, "the users, the proof and the policy")
 }
 
 // TestUsersWithExpiringPasswords_MissingPolicy: the overlay applies no policy
@@ -133,8 +265,10 @@ func TestPasswordExpiryFor_LoopNeedsFewConnections(t *testing.T) {
 		want     string
 		max      int
 	}{
-		"unreadable policy": {policyDN: refusedDN, want: "unknown", max: 1},
-		"missing policy":    {policyDN: missingDN, want: "never-expires", max: 1},
+		"unreadable policy":   {policyDN: refusedDN, want: "unknown", max: 1},
+		"missing policy":      {policyDN: missingDN, want: "never-expires", max: 1},
+		"no policy name":      {want: "expires", max: 10},
+		"hidden policy names": {hidden: dir.users, want: "unknown", max: 10},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -168,8 +302,9 @@ func TestPasswordExpiryFor_ContextErrorsMatchBothNames(t *testing.T) {
 	t.Parallel()
 
 	for name, silent := range map[string]func(fakeSearch) bool{
-		"policy read":     func(req fakeSearch) bool { return req.base == defaultPolicyDN && req.filter == anyObject },
-		"pwdMaxAge probe": func(req fakeSearch) bool { return req.base == defaultPolicyDN && req.filter != anyObject },
+		"policy name probe": func(req fakeSearch) bool { return req.base == governedUserDN },
+		"policy read":       func(req fakeSearch) bool { return req.base == defaultPolicyDN && req.filter == anyObject },
+		"pwdMaxAge probe":   func(req fakeSearch) bool { return req.base == defaultPolicyDN && req.filter != anyObject },
 	} {
 		for _, cancelled := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, cancelled=%v", name, cancelled), func(t *testing.T) {

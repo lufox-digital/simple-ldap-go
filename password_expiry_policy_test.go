@@ -18,11 +18,12 @@ func TestPasswordExpiryUnknownReason_String(t *testing.T) {
 	t.Parallel()
 
 	for reason, want := range map[PasswordExpiryUnknownReason]string{
-		PasswordExpiryReasonNone:        "none",
-		PasswordExpiryNotReported:       "not-reported",
-		PasswordExpiryNoPolicy:          "no-policy",
-		PasswordExpiryPolicyNotReadable: "policy-not-readable",
-		PasswordExpiryUnknownReason(42): "invalid",
+		PasswordExpiryReasonNone:                "none",
+		PasswordExpiryNotReported:               "not-reported",
+		PasswordExpiryNoPolicy:                  "no-policy",
+		PasswordExpiryPolicyNotReadable:         "policy-not-readable",
+		PasswordExpiryPolicySubentryNotReadable: "policy-subentry-not-readable",
+		PasswordExpiryUnknownReason(42):         "invalid",
 	} {
 		assert.Equal(t, want, reason.String())
 	}
@@ -94,7 +95,7 @@ func TestPasswordExpiryFor_ReasonWithoutPolicyRead(t *testing.T) {
 		want   PasswordExpiryUnknownReason
 	}{
 		"no pwdChangedTime":           {openLDAP, User{PasswordPolicyDN: lockPolicyDN}, PasswordExpiryNotReported},
-		"no policy":                   {openLDAP, User{PwdChangedAt: 1750000000}, PasswordExpiryNoPolicy},
+		"no DN to ask about":          {openLDAP, User{PwdChangedAt: 1750000000}, PasswordExpiryPolicySubentryNotReadable},
 		"no computed time (Active D)": {activeDirectory, User{}, PasswordExpiryNotReported},
 	} {
 		got, err := tt.client.PasswordExpiryFor(context.Background(), &tt.user)

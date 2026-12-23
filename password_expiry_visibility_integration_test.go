@@ -136,3 +136,66 @@ func TestIntegrationPasswordExpiry_MissingNamedPolicy(t *testing.T) {
 	require.NoError(t, err, "one missing policy does not end the scan")
 	assert.Empty(t, due)
 }
+
+// TestIntegrationPasswordExpiry_HiddenPolicyName: a policy named by the entry
+// refuses the bind while the default policy lets passwords live forever. An
+// account that may not see the name must not report the default policy's
+// answer.
+func TestIntegrationPasswordExpiry_HiddenPolicyName(t *testing.T) {
+	tc := SetupTestContainer(t)
+	defer tc.Close(t)
+
+	_, defaultPolicy, data := ppolicyFixture(t, tc, 0)
+	otherDN := "uid=asmith," + tc.UsersOU
+	changePasswordAsUser(t, tc, otherDN, "password456", "FreshPassword123!")
+	assignPolicy(t, tc, data.ValidUserDN, addPolicy(t, tc, "strict", map[string]string{"pwdMaxAge": "1"}))
+	time.Sleep(2500 * time.Millisecond) // the overlay counts whole seconds
+	err := bindAs(t, tc, data.ValidUserDN, "FreshPassword123!")
+	require.True(t, ldap.IsErrorWithCode(err, ldap.LDAPResultInvalidCredentials), "slapd refuses the bind, got %v", err)
+	require.NoError(t, bindAs(t, tc, otherDN, "FreshPassword123!"), "the default policy applies to the other user")
+
+	hidden := PasswordExpiry{Status: PasswordExpiryUnknown, Reason: PasswordExpiryPolicySubentryNotReadable}
+	for level, want := range map[string]PasswordExpiry{
+		"none":   hidden,                         // nothing is provable
+		"search": {Status: PasswordNeverExpires}, // the filter proves that the other entry names no policy
+	} {
+		t.Run(level, func(t *testing.T) {
+			cn := "namereader" + level
+			readerDN := addLockReader(t, tc, cn)
+			addACL(t, tc, "olcDatabase={1}mdb,cn=config",
+				fmt.Sprintf("{0}to attrs=pwdPolicySubentry by dn=%q %s by * break", readerDN, level),
+				fmt.Sprintf("{1}to * by dn=%q read by * break", readerDN))
+			reader, err := New(tc.Config, readerDN, cn+"123")
+			require.NoError(t, err)
+			reader.config.PasswordPolicyDN = defaultPolicy
+
+			for dn, want := range map[string]PasswordExpiry{data.ValidUserDN: hidden, otherDN: want} {
+				user, err := reader.FindUserByDNContext(t.Context(), dn)
+				require.NoError(t, err)
+				require.Empty(t, user.PasswordPolicyDN, "the name is hidden")
+				got, err := reader.PasswordExpiryFor(t.Context(), user)
+				require.NoError(t, err)
+				assert.Equal(t, want, got, dn)
+			}
+
+			due, err := reader.UsersWithExpiringPasswords(t.Context(), time.Hour)
+			require.ErrorIs(t, err, ErrPasswordPolicyNotReadable)
+			assert.Empty(t, due)
+			var unresolved *UnresolvedExpiryError
+			require.True(t, errors.As(err, &unresolved))
+			assert.Equal(t, data.ValidUserDN, unresolved.Users[0].User.DN())
+
+			// The list for a loop over many users gives the same answers.
+			require.NoError(t, reader.withExpirySearch(t.Context(), func(conn *ldap.Conn, search searchFunc) error {
+				listed, err := reader.listPolicyNames(t.Context(), conn, search)
+				require.NoError(t, err)
+				for dn, want := range map[string]bool{data.ValidUserDN: false, otherDN: level == "search"} {
+					absent, known := listed[normalizeDNKey(dn)]
+					assert.True(t, known, dn)
+					assert.Equal(t, want, absent, dn)
+				}
+				return nil
+			}))
+		})
+	}
+}

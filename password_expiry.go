@@ -17,8 +17,9 @@ import (
 var ErrPasswordPolicyNotFound = errors.New("password policy not found")
 
 // ErrPasswordPolicyNotReadable is matched by the error with which
-// UsersWithExpiringPasswords reports users whose password policy the bound
-// account may not read (see UnresolvedExpiryError).
+// UsersWithExpiringPasswords reports users whose password policy, or the name
+// of it in their entry, the bound account may not read (see
+// UnresolvedExpiryError).
 var ErrPasswordPolicyNotReadable = errors.New("password policy not readable with the bound account")
 
 // PasswordExpiryStatus classifies what a directory reports about a password's
@@ -77,15 +78,23 @@ const (
 	// the bound account may not read it.
 	PasswordExpiryNotReported
 
-	// PasswordExpiryNoPolicy: the user entry shows no pwdPolicySubentry and
-	// Config.PasswordPolicyDN is empty, so the policy that decides is not
-	// known.
+	// PasswordExpiryNoPolicy: the user entry provably holds no
+	// pwdPolicySubentry and Config.PasswordPolicyDN is empty, so the policy
+	// that decides is not known. Set Config.PasswordPolicyDN to the default
+	// policy of the overlay (olcPPolicyDefault).
 	PasswordExpiryNoPolicy
 
 	// PasswordExpiryPolicyNotReadable: the bound account may not read the
 	// policy entry, or its pwdMaxAge shows no value and is not provably
-	// absent.
+	// absent. Give the bound account read access to the policy entry with
+	// pwdMaxAge.
 	PasswordExpiryPolicyNotReadable
+
+	// PasswordExpiryPolicySubentryNotReadable: the user entry shows no
+	// pwdPolicySubentry and does not provably hold none, so another policy
+	// than the default one may govern the user. Give the bound account read
+	// access to pwdPolicySubentry on the user entries.
+	PasswordExpiryPolicySubentryNotReadable
 )
 
 // String renders the reason for logs and error messages.
@@ -99,6 +108,8 @@ func (r PasswordExpiryUnknownReason) String() string {
 		return "no-policy"
 	case PasswordExpiryPolicyNotReadable:
 		return "policy-not-readable"
+	case PasswordExpiryPolicySubentryNotReadable:
+		return "policy-subentry-not-readable"
 	default:
 		return "invalid"
 	}
@@ -142,10 +153,11 @@ type ExpiringUser struct {
 
 // UnresolvedExpiryError is the error UsersWithExpiringPasswords returns next
 // to its list when the bound account may not read the password policy of some
-// users. It matches ErrPasswordPolicyNotReadable.
+// users, or which policy governs them. It matches ErrPasswordPolicyNotReadable.
 type UnresolvedExpiryError struct {
 	// Users are the enabled users whose expiry is not known, each with
-	// PasswordExpiryUnknown and PasswordExpiryPolicyNotReadable.
+	// PasswordExpiryUnknown and the reason PasswordExpiryPolicyNotReadable or
+	// PasswordExpiryPolicySubentryNotReadable.
 	Users []ExpiringUser
 }
 
@@ -170,6 +182,7 @@ type policyCache struct {
 	mu     sync.Mutex
 	maxAge map[string]time.Duration
 	failed map[string]policyFailure
+	names  policyNames
 }
 
 // policyFailure is the error of a policy read, kept until the given time.
@@ -191,8 +204,13 @@ func newPolicyCache() *policyCache {
 //
 // OpenLDAP needs the ppolicy overlay: expiry is pwdChangedTime plus the
 // pwdMaxAge of the governing policy. The policy is taken from the entry's
-// pwdPolicySubentry, falling back to Config.PasswordPolicyDN. Without either,
-// the result is PasswordExpiryUnknown rather than a guess.
+// pwdPolicySubentry, falling back to Config.PasswordPolicyDN when the entry
+// provably holds none. Without either, the result is PasswordExpiryUnknown
+// rather than a guess. A pwdPolicySubentry that is not visible and not
+// provably absent gives the reason PasswordExpiryPolicySubentryNotReadable.
+// That proof needs a request for a user without a visible pwdPolicySubentry;
+// after a few users within a minute the client lists the answers for all
+// users below Config.BaseDN with two paged searches instead.
 //
 // A pwdMaxAge of 0 and a provably absent one give PasswordNeverExpires.
 // Absent is proven by a base search with the filter (!(pwdMaxAge=*)), which
@@ -207,8 +225,9 @@ func newPolicyCache() *policyCache {
 // applies no policy; for Config.PasswordPolicyDN it gives
 // ErrPasswordPolicyNotFound.
 //
-// Readable answers are kept for the life of the client, and an unreadable or
-// missing policy for one minute, so access granted later is seen after that.
+// A pwdMaxAge that can be read is kept for the life of the client. An
+// unreadable or missing policy and the answers about pwdPolicySubentry are
+// kept for one minute, so access granted later is seen after that.
 //
 // The policy read ends when ctx ends, and the error then matches the standard
 // context error and ErrContextDeadlineExceeded or ErrContextCancelled.
@@ -246,6 +265,12 @@ func activeDirectoryExpiry(user *User) PasswordExpiry {
 
 // ppolicyExpiry resolves expiry from pwdChangedTime and the governing policy.
 func (l *LDAP) ppolicyExpiry(ctx context.Context, user *User) (PasswordExpiry, error) {
+	return l.expiryUnderPolicy(ctx, user, l.namesNoPolicy)
+}
+
+// expiryUnderPolicy is ppolicyExpiry with namesNoPolicy given by the caller,
+// which is asked for a user without a visible pwdPolicySubentry.
+func (l *LDAP) expiryUnderPolicy(ctx context.Context, user *User, namesNoPolicy func(context.Context, *User) (bool, error)) (PasswordExpiry, error) {
 	if user.PwdChangedAt == 0 {
 		// No ppolicy state on the entry: either the overlay is absent or the
 		// password predates it. Reporting "unknown" is the honest answer —
@@ -255,6 +280,13 @@ func (l *LDAP) ppolicyExpiry(ctx context.Context, user *User) (PasswordExpiry, e
 
 	policyDN := user.PasswordPolicyDN
 	if policyDN == "" {
+		absent, err := namesNoPolicy(ctx, user)
+		if err != nil {
+			return PasswordExpiry{}, fmt.Errorf("password policy of %q: %w", user.DN(), err)
+		}
+		if !absent {
+			return PasswordExpiry{Status: PasswordExpiryUnknown, Reason: PasswordExpiryPolicySubentryNotReadable}, nil
+		}
 		policyDN = l.config.PasswordPolicyDN
 	}
 	if policyDN == "" {
@@ -501,8 +533,8 @@ func (c *policyCache) putFailure(dn string, err error) {
 // generally also wants to know who is past the deadline. Filter on
 // Expiry.Expired if that is not wanted.
 //
-// Enabled users whose password policy the bound account may not read are not
-// in the list, since a warning for them could be wrong. They are reported
+// Enabled users whose password policy, or whose pwdPolicySubentry, the bound
+// account may not read are not in the list, since a warning for them could be wrong. They are reported
 // instead: the error is then an *UnresolvedExpiryError that names them and
 // matches ErrPasswordPolicyNotReadable, and the returned list is complete for
 // all other users. The list is nil with every other error.
@@ -514,8 +546,24 @@ func (l *LDAP) UsersWithExpiringPasswords(ctx context.Context, within time.Durat
 
 	deadline := time.Now().UTC().Add(within)
 
+	// One search answers for all users which of them name no policy.
+	var unnamed map[string]bool
+	namesNoPolicy := func(ctx context.Context, u *User) (_ bool, err error) {
+		if unnamed == nil {
+			if unnamed, err = l.unnamedUsers(ctx); err != nil {
+				return false, err
+			}
+		}
+
+		return unnamed[normalizeDNKey(u.DN())], nil
+	}
+
 	return collectExpiring(users, deadline, func(u *User) (PasswordExpiry, error) {
-		return l.PasswordExpiryFor(ctx, u)
+		if l.config.IsActiveDirectory {
+			return activeDirectoryExpiry(u), nil
+		}
+
+		return l.expiryUnderPolicy(ctx, u, namesNoPolicy)
 	})
 }
 
@@ -542,7 +590,7 @@ func collectExpiring(
 		if err != nil {
 			return nil, err
 		}
-		if expiry.Reason == PasswordExpiryPolicyNotReadable {
+		if expiry.Reason == PasswordExpiryPolicyNotReadable || expiry.Reason == PasswordExpiryPolicySubentryNotReadable {
 			unresolved = append(unresolved, ExpiringUser{User: user, Expiry: expiry})
 			continue
 		}
