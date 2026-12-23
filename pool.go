@@ -982,60 +982,74 @@ func (p *ConnectionPool) startBackgroundTasks() {
 	}
 }
 
-// performHealthChecks checks health of idle connections
+// performHealthChecks checks the connections that are idle when it starts, one
+// at a time, and replaces the unhealthy ones up to MinConnections. It asks the
+// server without holding p.mu, so the other connections stay available. The
+// one that is being checked still counts towards MaxConnections and as idle.
 func (p *ConnectionPool) performHealthChecks() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	idle := len(p.available)
+	p.mu.RUnlock()
+
+	removed := 0
+	for range idle {
+		conn := p.takeForCheck()
+		if conn == nil {
+			break // all are in use, or the pool is closed
+		}
+		if p.isConnectionHealthy(conn) {
+			if returned, err := p.offer(conn); returned || err != nil {
+				continue // Close closes the connections of a closed pool
+			}
+		}
+		p.closeConnection(conn)
+		atomic.AddInt32(&p.stats.IdleConnections, -1)
+		removed++
+		p.replaceBelowMinimum()
+	}
+
+	if removed > 0 {
+		p.logger.Debug("health_check_completed",
+			slog.Int("unhealthy_removed", removed),
+			slog.Int("total_connections", int(atomic.LoadInt32(&p.stats.TotalConnections))))
+	}
+}
+
+// takeForCheck takes the connection that has been idle longest out of
+// p.available. It returns nil when none is idle or the pool is closed.
+func (p *ConnectionPool) takeForCheck() *pooledConnection {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 
 	if p.closed {
+		return nil
+	}
+	select {
+	case conn := <-p.available:
+		return conn
+	default:
+		return nil
+	}
+}
+
+// replaceBelowMinimum opens an idle connection in the background when the pool
+// holds fewer than MinConnections.
+func (p *ConnectionPool) replaceBelowMinimum() {
+	p.mu.RLock()
+	missing := !p.closed && len(p.connections)+p.opening < p.config.MinConnections
+	p.mu.RUnlock()
+	if !missing {
 		return
 	}
 
-	var unhealthyConnections []*pooledConnection
-
-	// Check connections in available channel (idle connections)
-	availableCount := len(p.available)
-	for range availableCount {
-		select {
-		case conn := <-p.available:
-			if conn != nil && !p.isConnectionHealthy(conn) {
-				unhealthyConnections = append(unhealthyConnections, conn)
-			} else if conn != nil {
-				// Return healthy connection to pool
-				select {
-				case p.available <- conn:
-				default:
-					// Pool is full, close connection
-					p.closeConnectionLocked(conn)
-				}
-			}
-		default:
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), p.config.ConnectionTimeout)
+		defer cancel()
+		if err := p.addIdleConnection(ctx); err != nil {
+			p.logger.Debug("health_check_replacement_failed",
+				slog.String("error", err.Error()))
 		}
-	}
-
-	// Close unhealthy connections
-	for _, conn := range unhealthyConnections {
-		p.closeConnectionLocked(conn)
-		atomic.AddInt32(&p.stats.IdleConnections, -1)
-
-		// Try to maintain minimum connections
-		if len(p.connections) < p.config.MinConnections {
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), p.config.ConnectionTimeout)
-				defer cancel()
-				if err := p.addIdleConnection(ctx); err != nil {
-					p.logger.Debug("health_check_replacement_failed",
-						slog.String("error", err.Error()))
-				}
-			}()
-		}
-	}
-
-	if len(unhealthyConnections) > 0 {
-		p.logger.Debug("health_check_completed",
-			slog.Int("unhealthy_removed", len(unhealthyConnections)),
-			slog.Int("total_connections", int(atomic.LoadInt32(&p.stats.TotalConnections))))
-	}
+	}()
 }
 
 // addIdleConnection opens a connection and makes it available to the next
