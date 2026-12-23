@@ -123,7 +123,7 @@ func newProductionClient(username, password, caPEM string) (*ldap.LDAP, error) {
 }
 ```
 
-`Config.TLSConfig` applies to every connection of the client: direct and pooled ones, those of `WithCredentials` and those of a password check. A TLS configuration passed with `WithTLS`, `WithDialOptions` or `Config.DialOptions` replaces it as a whole. It has no effect on an `ldap://` connection, which is not encrypted.
+`Config.TLSConfig` applies to every connection of the client: direct and pooled ones, those of `WithCredentials` and those of a password check. A TLS configuration passed with `WithTLS`, `WithDialOptions` or `Config.DialOptions` replaces it as a whole. Do not change the `tls.Config` after `New`. When it sets `InsecureSkipVerify`, `New` logs the warning `tls_certificate_verification_disabled`; for a configuration in a dial option it cannot tell. The field has no effect on an `ldap://` connection, which is not encrypted.
 
 ### Development Configuration
 
@@ -145,7 +145,7 @@ A test server with a self-signed certificate needs no `InsecureSkipVerify`: add 
 
 1. **Syntax Validation**: Format and structure validation
 2. **Content Validation**: Semantic and business logic validation
-3. **Security Validation**: Injection and attack pattern detection
+3. **Escaping**: `EscapeFilterValue` for every value in a filter, the protection against LDAP injection
 4. **Length Validation**: Prevent buffer overflow and DoS attacks
 
 ### DN Validation
@@ -313,31 +313,23 @@ func userFilter(name string) (string, error) {
 }
 ```
 
-#### Detecting Injection Attempts
-
-```go
-// Reports common injection patterns, for logging. It is no replacement for
-// escaping.
-func looksLikeInjection(input string) bool {
-    result := ldap.NewValidator(nil).ValidateValue(input)
-    return result.ThreatContext != nil && result.ThreatContext.ThreatLevel == "high"
-}
-```
-
 ### Rate Limiting and DoS Prevention
 
 ```go
 // The client does not limit password checks by itself. Use one limiter for the
 // lifetime of the application and close it at the end.
 func limitedLogin(limiter *ldap.RateLimiter, client *ldap.LDAP, username, password string) error {
-    if !limiter.CheckLimit(username) {
+    // The directory ignores case and extra spaces in a name, so all spellings of
+    // one account share a counter.
+    key := strings.ToLower(strings.Join(strings.Fields(username), " "))
+    if !limiter.CheckLimit(key) {
         return errors.New("too many attempts")
     }
     if _, err := client.CheckPasswordForSAMAccountName(username, password); err != nil {
-        limiter.RecordFailure(username)
+        limiter.RecordFailure(key)
         return err
     }
-    limiter.RecordSuccess(username)
+    limiter.RecordSuccess(key)
     return nil
 }
 
@@ -428,12 +420,23 @@ func authenticateUser(ctx context.Context, client *ldap.LDAP, username, password
 #### Secure Search
 
 ```go
-func searchUsers(ctx context.Context, client *ldap.LDAP, term string) ([]*ldap.User, error) {
-    filter := fmt.Sprintf("(&(objectClass=user)(cn=*%s*))", ldap.EscapeFilterValue(term))
+// goldap is github.com/go-ldap/ldap/v3.
+func searchUsers(ctx context.Context, client *ldap.LDAP, baseDN, term string) ([]string, error) {
+    filter := fmt.Sprintf("(&(objectClass=person)(cn=*%s*))", ldap.EscapeFilterValue(term))
     if _, err := ldap.ValidateLDAPFilter(filter); err != nil {
         return nil, err
     }
-    return ldap.Search[*ldap.User](ctx, client, filter, "OU=Users,DC=example,DC=com")
+    request := goldap.NewSearchRequest(baseDN, goldap.ScopeWholeSubtree,
+        goldap.NeverDerefAliases, 0, 0, false, filter, []string{"cn"}, nil)
+
+    var names []string
+    for entry, err := range client.SearchPagedIter(ctx, request, 500) {
+        if err != nil {
+            return nil, err
+        }
+        names = append(names, entry.GetAttributeValue("cn"))
+    }
+    return names, nil
 }
 ```
 
@@ -442,13 +445,11 @@ func searchUsers(ctx context.Context, client *ldap.LDAP, term string) ([]*ldap.U
 ```go
 func handleLDAPError(logger *slog.Logger, err error) {
     switch {
-    case ldap.IsAuthenticationError(err):
-        logger.Info("authentication failed") // no detail in the log
-    case ldap.IsConnectionError(err):
-        logger.Error("LDAP connection failed", "error", err)
+    case ldap.IsAuthenticationError(err), errors.Is(err, ldap.ErrUserNotFound):
+        logger.Info("authentication failed") // the same for an unknown account
     case ldap.IsValidationError(err):
         logger.Warn("input validation failed", "error", err)
-    default:
+    default: // for example a lost connection
         logger.Error("LDAP operation failed", "error", err)
     }
 }
