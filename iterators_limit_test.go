@@ -45,6 +45,37 @@ const (
 	groupCDN = "CN=c,OU=Groups,DC=example,DC=com"
 )
 
+// newCutAnswerServer starts a server that answers a search with two entries, of
+// which bigGroupDN has a ranged member attribute, and then the result code. It
+// completes the range.
+func newCutAnswerServer(t *testing.T, code uint16) *fakeLDAPServer {
+	t.Helper()
+	dir := rangedEntries()
+	return newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+		if req.scope == int64(ldap.ScopeBaseObject) {
+			return dir.handle(req)
+		}
+		return fakeResult{
+			entries:    []fakeEntry{dir.entry(groupADN, req.attributes), dir.entry(bigGroupDN, req.attributes)},
+			resultCode: int64(code),
+		}
+	})
+}
+
+// recordMembers returns seq, and the members of bigGroupDN once seq has yielded
+// it.
+func recordMembers(seq func(func(*ldap.Entry, error) bool)) (recorded func(func(*ldap.Entry, error) bool), members *[]string) {
+	members = new([]string)
+	return func(yield func(*ldap.Entry, error) bool) {
+		seq(func(entry *ldap.Entry, err error) bool {
+			if entry != nil && entry.DN == bigGroupDN {
+				*members = entry.GetAttributeValues("member")
+			}
+			return yield(entry, err)
+		})
+	}, members
+}
+
 // A server sends the entries it found before the result that names the limit,
 // so they are yielded first and the error last. Any other result code yields
 // the error alone.
@@ -66,33 +97,14 @@ func TestSearchIters_ResultCodeAfterEntries(t *testing.T) {
 			t.Run(tt.name+"/"+name, func(t *testing.T) {
 				t.Parallel()
 
-				dir := rangedEntries()
-				server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
-					if req.scope == int64(ldap.ScopeBaseObject) {
-						return dir.handle(req)
-					}
-					return fakeResult{
-						entries:    []fakeEntry{dir.entry(groupADN, req.attributes), dir.entry(bigGroupDN, req.attributes)},
-						resultCode: int64(tt.code),
-					}
-				})
-				client := newFakeClient(t, server, nil)
-
-				var members []string
-				seq := iterate(context.Background(), client, subtreeRequest("cn", "member"))
-				steps, errs := drainSteps(func(yield func(*ldap.Entry, error) bool) {
-					seq(func(entry *ldap.Entry, err error) bool {
-						if entry != nil && entry.DN == bigGroupDN {
-							members = entry.GetAttributeValues("member")
-						}
-						return yield(entry, err)
-					})
-				})
+				client := newFakeClient(t, newCutAnswerServer(t, tt.code), nil)
+				seq, members := recordMembers(iterate(context.Background(), client, subtreeRequest("cn", "member")))
+				steps, errs := drainSteps(seq)
 				assert.Equal(t, tt.want, steps)
 				require.Len(t, errs, 1)
 				assert.True(t, ldap.IsErrorWithCode(errs[0], tt.code), "got %v", errs[0])
 				if len(tt.want) > 1 {
-					assert.Equal(t, memberDNs(25), members, "a ranged entry of the cut answer is completed")
+					assert.Equal(t, memberDNs(25), *members, "a ranged entry of the cut answer is completed")
 				}
 			})
 		}
