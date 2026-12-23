@@ -156,18 +156,15 @@ func NewConnectionPool(config *PoolConfig, ldapConfig Config, user, password str
 	return newConnectionPoolContext(context.Background(), config, ldapConfig, user, password, logger)
 }
 
-// newConnectionPoolContext is NewConnectionPool with a limit for the opening
-// of the minimum connections: it fails when ctx ends before that is done.
-func newConnectionPoolContext(ctx context.Context, config *PoolConfig, ldapConfig Config, user, password string, logger *slog.Logger) (*ConnectionPool, error) {
+// poolConfigWithDefaults returns a copy of config with the defaults for what is
+// not set or out of range. The caller may share config between goroutines, so
+// the pool does not write into it.
+func poolConfigWithDefaults(config *PoolConfig) *PoolConfig {
 	if config == nil {
-		config = DefaultPoolConfig()
+		return DefaultPoolConfig()
 	}
+	config = poolConfigFor(config)
 
-	if logger == nil {
-		logger = slog.Default()
-	}
-
-	// Validate configuration
 	if config.MaxConnections <= 0 {
 		config.MaxConnections = 10
 	}
@@ -194,6 +191,16 @@ func newConnectionPoolContext(ctx context.Context, config *PoolConfig, ldapConfi
 	}
 	if config.LeakEvictionThreshold <= 0 {
 		config.LeakEvictionThreshold = 10 * time.Minute
+	}
+	return config
+}
+
+// newConnectionPoolContext is NewConnectionPool with a limit for the opening
+// of the minimum connections: it fails when ctx ends before that is done.
+func newConnectionPoolContext(ctx context.Context, config *PoolConfig, ldapConfig Config, user, password string, logger *slog.Logger) (*ConnectionPool, error) {
+	config = poolConfigWithDefaults(config)
+	if logger == nil {
+		logger = slog.Default()
 	}
 
 	pool := &ConnectionPool{

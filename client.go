@@ -348,10 +348,9 @@ func performanceConfigFor(config Config) *PerformanceConfig {
 	return perfConfig
 }
 
-// poolConfigFor copies the caller's pool configuration. NewConnectionPool
-// writes its defaults into whatever it is handed, so a caller who set only
-// MaxConnections would find the remaining fields filled in behind their back.
-// A nil config means no pool and is passed through unchanged.
+// poolConfigFor copies the caller's pool configuration, so that neither the
+// defaults of the pool nor the client's limits are written into it. A nil config
+// means no pool and is passed through unchanged.
 func poolConfigFor(poolConfig *PoolConfig) *PoolConfig {
 	if poolConfig == nil {
 		return nil

@@ -201,9 +201,7 @@ func (l *LDAP) bind(ctx context.Context, conn *ldap.Conn, bindDN, bindPassword s
 // A client whose pool cannot be created works with direct connections, so the
 // error is logged only.
 func (l *LDAP) openPool(ctx context.Context, start time.Time) {
-	// The pool fills its defaults into the config it is given, so it gets a
-	// copy. The log below reads that copy, which is what the pool runs with;
-	// config.Pool still holds what the caller wrote.
+	// The limit below goes into a copy: config.Pool belongs to the caller.
 	poolConfig := poolConfigFor(l.config.Pool)
 	if poolConfig.ConnectionTimeout <= 0 {
 		poolConfig.ConnectionTimeout = defaultPoolConnectionTimeout
@@ -228,8 +226,8 @@ func (l *LDAP) openPool(ctx context.Context, start time.Time) {
 	l.connPool = pool
 	l.logger.Info("connection_pool_initialized",
 		slog.String("server", l.config.Server),
-		slog.Int("max_connections", poolConfig.MaxConnections),
-		slog.Int("min_connections", poolConfig.MinConnections))
+		slog.Int("max_connections", pool.config.MaxConnections),
+		slog.Int("min_connections", pool.config.MinConnections))
 }
 
 // checkConnection verifies within ctx that the server accepts the client's

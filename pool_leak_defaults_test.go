@@ -1,6 +1,7 @@
 package ldap
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -32,4 +33,25 @@ func TestPool_LeakThresholdDefaults(t *testing.T) {
 			assert.Equal(t, tt.wantEviction, pool.config.LeakEvictionThreshold)
 		})
 	}
+}
+
+// Several goroutines may create pools from one PoolConfig: the pool keeps its
+// defaults to itself.
+func TestPool_DoesNotWriteIntoTheCallersConfig(t *testing.T) {
+	t.Parallel()
+
+	shared := &PoolConfig{EnableSelfHealing: true, MinConnections: -1}
+	before := *shared
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			pool, err := NewConnectionPool(shared, Config{Server: "ldap://127.0.0.1:1", BaseDN: "DC=example,DC=com"}, setupUser, setupPassword, nil)
+			if assert.NoError(t, err) {
+				assert.Equal(t, 10, pool.config.MaxConnections)
+				assert.NoError(t, pool.Close())
+			}
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, before, *shared)
 }

@@ -10,8 +10,8 @@ import (
 
 // New must not write into the configuration structs the caller handed it.
 // Config.Cache is covered beside this; Performance and Pool are the same class:
-// New sets Enabled on the caller's PerformanceConfig, and NewConnectionPool
-// writes its defaults into whatever PoolConfig it is given.
+// New enables monitoring and limits the ConnectionTimeout of the pool, both in a
+// copy.
 
 func TestPerformanceConfigForDoesNotMutateTheCallersConfig(t *testing.T) {
 	supplied := &PerformanceConfig{Enabled: false, SlowQueryThreshold: 250 * time.Millisecond}
@@ -35,8 +35,6 @@ func TestPerformanceConfigForFallsBackToDefaults(t *testing.T) {
 }
 
 func TestPoolConfigForDoesNotMutateTheCallersConfig(t *testing.T) {
-	// NewConnectionPool writes its defaults into the config it is handed, so a
-	// caller who set only MaxConnections gets the rest written back at them.
 	supplied := &PoolConfig{MaxConnections: 7}
 
 	resolved := poolConfigFor(supplied)
