@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"slices"
 	"time"
 
 	"github.com/go-ldap/ldap/v3"
@@ -76,7 +75,8 @@ func dialContext(ctx context.Context, config *Config) (*ldap.Conn, error) {
 	return nil, fmt.Errorf("connecting to the server: %w", ctx.Err())
 }
 
-// dialOptions returns config's dial options, with ctx's deadline on the dialer
+// dialOptions returns config's dial options after the ones for DialTimeout and
+// TLSConfig, which they override, with ctx's deadline on the dialer
 // unless the caller supplied one through WithDialOptions or
 // Config.DialOptions: go-ldap does not let a caller's dialer be read back.
 func dialOptions(ctx context.Context, config *Config) []ldap.DialOpt {
@@ -86,7 +86,11 @@ func dialOptions(ctx context.Context, config *Config) []ldap.DialOpt {
 	if config.DialTimeout > 0 {
 		fallback.Timeout = config.DialTimeout
 	}
-	opts := slices.Concat([]ldap.DialOpt{ldap.DialWithDialer(fallback)}, config.DialOptions)
+	opts := []ldap.DialOpt{ldap.DialWithDialer(fallback)}
+	if config.TLSConfig != nil {
+		opts = append(opts, ldap.DialWithTLSConfig(config.TLSConfig))
+	}
+	opts = append(opts, config.DialOptions...) // a later option replaces an earlier one
 	if config.dialer != nil && usesDialer(opts, config.dialer) {
 		dialer := *config.dialer
 		dialer.Deadline = deadline
