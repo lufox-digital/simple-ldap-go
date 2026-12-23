@@ -279,14 +279,14 @@ func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 	}
 
 	if noConnection(userLookupErr) {
-		return nil, connectionError("SAM account", "authentication", userLookupErr)
+		return nil, connectionError(samAccountOperation, "authentication", userLookupErr)
 	}
 
 	// The lookup has given its connection back, so the check never holds one
 	// while it waits for another.
 	c, err := l.GetConnectionContext(ctx)
 	if err != nil {
-		return nil, connectionError("SAM account", "authentication", err)
+		return nil, connectionError(samAccountOperation, "authentication", err)
 	}
 	defer func() {
 		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
@@ -665,7 +665,7 @@ func (l *LDAP) ChangePasswordForSAMAccountNameContext(ctx context.Context, sAMAc
 
 	c, err := l.GetConnectionContext(ctx)
 	if err != nil {
-		return connectionError("SAM account", "password change", err)
+		return connectionError(samAccountOperation, "password change", err)
 	}
 	defer func() {
 		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
@@ -846,7 +846,7 @@ func (l *LDAP) ResetPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 	// Get connection with context
 	c, err := l.GetConnectionContext(ctx)
 	if err != nil {
-		return connectionError("SAM account", "password reset", err)
+		return connectionError(samAccountOperation, "password reset", err)
 	}
 	defer func() { _ = l.releaseConnectionContext(ctx, c) }()
 

@@ -469,7 +469,7 @@ func (l *LDAP) FindUserBySAMAccountNameContext(ctx context.Context, sAMAccountNa
 
 	c, err := l.GetConnectionContext(ctx)
 	if err != nil {
-		return nil, connectionError("SAM account", "search", err)
+		return nil, connectionError(samAccountOperation, "search", err)
 	}
 	defer func() {
 		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
