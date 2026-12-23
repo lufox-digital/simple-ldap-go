@@ -263,11 +263,11 @@ func repeatUntil(stop <-chan struct{}, pause time.Duration, do func()) {
 	}
 }
 
-// mistreat gives conn back in the way that use names: broken, not at all, or
-// as it should be.
+// mistreat gives conn back in the way that use names: broken, not at all,
+// closed instead, or as it should be.
 func mistreat(t *testing.T, pool *ConnectionPool, conn *ldap.Conn, use int) {
 	t.Helper()
-	switch use % 5 {
+	switch use % 6 {
 	case 0: // the server went away
 		_ = conn.Close()
 		assert.NoError(t, pool.Put(conn))
@@ -275,6 +275,8 @@ func mistreat(t *testing.T, pool *ConnectionPool, conn *ldap.Conn, use int) {
 		pool.connMapMu.Lock()
 		pool.connMap[conn].checkedOutAt = time.Now().Add(-3 * time.Hour)
 		pool.connMapMu.Unlock()
+	case 2: // closed instead
+		assert.NoError(t, conn.Close())
 	default:
 		assert.NoError(t, pool.Put(conn))
 	}
@@ -324,6 +326,9 @@ func TestPoolGet_ReplacementsStayWithinTheMaximum(t *testing.T) {
 	close(stop)
 	background.Wait()
 	pool.monitorLeaks()
+	pool.mu.Lock()
+	pool.dropClosedLocked()
+	pool.mu.Unlock()
 
 	assert.Zero(t, exceeded.Load(), "the pool held more than its maximum")
 	assert.Eventually(t, func() bool {

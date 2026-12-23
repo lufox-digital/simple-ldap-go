@@ -25,6 +25,10 @@ var (
 // defaultPoolConnectionTimeout is the default of PoolConfig.ConnectionTimeout.
 const defaultPoolConnectionTimeout = 30 * time.Second
 
+// closedCheckInterval is how often a caller that waits at MaxConnections looks
+// for lent connections that were closed, which the pool is not told about.
+const closedCheckInterval = 100 * time.Millisecond
+
 // PoolConfig holds configuration options for the connection pool
 type PoolConfig struct {
 	// MaxConnections is the maximum number of concurrent connections (default: 10)
@@ -293,8 +297,8 @@ func (p *ConnectionPool) nextOrWait(ctx context.Context, creds *ConnectionCreden
 
 // waitForIdle waits at MaxConnections for an idle connection, whatever its
 // credentials: acquire closes one with other credentials to make room. It
-// returns nil when a place became free instead, and ctx's error when ctx ends
-// first.
+// returns nil when a place became free instead, or after closedCheckInterval,
+// and ctx's error when ctx ends first.
 func (p *ConnectionPool) waitForIdle(ctx context.Context, freed <-chan struct{}) (*pooledConnection, error) {
 	select {
 	case conn, ok := <-p.available:
@@ -304,6 +308,8 @@ func (p *ConnectionPool) waitForIdle(ctx context.Context, freed <-chan struct{})
 		}
 		return conn, nil
 	case <-freed:
+		return nil, nil
+	case <-time.After(closedCheckInterval):
 		return nil, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -326,10 +332,11 @@ func (p *ConnectionPool) endedWait(ctx context.Context, err error) error {
 
 // next returns an idle connection with the credentials creds, if preferIdle is
 // set and there is one. Otherwise it reserves a place for a connection that is
-// about to be opened, and returns nothing. At MaxConnections it returns the
-// channel that is closed when a place becomes free. All of it happens under one
-// lock, so callers that open connections at the same time stay within the
-// maximum, and a caller waits only while the pool is at it.
+// about to be opened, and returns nothing. At MaxConnections, where lent
+// connections that are closed do not count, it returns the channel that is
+// closed when a place becomes free. All of it happens under one lock, so callers
+// that open connections at the same time stay within the maximum, and a caller
+// waits only while the pool is at it.
 func (p *ConnectionPool) next(creds *ConnectionCredentials, preferIdle bool) (idle *pooledConnection, freed <-chan struct{}, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -342,11 +349,40 @@ func (p *ConnectionPool) next(creds *ConnectionCredentials, preferIdle bool) (id
 			return conn, nil, nil
 		}
 	}
-	if len(p.connections)+p.opening >= p.config.MaxConnections {
+	if p.fullLocked() {
+		p.dropClosedLocked()
+	}
+	if p.fullLocked() {
 		return nil, p.freed, nil
 	}
 	p.opening++
 	return nil, nil, nil
+}
+
+// fullLocked reports whether the pool is at MaxConnections. The caller holds
+// p.mu.
+func (p *ConnectionPool) fullLocked() bool {
+	return len(p.connections)+p.opening >= p.config.MaxConnections
+}
+
+// dropClosedLocked removes the lent connections that are closed, which makes
+// their places free: their callers closed them instead of giving them back, or
+// the server did. A later Put does not find such a connection and only closes
+// it again. The caller holds p.mu.
+func (p *ConnectionPool) dropClosedLocked() {
+	p.connMapMu.Lock()
+	defer p.connMapMu.Unlock()
+
+	for conn, pooledConn := range p.connMap {
+		if !conn.IsClosing() {
+			continue
+		}
+		delete(p.connMap, conn)
+		p.untrackLocked(pooledConn)
+		atomic.AddInt32(&p.stats.ActiveConnections, -1)
+		atomic.AddInt32(&p.stats.TotalConnections, -1)
+		atomic.AddInt64(&p.stats.ConnectionsClosed, 1)
+	}
 }
 
 // takeIdleLocked takes the first idle connection with the credentials creds out
