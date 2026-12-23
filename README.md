@@ -115,7 +115,7 @@ user, err := client.CheckPasswordForSAMAccountName("username", "password")
 - 🔓 **Account State** - Enable and disable Active Directory accounts; unlock accounts and read their lock state on Active Directory and on OpenLDAP with the ppolicy overlay; unlocking is separate from password reset, so reset callers need no extra rights
 - 🔁 **Streaming Iterators** - `SearchIter`, `SearchPagedIter` and `GroupMembersIter` return `iter.Seq2` so large result sets never have to fit in memory
 - 📦 **Bulk Operations** - Worker-pool create, modify and delete that report per-item results instead of failing the whole batch
-- ⏳ **Password Expiry** - `PasswordExpiryFor` and `UsersWithExpiringPasswords`, for AD and for ppolicy-configured directories
+- ⏳ **Password Expiry** - `PasswordExpiryFor`, `PasswordExpiriesFor` and `UsersWithExpiringPasswords`, for AD and for ppolicy-configured directories
 
 ## Installation
 

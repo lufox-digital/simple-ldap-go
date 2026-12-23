@@ -343,7 +343,15 @@ type PasswordExpiry struct {
 
 On OpenLDAP `PasswordNeverExpires` needs a `pwdMaxAge` of 0, one outside the 32-bit integer range (the overlay then applies no policy), or one that is provably absent: a base search with the filter `(!(pwdMaxAge=*))` matches the policy entry, which needs a bound account that may search the attribute. A policy entry that does not exist (`noSuchObject` with a matched DN) gives `PasswordNeverExpires` when the user's `pwdPolicySubentry` names it, since the overlay then applies no policy, and `ErrPasswordPolicyNotFound` when `Config.PasswordPolicyDN` does. The policy read ends when the context ends, and the error then matches the standard context error and the library's `ErrContextDeadlineExceeded` or `ErrContextCancelled`.
 
-The client keeps a readable `pwdMaxAge` for its lifetime, and an unreadable or missing policy for one minute. A user without a visible `pwdPolicySubentry` needs a request that proves it absent; that answer is kept for one minute too. After eight such users within a minute the client lists the answers for all users below `Config.BaseDN` with two paged searches, so a loop over many users does not send a request for each.
+The client keeps a readable `pwdMaxAge` for its lifetime, and an unreadable or missing policy for one minute, so access granted or a policy created later is noticed after up to one minute. The proof that a user entry holds no `pwdPolicySubentry` is one request per call and is not kept. For many users call `PasswordExpiriesFor` instead of this function in a loop.
+
+#### `PasswordExpiriesFor`
+```go
+func (l *LDAP) PasswordExpiriesFor(ctx context.Context, users []User) ([]PasswordExpiry, error)
+```
+Reports when the passwords of many users expire, in the order of `users`, with the results of `PasswordExpiryFor`. On OpenLDAP one paged search proves for all users below `Config.BaseDN` which entries hold no `pwdPolicySubentry`, and each policy is read once; a user outside `Config.BaseDN` needs a request of its own. A user whose expiry cannot be decided has `PasswordExpiryUnknown` with a `Reason` and is no error.
+
+An error comes with a nil slice. That includes a search the server refuses, for example because of a size limit: the call does not fall back to a request per user. The caller can do that with `PasswordExpiryFor`.
 
 #### `UsersWithExpiringPasswords`
 ```go

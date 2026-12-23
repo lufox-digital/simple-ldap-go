@@ -127,70 +127,6 @@ func TestPasswordExpiryFor_PolicyNameEdges(t *testing.T) {
 	assert.Equal(t, PasswordExpiryNoPolicy, got.Reason)
 }
 
-// TestPasswordExpiryFor_PolicyNameList: the list of all users gives the same
-// answers as the probes for one user, a user it does not hold is asked about
-// alone, a directory that refuses the list still answers, and the answers are
-// asked for again after policyRecheckAfter.
-func TestPasswordExpiryFor_PolicyNameList(t *testing.T) {
-	t.Parallel()
-
-	const outsideDN = "uid=outside,dc=other"
-	dir := expiryDirectory{policies: map[string][]fakeAttr{defaultPolicyDN: maxAgeAttr("0")},
-		answers: map[string]fakeResult{outsideDN: {entries: []fakeEntry{{dn: outsideDN}}}}}
-	for i := range 20 {
-		dn := fmt.Sprintf("uid=u%02d,ou=people,dc=example,dc=com", i)
-		dir.users = append(dir.users, dn)
-		if i%2 == 0 {
-			dir.hidden = append(dir.hidden, dn)
-		}
-	}
-	refusing := dir
-	refusing.answers = map[string]fakeResult{"dc=example,dc=com": {resultCode: ldap.LDAPResultSizeLimitExceeded}}
-
-	for name, d := range map[string]expiryDirectory{"listed": dir, "list refused": refusing} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			client, server := d.client(t)
-			check := func() {
-				for _, dn := range d.users {
-					got, err := client.PasswordExpiryFor(context.Background(), changedUser(strings.ToUpper(dn)))
-					require.NoError(t, err)
-					want := PasswordNeverExpires
-					if slices.Contains(d.hidden, dn) {
-						want = PasswordExpiryUnknown
-					}
-					assert.Equal(t, want, got.Status, dn)
-				}
-			}
-			check()
-			before := len(server.recorded())
-			// One policy read, then a probe per user until the list, which is
-			// requested once; without it every user needs a probe.
-			want := map[string]int{"listed": 1 + policyNameProbeLimit + 2, "list refused": 1 + len(d.users) + 1}[name]
-			assert.Equal(t, want, before)
-			check()
-			assert.Len(t, server.recorded(), before, "the answers are remembered")
-
-			start := time.Now()
-			client.policies.mu.Lock()
-			client.policies.now = func() time.Time { return start.Add(policyRecheckAfter) }
-			client.policies.mu.Unlock()
-			check()
-			assert.Greater(t, len(server.recorded()), before, "and asked for again later")
-		})
-	}
-
-	client, _ := dir.client(t)
-	for _, dn := range append(slices.Clone(dir.users), outsideDN) {
-		got, err := client.PasswordExpiryFor(context.Background(), changedUser(dn))
-		require.NoError(t, err)
-		if dn == outsideDN {
-			assert.Equal(t, PasswordNeverExpires, got.Status, "the list does not hold the user")
-		}
-	}
-}
-
 // TestUsersWithExpiringPasswords_HiddenPolicyName: a user whose
 // pwdPolicySubentry is hidden is named in the error, and the scan proves all
 // users with one search.
@@ -246,8 +182,8 @@ func TestUsersWithExpiringPasswords_MissingPolicy(t *testing.T) {
 }
 
 // TestPasswordExpiryFor_LoopNeedsFewConnections: calls for many users reuse
-// the answers about policies and policy names, also negative ones; without a
-// pool every request that is not saved dials and binds.
+// the answers about a policy, also negative ones; without a pool every request
+// that is not saved dials and binds.
 func TestPasswordExpiryFor_LoopNeedsFewConnections(t *testing.T) {
 	t.Parallel()
 
@@ -265,20 +201,15 @@ func TestPasswordExpiryFor_LoopNeedsFewConnections(t *testing.T) {
 
 	for name, tt := range map[string]struct {
 		policyDN string
-		hidden   []string
 		want     string
 		max      int
 	}{
-		"unreadable policy":   {policyDN: refusedDN, want: "unknown", max: 1},
-		"missing policy":      {policyDN: missingDN, want: "never-expires", max: 1},
-		"no policy name":      {want: "expires", max: 10},
-		"hidden policy names": {hidden: dir.users, want: "unknown", max: 10},
+		"unreadable policy": {policyDN: refusedDN, want: "unknown", max: 1},
+		"missing policy":    {policyDN: missingDN, want: "never-expires", max: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			dir := dir
-			dir.hidden = tt.hidden
 			client, server := dir.client(t)
 			before := server.connections()
 			for _, dn := range dir.users {
@@ -290,6 +221,157 @@ func TestPasswordExpiryFor_LoopNeedsFewConnections(t *testing.T) {
 			}
 			assert.LessOrEqual(t, server.connections()-before, tt.max)
 		})
+	}
+}
+
+// TestUsersWithExpiringPasswords_SimilarDNs: an escaped comma in a value does
+// not make two users one, so the proof for one never answers for the other.
+func TestUsersWithExpiringPasswords_SimilarDNs(t *testing.T) {
+	t.Parallel()
+
+	const plain, escaped = "uid=mix00000,ou=people,dc=example,dc=com", "uid=mix00000\\,ou\\3Dpeople,dc=example,dc=com"
+	dir := expiryDirectory{
+		users:    []string{plain, escaped},
+		hidden:   []string{plain},
+		policies: map[string][]fakeAttr{defaultPolicyDN: maxAgeAttr("0")},
+	}
+	client, _ := dir.client(t)
+
+	_, err := client.UsersWithExpiringPasswords(context.Background(), time.Hour)
+	var unresolved *UnresolvedExpiryError
+	require.True(t, errors.As(err, &unresolved), "got %v", err)
+	require.Len(t, unresolved.Users, 1)
+	assert.Equal(t, plain, unresolved.Users[0].User.DN())
+}
+
+// TestPasswordExpiryFor_AsksForOneUser: a call reads the one user it is asked
+// about, however many calls came before it.
+func TestPasswordExpiryFor_AsksForOneUser(t *testing.T) {
+	t.Parallel()
+
+	dir := expiryDirectory{policies: map[string][]fakeAttr{defaultPolicyDN: maxAgeAttr("3600")}}
+	for i := range 20 {
+		dir.users = append(dir.users, fmt.Sprintf("uid=u%02d,ou=people,dc=example,dc=com", i))
+	}
+	client, server := dir.client(t)
+	for _, dn := range dir.users {
+		_, err := client.PasswordExpiryFor(context.Background(), changedUser(dn))
+		require.NoError(t, err)
+	}
+	for _, s := range server.recorded() {
+		assert.Equal(t, int64(ldap.ScopeBaseObject), s.scope, "search of %s", s.base)
+	}
+	assert.Len(t, server.recorded(), len(dir.users)+1, "one request per user and one for the policy")
+}
+
+// TestPasswordExpiriesFor: the results are in the order of the users, and one
+// search answers for all users without a visible policy name.
+func TestPasswordExpiriesFor(t *testing.T) {
+	t.Parallel()
+
+	const refusedDN, outsideDN = "cn=refused,dc=example,dc=com", "uid=outside,dc=other"
+	dir := expiryDirectory{
+		policies: map[string][]fakeAttr{defaultPolicyDN: maxAgeAttr("0")},
+		answers: map[string]fakeResult{
+			refusedDN: {resultCode: ldap.LDAPResultInsufficientAccessRights},
+			outsideDN: {entries: []fakeEntry{{dn: outsideDN}}},
+		},
+	}
+	var users []User
+	var want []PasswordExpiry
+	add := func(user *User, expiry PasswordExpiry) {
+		users, want = append(users, *user), append(want, expiry)
+	}
+	unknown := func(reason PasswordExpiryUnknownReason) PasswordExpiry {
+		return PasswordExpiry{Status: PasswordExpiryUnknown, Reason: reason}
+	}
+	never := PasswordExpiry{Status: PasswordNeverExpires}
+	for i := range 60 {
+		dn := fmt.Sprintf("uid=u%02d,ou=people,dc=example,dc=com", i)
+		dir.users = append(dir.users, dn)
+		if i%3 == 0 {
+			dir.hidden = append(dir.hidden, dn)
+			add(changedUser(dn), unknown(PasswordExpiryPolicySubentryNotReadable))
+			continue
+		}
+		add(changedUser(dn), never)
+	}
+	refused := changedUser(dir.users[0])
+	refused.PasswordPolicyDN = refusedDN
+	add(refused, unknown(PasswordExpiryPolicyNotReadable))
+	add(&User{}, unknown(PasswordExpiryNotReported))
+	add(changedUser(""), unknown(PasswordExpiryPolicySubentryNotReadable))
+	add(changedUser("no dn"), unknown(PasswordExpiryPolicySubentryNotReadable))
+	add(changedUser(outsideDN), never) // the search does not look there
+	client, server := dir.client(t)
+
+	got, err := client.PasswordExpiriesFor(context.Background(), users)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+	assert.Len(t, server.recorded(), 5, "the search, two policies and the two users it does not cover")
+
+	got, err = client.PasswordExpiriesFor(context.Background(), nil)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+	assert.Len(t, server.recorded(), 5, "no user, no request")
+}
+
+// TestPasswordExpiriesFor_Errors: a refused search and an ended context are
+// errors without results.
+func TestPasswordExpiriesFor_Errors(t *testing.T) {
+	t.Parallel()
+
+	refusing := expiryDirectory{
+		policies: map[string][]fakeAttr{defaultPolicyDN: maxAgeAttr("0")},
+		answers:  map[string]fakeResult{"dc=example,dc=com": {resultCode: ldap.LDAPResultSizeLimitExceeded}},
+	}
+	client, server := refusing.client(t)
+	users := []User{*changedUser(governedUserDN), *changedUser("uid=ben,ou=people,dc=example,dc=com")}
+	got, err := client.PasswordExpiriesFor(context.Background(), users)
+	require.True(t, ldap.IsErrorWithCode(err, ldap.LDAPResultSizeLimitExceeded), "got %v", err)
+	assert.Nil(t, got)
+	assert.Len(t, server.recorded(), 1, "no request per user")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got, err = client.PasswordExpiriesFor(ctx, users)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, ErrContextCancelled)
+	assert.Nil(t, got)
+}
+
+// TestPasswordExpiriesFor_ActiveDirectory: the entries alone decide.
+func TestPasswordExpiriesFor_ActiveDirectory(t *testing.T) {
+	t.Parallel()
+
+	client := &LDAP{config: &Config{IsActiveDirectory: true}}
+	got, err := client.PasswordExpiriesFor(context.Background(), []User{{PasswordExpiresAt: -1}, {MustChangePassword: true}})
+	require.NoError(t, err)
+	assert.Equal(t, []PasswordExpiry{{Status: PasswordNeverExpires}, {Status: PasswordMustChange}}, got)
+}
+
+func TestEntryKey(t *testing.T) {
+	t.Parallel()
+
+	key := func(dn string) string {
+		parsed, err := ldap.ParseDN(dn)
+		require.NoError(t, err, dn)
+		return entryKey(parsed)
+	}
+	for _, same := range [][2]string{
+		{"UID=anna, OU=people,dc=example", "uid=anna,ou=people,dc=example"},
+		{`uid=a\,b,dc=example`, `uid=a\2Cb,dc=example`},
+	} {
+		assert.Equal(t, key(same[0]), key(same[1]), "%q", same)
+	}
+	for _, different := range [][2]string{
+		{`uid=mix00000,ou=people,dc=example`, `uid=mix00000\,ou\3Dpeople,dc=example`},
+		{`uid=a+cn=b,dc=example`, `uid=a\+cn\3Db,dc=example`},
+		{`uid=a+cn=b,dc=example`, `uid=a,cn=b,dc=example`},
+		{`uid=a\\,dc=b`, `uid=a\\\,dc\3Db`},
+		{"uid=anna,dc=example", "uid=Anna,dc=example"},
+	} {
+		assert.NotEqual(t, key(different[0]), key(different[1]), "%q", different)
 	}
 }
 

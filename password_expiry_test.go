@@ -277,13 +277,6 @@ func TestPolicyCache_NilReceiverIsSafe(t *testing.T) {
 	if err := c.failure("cn=whatever"); err != nil {
 		t.Errorf("a nil cache must not report a failure, got %v", err)
 	}
-	c.putNames(map[string]bool{"uid=whoever": true})
-	if _, known := c.nameAbsent("uid=whoever"); known {
-		t.Error("a nil cache must not know a user")
-	}
-	if c.listNames() {
-		t.Error("a nil cache keeps no list, so none is to be read")
-	}
 }
 
 func TestSortExpiringUsers(t *testing.T) {

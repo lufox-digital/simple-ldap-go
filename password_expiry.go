@@ -182,7 +182,6 @@ type policyCache struct {
 	mu     sync.Mutex
 	maxAge map[string]time.Duration
 	failed map[string]policyFailure
-	names  policyNames
 }
 
 // policyFailure is the error of a policy read, kept until the given time.
@@ -208,9 +207,9 @@ func newPolicyCache() *policyCache {
 // provably holds none. Without either, the result is PasswordExpiryUnknown
 // rather than a guess. A pwdPolicySubentry that is not visible and not
 // provably absent gives the reason PasswordExpiryPolicySubentryNotReadable.
-// That proof needs a request for a user without a visible pwdPolicySubentry;
-// after a few users within a minute the client lists the answers for all
-// users below Config.BaseDN with two paged searches instead.
+// That proof is one request for a user without a visible pwdPolicySubentry, on
+// every call: for many users call PasswordExpiriesFor, which proves it for all
+// of them with one search, instead of this function in a loop.
 //
 // A pwdMaxAge of 0 and a provably absent one give PasswordNeverExpires.
 // Absent is proven by a base search with the filter (!(pwdMaxAge=*)), which
@@ -226,8 +225,8 @@ func newPolicyCache() *policyCache {
 // ErrPasswordPolicyNotFound.
 //
 // A pwdMaxAge that can be read is kept for the life of the client. An
-// unreadable or missing policy and the answers about pwdPolicySubentry are
-// kept for one minute, so access granted later is seen after that.
+// unreadable or missing policy is kept for one minute, so access granted or a
+// policy created later is noticed after up to one minute.
 //
 // The policy read ends when ctx ends, and the error then matches the standard
 // context error and ErrContextDeadlineExceeded or ErrContextCancelled.
@@ -534,10 +533,11 @@ func (c *policyCache) putFailure(dn string, err error) {
 // Expiry.Expired if that is not wanted.
 //
 // Enabled users whose password policy, or whose pwdPolicySubentry, the bound
-// account may not read are not in the list, since a warning for them could be wrong. They are reported
-// instead: the error is then an *UnresolvedExpiryError that names them and
-// matches ErrPasswordPolicyNotReadable, and the returned list is complete for
-// all other users. The list is nil with every other error.
+// account may not read are not in the list, since a warning for them could be
+// wrong. They are reported instead: the error is then an
+// *UnresolvedExpiryError that names them and matches
+// ErrPasswordPolicyNotReadable, and the returned list is complete for all
+// other users. The list is nil with every other error.
 func (l *LDAP) UsersWithExpiringPasswords(ctx context.Context, within time.Duration) ([]ExpiringUser, error) {
 	users, err := l.FindUsersContext(ctx)
 	if err != nil {
@@ -546,25 +546,7 @@ func (l *LDAP) UsersWithExpiringPasswords(ctx context.Context, within time.Durat
 
 	deadline := time.Now().UTC().Add(within)
 
-	// One search answers for all users which of them name no policy.
-	var unnamed map[string]bool
-	namesNoPolicy := func(ctx context.Context, u *User) (_ bool, err error) {
-		if unnamed == nil {
-			if unnamed, err = l.unnamedUsers(ctx); err != nil {
-				return false, err
-			}
-		}
-
-		return unnamed[normalizeDNKey(u.DN())], nil
-	}
-
-	return collectExpiring(users, deadline, func(u *User) (PasswordExpiry, error) {
-		if l.config.IsActiveDirectory {
-			return activeDirectoryExpiry(u), nil
-		}
-
-		return l.expiryUnderPolicy(ctx, u, namesNoPolicy)
-	})
+	return collectExpiring(users, deadline, l.expiryResolver(ctx))
 }
 
 // collectExpiring is the loop half of UsersWithExpiringPasswords, split from

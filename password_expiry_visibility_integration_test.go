@@ -185,17 +185,15 @@ func TestIntegrationPasswordExpiry_HiddenPolicyName(t *testing.T) {
 			require.True(t, errors.As(err, &unresolved))
 			assert.Equal(t, data.ValidUserDN, unresolved.Users[0].User.DN())
 
-			// The list for a loop over many users gives the same answers.
-			require.NoError(t, reader.withExpirySearch(t.Context(), func(conn *ldap.Conn, search searchFunc) error {
-				listed, err := reader.listPolicyNames(t.Context(), conn, search)
+			users, err := reader.FindUsersContext(t.Context())
+			require.NoError(t, err)
+			expiries, err := reader.PasswordExpiriesFor(t.Context(), users)
+			require.NoError(t, err)
+			for i := range users {
+				single, err := reader.PasswordExpiryFor(t.Context(), &users[i])
 				require.NoError(t, err)
-				for dn, want := range map[string]bool{data.ValidUserDN: false, otherDN: level == "search"} {
-					absent, known := listed[normalizeDNKey(dn)]
-					assert.True(t, known, dn)
-					assert.Equal(t, want, absent, dn)
-				}
-				return nil
-			}))
+				assert.Equal(t, single, expiries[i], users[i].DN())
+			}
 		})
 	}
 }

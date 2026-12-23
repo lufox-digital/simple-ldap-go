@@ -2,87 +2,69 @@ package ldap
 
 import (
 	"context"
-	"log/slog"
-	"time"
+	"fmt"
+	"strings"
 
 	"github.com/go-ldap/ldap/v3"
 )
 
-// policyNameProbeLimit is the number of users per policyRecheckAfter that
-// PasswordExpiryFor asks the directory about one by one. For the next one it
-// lists the answers for all users at once, so that a loop over many users
-// does not need a request, or without a pool a connection, for each.
-const policyNameProbeLimit = 8
+// unnamedUsersFilter matches a user entry only when the bound account may
+// search pwdPolicySubentry and the entry holds none.
+const unnamedUsersFilter = "(&(|(objectClass=user)(objectClass=inetOrgPerson)(objectClass=person))(!(" + ppolicySubentry + "=*)))"
 
-const (
-	userEntriesFilter = "(|(objectClass=user)(objectClass=inetOrgPerson)(objectClass=person))"
+// PasswordExpiriesFor is PasswordExpiryFor for many users: it returns their
+// expiries in the order of users. Use it instead of a loop over
+// PasswordExpiryFor, which on OpenLDAP sends a request for every user without
+// a visible pwdPolicySubentry. This call proves that for all users below
+// Config.BaseDN with one paged search, and reads each policy once; a user
+// outside Config.BaseDN still needs a request of its own.
+//
+// A user whose expiry cannot be decided has PasswordExpiryUnknown with a
+// Reason and is no error. An error comes with a nil slice. That includes a
+// search the server refuses, for example because the directory holds more
+// users than its size limit allows: the call does not fall back to a request
+// per user, which the caller can do with PasswordExpiryFor.
+//
+// On Active Directory the entries alone decide, and no request is sent.
+func (l *LDAP) PasswordExpiriesFor(ctx context.Context, users []User) ([]PasswordExpiry, error) {
+	resolve := l.expiryResolver(ctx)
+	expiries := make([]PasswordExpiry, len(users))
+	for i := range users {
+		expiry, err := resolve(&users[i])
+		if err != nil {
+			return nil, err
+		}
+		expiries[i] = expiry
+	}
 
-	// unnamedUsersFilter matches a user entry only when the bound account may
-	// search pwdPolicySubentry and the entry holds none.
-	unnamedUsersFilter = "(&" + userEntriesFilter + "(!(" + ppolicySubentry + "=*)))"
-)
-
-// policyNames remembers for policyRecheckAfter whether a user entry provably
-// holds no pwdPolicySubentry, by normalizeDNKey of its DN.
-type policyNames struct {
-	until  time.Time
-	absent map[string]bool
-	probes int  // users asked about one by one
-	listed bool // the answers for all users were requested
+	return expiries, nil
 }
 
-// currentNames returns the answers of the running period, and starts a new
-// one when it has ended. The caller holds c.mu.
-func (c *policyCache) currentNames() *policyNames {
-	if now := c.now(); !now.Before(c.names.until) {
-		c.names = policyNames{until: now.Add(policyRecheckAfter), absent: make(map[string]bool)}
+// expiryResolver returns PasswordExpiryFor for use on many users: the first
+// user without a visible pwdPolicySubentry makes it search once for all users
+// that provably hold none. It is not safe for concurrent use.
+func (l *LDAP) expiryResolver(ctx context.Context) func(*User) (PasswordExpiry, error) {
+	var unnamed map[string]bool
+	namesNoPolicy := func(ctx context.Context, user *User) (_ bool, err error) {
+		key, ok := l.keyBelowBaseDN(user.DN())
+		if !ok {
+			return l.namesNoPolicy(ctx, user)
+		}
+		if unnamed == nil {
+			if unnamed, err = l.unnamedUsers(ctx); err != nil {
+				return false, err
+			}
+		}
+
+		return unnamed[key], nil
 	}
 
-	return &c.names
-}
+	return func(user *User) (PasswordExpiry, error) {
+		if l.config.IsActiveDirectory {
+			return activeDirectoryExpiry(user), nil
+		}
 
-// nameAbsent returns the remembered answer for the user key.
-func (c *policyCache) nameAbsent(key string) (absent, known bool) {
-	if c == nil {
-		return false, false
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	absent, known = c.currentNames().absent[key]
-
-	return absent, known
-}
-
-// listNames reports whether the caller is to list the answers for all users:
-// once per period, after policyNameProbeLimit users were asked about.
-func (c *policyCache) listNames() bool {
-	if c == nil {
-		return false
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	names := c.currentNames()
-	if names.listed || names.probes < policyNameProbeLimit {
-		names.probes++
-		return false
-	}
-	names.listed = true
-
-	return true
-}
-
-func (c *policyCache) putNames(absent map[string]bool) {
-	if c == nil {
-		return
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	names := c.currentNames()
-	for key, value := range absent {
-		names.absent[key] = value
+		return l.expiryUnderPolicy(ctx, user, namesNoPolicy)
 	}
 }
 
@@ -90,49 +72,22 @@ func (c *policyCache) putNames(absent map[string]bool) {
 // pwdPolicySubentry. An attribute that an access rule hides is missing from
 // the entry like one that is not set, so only the filter
 // (!(pwdPolicySubentry=*)) tells them apart.
-func (l *LDAP) namesNoPolicy(ctx context.Context, user *User) (bool, error) {
+func (l *LDAP) namesNoPolicy(ctx context.Context, user *User) (absent bool, err error) {
 	dn := user.DN()
 	if dn == "" {
 		return false, nil // an empty base DN would read the root DSE
 	}
-	key := normalizeDNKey(dn)
-	if absent, known := l.policies.nameAbsent(key); known {
-		return absent, nil
-	}
-
-	answers := make(map[string]bool)
-	err := l.withExpirySearch(ctx, func(conn *ldap.Conn, search searchFunc) error {
-		if l.policies.listNames() {
-			listed, err := l.listPolicyNames(ctx, conn, search)
-			switch {
-			case err == nil:
-				answers = listed
-			case ctx.Err() != nil:
-				return err
-			default:
-				// Such as a size limit: the one user is asked about below.
-				l.logger.Debug("password_policy_names_not_listed", slog.String("error", err.Error()))
-			}
-			if _, ok := answers[key]; ok {
-				return nil
-			}
-		}
-
+	err = l.withExpirySearch(ctx, func(_ *ldap.Conn, search searchFunc) (err error) {
 		probe := &attributeProbe{search: search, server: l.config.Server}
-		absent, err := probe.matchesAbsent(dn, ppolicySubentry)
-		if err != nil && !readRefused(err) {
-			return err
+		absent, err = probe.matchesAbsent(dn, ppolicySubentry)
+		if readRefused(err) {
+			return nil
 		}
-		answers[key] = absent
 
-		return nil
+		return err
 	})
-	if err != nil {
-		return false, err
-	}
-	l.policies.putNames(answers)
 
-	return answers[key], nil
+	return absent, err
 }
 
 // readRefused reports whether err, wrapped by WrapLDAPError, is an answer with
@@ -142,53 +97,70 @@ func readRefused(err error) bool {
 	return code == ldap.LDAPResultNoSuchObject || code == ldap.LDAPResultInsufficientAccessRights
 }
 
-// listPolicyNames answers namesNoPolicy for every user entry below the base
-// DN with two paged searches.
-func (l *LDAP) listPolicyNames(ctx context.Context, conn *ldap.Conn, search searchFunc) (map[string]bool, error) {
-	users, err := l.userKeys(ctx, conn, search, userEntriesFilter)
-	if err != nil {
-		return nil, err
-	}
-	unnamed, err := l.userKeys(ctx, conn, search, unnamedUsersFilter)
-	if err != nil {
-		return nil, err
-	}
-	for key := range users {
-		users[key] = unnamed[key]
-	}
+// unnamedUsers returns the entryKey of the users below the base DN whose
+// entries provably hold no pwdPolicySubentry, read with one paged search.
+func (l *LDAP) unnamedUsers(ctx context.Context) (map[string]bool, error) {
+	unnamed := make(map[string]bool)
+	err := l.withExpirySearch(ctx, func(conn *ldap.Conn, search searchFunc) error {
+		res, err := l.searchPagedWithRanges(ctx, "PasswordExpiriesFor", conn, search, &ldap.SearchRequest{
+			BaseDN:       l.config.BaseDN,
+			Scope:        ldap.ScopeWholeSubtree,
+			DerefAliases: ldap.NeverDerefAliases,
+			Filter:       unnamedUsersFilter,
+			Attributes:   []string{"1.1"},
+		})
+		if err != nil {
+			return fmt.Errorf("search for users without pwdPolicySubentry: %w", err)
+		}
+		for _, entry := range res.Entries {
+			if dn, err := ldap.ParseDN(entry.DN); err == nil {
+				unnamed[entryKey(dn)] = true
+			}
+		}
 
-	return users, nil
-}
-
-// unnamedUsers returns the users below the base DN whose entries provably hold
-// no pwdPolicySubentry, read with one paged search.
-func (l *LDAP) unnamedUsers(ctx context.Context) (unnamed map[string]bool, err error) {
-	err = l.withExpirySearch(ctx, func(conn *ldap.Conn, search searchFunc) (err error) {
-		unnamed, err = l.userKeys(ctx, conn, search, unnamedUsersFilter)
-
-		return err
-	})
-
-	return unnamed, err
-}
-
-// userKeys returns the set of normalizeDNKey of the entries below the base DN
-// that match filter.
-func (l *LDAP) userKeys(ctx context.Context, conn *ldap.Conn, search searchFunc, filter string) (map[string]bool, error) {
-	res, err := l.searchPagedWithRanges(ctx, "PasswordExpiryFor", conn, search, &ldap.SearchRequest{
-		BaseDN:       l.config.BaseDN,
-		Scope:        ldap.ScopeWholeSubtree,
-		DerefAliases: ldap.NeverDerefAliases,
-		Filter:       filter,
-		Attributes:   []string{"1.1"},
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	keys := make(map[string]bool, len(res.Entries))
-	for _, entry := range res.Entries {
-		keys[normalizeDNKey(entry.DN)] = true
+
+	return unnamed, nil
+}
+
+// keyBelowBaseDN returns the entryKey of dn. ok is false when dn is not at or
+// below Config.BaseDN, where the search of unnamedUsers does not look, or when
+// one of the two cannot be parsed.
+func (l *LDAP) keyBelowBaseDN(dn string) (key string, ok bool) {
+	base, err := ldap.ParseDN(l.config.BaseDN)
+	if err != nil {
+		return "", false
+	}
+	parsed, err := ldap.ParseDN(dn)
+	if err != nil || !base.AncestorOfFold(parsed) && !base.EqualFold(parsed) {
+		return "", false
 	}
 
-	return keys, nil
+	return entryKey(parsed), true
+}
+
+// entryKey returns a string that is the same for two spellings of one DN,
+// such as "a\,b" and "a\2Cb", and differs for any two DNs with different values.
+// Values are escaped, so a separator inside a value cannot pass for one
+// between two parts, and keep their case, since some attributes match by
+// case; the server returns an entry's DN in the same case every time.
+func entryKey(dn *ldap.DN) string {
+	var b strings.Builder
+	for _, rdn := range dn.RDNs {
+		for i, attr := range rdn.Attributes {
+			if i > 0 {
+				b.WriteByte('+')
+			}
+			b.WriteString(strings.ToLower(attr.Type))
+			b.WriteByte('=')
+			b.WriteString(ldap.EscapeDN(attr.Value))
+		}
+		b.WriteByte(',')
+	}
+
+	return b.String()
 }
