@@ -548,6 +548,22 @@ func (l *LDAP) cacheEnabled() bool {
 	return (l.config.EnableCache || l.config.EnableOptimizations) && l.cache != nil
 }
 
+// dropCached removes the cached objects with the given DNs after a write that
+// was sent. It does not depend on the outcome of the write: without an answer
+// the server may have applied it, and the object is read again at the cost of
+// one search.
+func (l *LDAP) dropCached(operation string, dns ...string) {
+	if !l.cacheEnabled() {
+		return
+	}
+	for _, dn := range dns {
+		l.logger.Debug("cache_invalidated_on_write",
+			slog.String("operation", operation),
+			slog.String("dn", dn),
+			slog.Int("keys_deleted", l.cache.InvalidateByPrimaryKey(dn)))
+	}
+}
+
 // Close closes the LDAP client and cleans up resources.
 // This method properly closes connection pools, caches, and other resources.
 //

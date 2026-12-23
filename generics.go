@@ -288,7 +288,9 @@ func Modify[T LDAPObject](ctx context.Context, l *LDAP, obj T, changes map[strin
 	}
 	defer func() { _ = l.releaseConnectionContext(ctx, conn) }()
 
-	if err := modifyWithContext(ctx, conn, modReq); err != nil {
+	err = modifyWithContext(ctx, conn, modReq)
+	l.dropCached("Modify", modReq.DN)
+	if err != nil {
 		return fmt.Errorf("modify operation failed: %w", WrapLDAPError("Modify", l.config.Server, err))
 	}
 
@@ -337,7 +339,9 @@ func DeleteByDN(ctx context.Context, l *LDAP, dn string) error {
 	}
 	defer func() { _ = l.releaseConnectionContext(ctx, conn) }()
 
-	if err := deleteWithContext(ctx, conn, delReq); err != nil {
+	err = deleteWithContext(ctx, conn, delReq)
+	l.dropCached("Delete", dn)
+	if err != nil {
 		return fmt.Errorf("delete operation failed: %w", WrapLDAPError("Del", l.config.Server, err))
 	}
 

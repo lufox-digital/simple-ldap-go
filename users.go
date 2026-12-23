@@ -1031,6 +1031,7 @@ func (l *LDAP) AddUserToGroupContext(ctx context.Context, dn, groupDN string) er
 	req.Add("member", []string{dn})
 
 	err = modifyWithContext(ctx, c, req)
+	l.dropCached("AddUserToGroup", dn, groupDN)
 	if err != nil {
 		l.logger.Error("user_group_add_failed",
 			slog.String("operation", "AddUserToGroup"),
@@ -1110,6 +1111,7 @@ func (l *LDAP) RemoveUserFromGroupContext(ctx context.Context, dn, groupDN strin
 	req.Delete("member", []string{dn})
 
 	err = modifyWithContext(ctx, c, req)
+	l.dropCached("RemoveUserFromGroup", dn, groupDN)
 	if err != nil {
 		l.logger.Error("user_group_remove_failed",
 			slog.String("operation", "RemoveUserFromGroup"),
@@ -1439,6 +1441,7 @@ func (l *LDAP) ModifyUserContext(ctx context.Context, dn string, attributes map[
 
 	// Execute modification
 	err = modifyWithContext(ctx, c, modReq)
+	l.dropCached("ModifyUser", dn)
 	if err != nil {
 		l.logger.Error("user_modify_failed",
 			slog.String("operation", "ModifyUser"),
@@ -1453,14 +1456,6 @@ func (l *LDAP) ModifyUserContext(ctx context.Context, dn string, attributes map[
 		slog.String("dn", dn),
 		slog.Int("attributes", len(attributes)),
 		slog.Duration("duration", time.Since(start)))
-
-	// Clear cache for modified user using DN as primary key
-	if l.cacheEnabled() {
-		deleted := l.cache.InvalidateByPrimaryKey(dn)
-		l.logger.Debug("user_cache_invalidated_on_modify",
-			slog.String("dn", dn),
-			slog.Int("keys_deleted", deleted))
-	}
 
 	return nil
 }
@@ -1507,9 +1502,6 @@ func (l *LDAP) DeleteUserContext(ctx context.Context, dn string) (err error) {
 		slog.String("operation", "DeleteUser"),
 		slog.String("dn", dn))
 
-	// With the new cache tracking system, we don't need to fetch the user
-	// We can invalidate all related cache entries directly using the DN as primary key
-
 	c, err := l.GetConnectionContext(ctx)
 	if err != nil {
 		return err
@@ -1533,6 +1525,7 @@ func (l *LDAP) DeleteUserContext(ctx context.Context, dn string) (err error) {
 	}
 
 	err = deleteWithContext(ctx, c, &ldap.DelRequest{DN: dn})
+	l.dropCached("DeleteUser", dn)
 	if err != nil {
 		l.logger.Error("user_delete_failed",
 			slog.String("operation", "DeleteUser"),
@@ -1546,14 +1539,6 @@ func (l *LDAP) DeleteUserContext(ctx context.Context, dn string) (err error) {
 		slog.String("operation", "DeleteUser"),
 		slog.String("dn", dn),
 		slog.Duration("duration", time.Since(start)))
-
-	// Clear all cache entries for deleted user using the DN as primary key
-	if l.cacheEnabled() {
-		deleted := l.cache.InvalidateByPrimaryKey(dn)
-		l.logger.Debug("user_cache_invalidated_on_delete",
-			slog.String("dn", dn),
-			slog.Int("keys_deleted", deleted))
-	}
 
 	return nil
 }
@@ -1744,7 +1729,7 @@ func (l *LDAP) BulkModifyUsersContext(ctx context.Context, modifications []UserM
 }
 
 // bulkModifyUser is the work function of BulkModifyUsersContext: it replaces
-// the attributes of one user and drops the user's cache entries on success.
+// the attributes of one user and drops the user's cache entries.
 func bulkModifyUser(ctx context.Context, client *LDAP, data UserModification) error {
 	conn, err := client.GetConnectionContext(ctx)
 	if err != nil {
@@ -1765,15 +1750,7 @@ func bulkModifyUser(ctx context.Context, client *LDAP, data UserModification) er
 	}
 
 	err = modifyWithContext(ctx, conn, modReq)
-
-	// Clear cache for modified user using DN as primary key
-	if err == nil && client.cacheEnabled() {
-		deleted := client.cache.InvalidateByPrimaryKey(data.DN)
-		client.logger.Debug("user_cache_invalidated_on_modify",
-			slog.String("dn", data.DN),
-			slog.Int("keys_deleted", deleted))
-	}
-
+	client.dropCached("BulkModifyUsers", data.DN)
 	return err
 }
 
