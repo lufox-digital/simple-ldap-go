@@ -79,6 +79,7 @@ type fakeLDAPServer struct {
 	searches []fakeSearch
 	modify   func(fakeModify) int64
 	modifies []fakeModify
+	bind     func(dn, password string) int64
 	wg       sync.WaitGroup
 }
 
@@ -88,6 +89,14 @@ func (s *fakeLDAPServer) onModify(handle func(fakeModify) int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.modify = handle
+}
+
+// onBind makes the server answer each bind with the result code handle returns
+// for it, instead of accepting every one.
+func (s *fakeLDAPServer) onBind(handle func(dn, password string) int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.bind = handle
 }
 
 // recordedModifies returns the modify requests received so far.
@@ -164,7 +173,15 @@ func (s *fakeLDAPServer) serveConn(conn net.Conn, id int) {
 
 		switch op.Tag {
 		case ldap.ApplicationBindRequest:
-			s.write(conn, messageID, ldap.ApplicationBindResponse, nil, 0)
+			s.mu.Lock()
+			handle := s.bind
+			s.mu.Unlock()
+			code := int64(ldap.LDAPResultSuccess)
+			if handle != nil {
+				dn, _ := op.Children[1].Value.(string)
+				code = handle(dn, op.Children[2].Data.String())
+			}
+			s.write(conn, messageID, ldap.ApplicationBindResponse, nil, code)
 		case ldap.ApplicationUnbindRequest:
 			return
 		case ldap.ApplicationSearchRequest:

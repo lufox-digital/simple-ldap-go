@@ -217,17 +217,24 @@ func ExtractOperation(err error) string {
 	return enhancedErr.Op
 }
 
-// GetLDAPResultCode extracts the LDAP result code from an error.
+// GetLDAPResultCode extracts the LDAP result code from an error: the one set on
+// an LDAPError, otherwise the one of a go-ldap error that err wraps.
 // Returns 0 if no LDAP result code is available.
 func GetLDAPResultCode(err error) int {
-	enhancedErr, ok := errors.AsType[*LDAPError](err)
-	if !ok {
-		return 0
+	if enhancedErr, ok := errors.AsType[*LDAPError](err); ok && enhancedErr.Code != 0 {
+		return enhancedErr.Code
 	}
-	return enhancedErr.Code
+	if ldapErr, ok := errors.AsType[*ldap.Error](err); ok {
+		return int(ldapErr.ResultCode)
+	}
+	return 0
 }
 
-// IsAuthenticationError checks if an error is related to authentication.
+// IsAuthenticationError checks if an error is related to authentication: a
+// wrong password, an account that may not log in, or a password that the
+// directory's policy refuses. It is false for an unknown user, whose password
+// check returns ErrUserNotFound. It is true as well when the directory refuses
+// the client's own credentials.
 func IsAuthenticationError(err error) bool {
 	return errors.Is(err, ErrInvalidCredentials) ||
 		errors.Is(err, ErrAccountLocked) ||
