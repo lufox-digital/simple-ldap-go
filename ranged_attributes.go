@@ -30,6 +30,42 @@ import (
 // start where it was asked to, or one that does not move forward.
 var errAttributeRange = errors.New("invalid attribute range")
 
+// AttributeRangeError reports that SearchIter or SearchPagedIter could not
+// complete an attribute that Active Directory returned in ranges
+// ("member;range=0-1499"). It is yielded in place of the entry: that one entry
+// is missing from the results, and the iteration goes on with the next one.
+// Every other error the iterators yield is about the search itself and ends
+// the iteration. Use errors.As to tell the two apart:
+//
+//	var rangeErr *ldap.AttributeRangeError
+//	if errors.As(err, &rangeErr) {
+//	    log.Printf("%s left out: %v", rangeErr.DN, err)
+//	    continue
+//	}
+type AttributeRangeError struct {
+	// DN is the distinguished name of the missing entry, as the server
+	// returned it
+	DN string
+	// Attribute is the name of the incomplete attribute, without the range
+	// option
+	Attribute string
+	// Err is the underlying error; its message names the entry and the
+	// attribute
+	Err error
+}
+
+// Error implements the error interface with the message of the underlying
+// error, which names the entry and the attribute.
+func (e *AttributeRangeError) Error() string {
+	return e.Err.Error()
+}
+
+// Unwrap returns the underlying error, such as the *ldap.Error of a rejected
+// follow-up request.
+func (e *AttributeRangeError) Unwrap() error {
+	return e.Err
+}
+
 // attributeRange is what one entry holds for one attribute name.
 type attributeRange struct {
 	// values are the plain values followed by the values of the ranged chunk.
@@ -288,7 +324,10 @@ func (l *LDAP) completeRanges(ctx context.Context, operation string, search sear
 // range need not start at 0. A types-only search carries no values to
 // complete, and a search with a control that followUpControls does not repeat
 // is left as the server returned it.
-func (l *LDAP) completeEntryRanges(ctx context.Context, operation string, search searchFunc, req *ldap.SearchRequest, entry *ldap.Entry) error {
+//
+// The result has the concrete type so that callers reach Err without
+// errors.As; compare it with nil before storing it in an error.
+func (l *LDAP) completeEntryRanges(ctx context.Context, operation string, search searchFunc, req *ldap.SearchRequest, entry *ldap.Entry) *AttributeRangeError {
 	controls, ok := followUpControls(req.Controls)
 	if req.TypesOnly || !ok {
 		return nil
@@ -311,7 +350,7 @@ func (l *LDAP) completeEntryRanges(ctx context.Context, operation string, search
 
 	for _, name := range names {
 		if err := l.completeRanges(ctx, operation, search, entry, name, controls); err != nil {
-			return err
+			return &AttributeRangeError{DN: entry.DN, Attribute: name, Err: err}
 		}
 	}
 	return nil
