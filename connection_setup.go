@@ -103,7 +103,8 @@ func dialOptions(ctx context.Context, config *Config) []ldap.DialOpt {
 
 // warnUnverifiedCertificate logs when the client does not verify the
 // certificate of its ldaps:// server. It cannot tell for a TLS configuration in
-// a dial option of the caller, which go-ldap does not let be read back.
+// a dial option of the caller, which go-ldap does not let be read back. A
+// configuration with a verification function of its own is not reported.
 func (l *LDAP) warnUnverifiedCertificate() {
 	if !strings.HasPrefix(strings.ToLower(l.config.Server), "ldaps://") {
 		return
@@ -116,7 +117,8 @@ func (l *LDAP) warnUnverifiedCertificate() {
 		if candidate.tlsConfig == nil || !usesTLSConfig(opts, candidate.tlsConfig) {
 			continue
 		}
-		if candidate.tlsConfig.InsecureSkipVerify {
+		c := candidate.tlsConfig
+		if c.InsecureSkipVerify && c.VerifyConnection == nil && c.VerifyPeerCertificate == nil {
 			l.logger.Warn("tls_certificate_verification_disabled",
 				slog.String("server", l.config.Server),
 				slog.String("source", candidate.source),

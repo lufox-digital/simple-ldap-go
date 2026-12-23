@@ -264,6 +264,8 @@ func TestNew_WarnsAboutUnverifiedCertificates(t *testing.T) {
 		"WithTLS over the field":       {server: server, field: insecure, options: []Option{WithTLS(insecure)}, source: "WithTLS"},
 		"with a dialer":                {server: server, field: insecure, options: []Option{WithTimeout(time.Second, time.Second)}, source: "Config.TLSConfig"},
 		"no TLS configuration":         {server: server},
+		"VerifyConnection":             {server: server, field: &tls.Config{InsecureSkipVerify: true, VerifyConnection: func(tls.ConnectionState) error { return nil }}},
+		"VerifyPeerCertificate":        {server: server, options: []Option{WithTLS(&tls.Config{InsecureSkipVerify: true, VerifyPeerCertificate: func([][]byte, [][]*x509.Certificate) error { return nil }})}},
 		"verifying field":              {server: server, field: verifying},
 		"WithTLS replaces the field":   {server: server, field: insecure, options: []Option{WithTLS(verifying)}},
 		"dial option replaces field":   {server: server, field: insecure, options: []Option{WithDialOptions(ldap.DialWithTLSConfig(verifying))}},
