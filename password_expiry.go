@@ -193,7 +193,8 @@ func newPolicyCache() *policyCache {
 // applies no policy; for Config.PasswordPolicyDN it gives
 // ErrPasswordPolicyNotFound.
 //
-// The policy read ends when ctx ends. A pwdMaxAge the bound account can read
+// The policy read ends when ctx ends, and the error then matches the standard
+// context error and ErrContextDeadlineExceeded or ErrContextCancelled. A pwdMaxAge the bound account can read
 // is kept for the life of the client; an unreadable policy is read again on
 // the next call.
 func (l *LDAP) PasswordExpiryFor(ctx context.Context, user *User) (PasswordExpiry, error) {
@@ -285,9 +286,27 @@ func (l *LDAP) passwordMaxAge(ctx context.Context, policyDN string) (time.Durati
 		return cached, nil
 	}
 
+	var maxAge time.Duration
+	err := l.withExpirySearch(ctx, func(_ *ldap.Conn, search searchFunc) (err error) {
+		maxAge, err = readPwdMaxAge(search, l.config.Server, policyDN)
+
+		return err
+	})
+	if err != nil {
+		return 0, fmt.Errorf("read password policy %q: %w", policyDN, err)
+	}
+	l.policies.put(policyDN, maxAge)
+
+	return maxAge, nil
+}
+
+// withExpirySearch runs read with a connection and a search on it that ends
+// when ctx ends, and gives the connection back. The error of an ended context
+// matches both the standard error and the library's own.
+func (l *LDAP) withExpirySearch(ctx context.Context, read func(conn *ldap.Conn, search searchFunc) error) error {
 	conn, err := l.GetConnectionContext(ctx)
 	if err != nil {
-		return 0, err
+		return matchBothContextErrors(err)
 	}
 	defer func() {
 		if ctx.Err() != nil {
@@ -297,17 +316,29 @@ func (l *LDAP) passwordMaxAge(ctx context.Context, policyDN string) (time.Durati
 			// dropped (see unlockPpolicy).
 			_ = conn.Close()
 		}
-		l.logConnectionReleaseError("passwordMaxAge", l.ReleaseConnection(conn))
+		l.logConnectionReleaseError("PasswordExpiryFor", l.ReleaseConnection(conn))
 	}()
-	search := boundedSearch(ctx, conn)
 
-	maxAge, err := readPwdMaxAge(search, l.config.Server, policyDN)
-	if err != nil {
-		return 0, fmt.Errorf("read password policy %q: %w", policyDN, err)
+	return matchBothContextErrors(read(conn, boundedSearch(ctx, conn)))
+}
+
+// matchBothContextErrors makes the error of an ended context match the
+// standard error and the library's own. The bounded search returns the first,
+// and WrapLDAPError keeps only the second.
+func matchBothContextErrors(err error) error {
+	for _, names := range [][2]error{
+		{context.DeadlineExceeded, ErrContextDeadlineExceeded},
+		{context.Canceled, ErrContextCancelled},
+	} {
+		switch standard, own := errors.Is(err, names[0]), errors.Is(err, names[1]); {
+		case standard && !own:
+			return fmt.Errorf("%w: %w", names[1], err)
+		case own && !standard:
+			return fmt.Errorf("%w: %w", err, names[0])
+		}
 	}
-	l.policies.put(policyDN, maxAge)
 
-	return maxAge, nil
+	return err
 }
 
 // readPwdMaxAge reads pwdMaxAge of the policy entry with search. Its error
@@ -437,7 +468,7 @@ func (c *policyCache) put(dn string, d time.Duration) {
 func (l *LDAP) UsersWithExpiringPasswords(ctx context.Context, within time.Duration) ([]ExpiringUser, error) {
 	users, err := l.FindUsersContext(ctx)
 	if err != nil {
-		return nil, err
+		return nil, matchBothContextErrors(err)
 	}
 
 	deadline := time.Now().UTC().Add(within)

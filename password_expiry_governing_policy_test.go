@@ -4,6 +4,7 @@ package ldap
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -106,4 +107,46 @@ func TestUsersWithExpiringPasswords_MissingPolicy(t *testing.T) {
 	client.config.PasswordPolicyDN = goneDN
 	_, err = client.PasswordExpiryFor(context.Background(), changedUser("uid=ben,ou=people,dc=example,dc=com"))
 	require.ErrorIs(t, err, ErrPasswordPolicyNotFound, "a missing default policy is a configuration error")
+}
+
+// TestPasswordExpiryFor_ContextErrorsMatchBothNames: an ended context matches
+// the standard error and the library's own, whichever request it ends.
+func TestPasswordExpiryFor_ContextErrorsMatchBothNames(t *testing.T) {
+	t.Parallel()
+
+	for name, silent := range map[string]func(fakeSearch) bool{
+		"policy read":     func(req fakeSearch) bool { return req.base == defaultPolicyDN && req.filter == anyObject },
+		"pwdMaxAge probe": func(req fakeSearch) bool { return req.base == defaultPolicyDN && req.filter != anyObject },
+	} {
+		for _, cancelled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, cancelled=%v", name, cancelled), func(t *testing.T) {
+				t.Parallel()
+
+				dir := expiryDirectory{users: []string{governedUserDN}, policies: map[string][]fakeAttr{defaultPolicyDN: {}}}
+				ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+				defer cancel()
+				block := make(chan struct{})
+				client := newFakeOpenLDAPClient(t, newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+					if silent(req) {
+						if cancelled {
+							cancel()
+						}
+						<-block
+					}
+					return dir.handle(req)
+				}))
+				client.config.PasswordPolicyDN = defaultPolicyDN
+				t.Cleanup(func() { close(block) }) // runs before the client's cleanup
+
+				_, err := client.PasswordExpiryFor(ctx, changedUser(governedUserDN))
+				if cancelled {
+					require.ErrorIs(t, err, context.Canceled)
+					require.ErrorIs(t, err, ErrContextCancelled)
+					return
+				}
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.ErrorIs(t, err, ErrContextDeadlineExceeded)
+			})
+		}
+	}
 }
