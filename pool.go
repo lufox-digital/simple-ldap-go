@@ -219,15 +219,14 @@ func newConnectionPoolContext(ctx context.Context, config *PoolConfig, ldapConfi
 	return pool, nil
 }
 
-// Get retrieves a connection from the pool. When none is idle it opens one, or
-// at MaxConnections waits up to GetTimeout for one and then returns
-// ErrPoolExhausted.
+// Get retrieves a connection with the credentials of the pool. When none is idle
+// it opens one, or at MaxConnections waits up to GetTimeout for one and then
+// returns ErrPoolExhausted. An idle connection that GetWithCredentials bound as
+// somebody else is never handed out; at MaxConnections one is closed to make
+// room.
 func (p *ConnectionPool) Get(ctx context.Context) (*ldap.Conn, error) {
-	conn, err := p.acquire(ctx, func(conn *pooledConnection) idleVerdict {
-		if p.isConnectionHealthyContext(ctx, conn) {
-			return idleUsable
-		}
-		return idleRejected
+	conn, err := p.acquire(ctx, nil, func(conn *pooledConnection) bool {
+		return p.isConnectionHealthyContext(ctx, conn)
 	})
 	if err != nil {
 		return nil, err
@@ -242,21 +241,13 @@ func (p *ConnectionPool) Get(ctx context.Context) (*ldap.Conn, error) {
 	return conn.conn, nil
 }
 
-// idleVerdict is what a caller of acquire makes of an idle connection.
-type idleVerdict int
-
-const (
-	idleUsable   idleVerdict = iota
-	idleRejected             // close it and open another one
-	idleSkipped              // close it and look at the next idle one
-)
-
-// acquire takes an idle connection that check finds usable out of the pool. It
-// returns nil without an error when the caller has to open a connection
-// instead: next has then reserved the place for it, which openReserved
-// uses. At MaxConnections it waits, up to GetTimeout, for an idle connection or
-// a free place.
-func (p *ConnectionPool) acquire(ctx context.Context, check func(*pooledConnection) idleVerdict) (*pooledConnection, error) {
+// acquire takes an idle connection with the credentials creds, or with those of
+// the pool when creds is nil, out of the pool if usable accepts it. It returns
+// nil without an error when the caller has to open a connection instead: next
+// has then reserved the place for it, which openReserved uses. At
+// MaxConnections it waits, up to GetTimeout, for an idle connection or a free
+// place.
+func (p *ConnectionPool) acquire(ctx context.Context, creds *ConnectionCredentials, usable func(*pooledConnection) bool) (*pooledConnection, error) {
 	// An ended context would fail the check of a healthy connection.
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -266,7 +257,7 @@ func (p *ConnectionPool) acquire(ctx context.Context, check func(*pooledConnecti
 
 	preferIdle := true
 	for {
-		conn, err := p.nextOrWait(timeoutCtx, preferIdle)
+		conn, err := p.nextOrWait(timeoutCtx, creds, preferIdle)
 		if err != nil {
 			return nil, p.endedWait(ctx, err)
 		}
@@ -274,8 +265,7 @@ func (p *ConnectionPool) acquire(ctx context.Context, check func(*pooledConnecti
 			return nil, nil // a place is reserved
 		}
 
-		verdict := check(conn)
-		if verdict == idleUsable {
+		if conn.hasCredentials(creds) && usable(conn) {
 			p.checkOut(conn)
 			return conn, nil
 		}
@@ -283,15 +273,15 @@ func (p *ConnectionPool) acquire(ctx context.Context, check func(*pooledConnecti
 		atomic.AddInt32(&p.stats.IdleConnections, -1)
 		// Every idle connection to a server that is gone would cost a health
 		// check, so the next step after a failed one is a dial.
-		preferIdle = verdict != idleRejected
+		preferIdle = false
 	}
 }
 
 // nextOrWait is next for a caller that waits at MaxConnections until ctx ends.
 // It returns an idle connection, or nil when it has reserved a place.
-func (p *ConnectionPool) nextOrWait(ctx context.Context, preferIdle bool) (*pooledConnection, error) {
+func (p *ConnectionPool) nextOrWait(ctx context.Context, creds *ConnectionCredentials, preferIdle bool) (*pooledConnection, error) {
 	for {
-		conn, freed, err := p.next(preferIdle)
+		conn, freed, err := p.next(creds, preferIdle)
 		if err != nil || conn != nil || freed == nil {
 			return conn, err
 		}
@@ -301,8 +291,10 @@ func (p *ConnectionPool) nextOrWait(ctx context.Context, preferIdle bool) (*pool
 	}
 }
 
-// waitForIdle waits for an idle connection. It returns nil when a place became
-// free instead, and ctx's error when ctx ends first.
+// waitForIdle waits at MaxConnections for an idle connection, whatever its
+// credentials: acquire closes one with other credentials to make room. It
+// returns nil when a place became free instead, and ctx's error when ctx ends
+// first.
 func (p *ConnectionPool) waitForIdle(ctx context.Context, freed <-chan struct{}) (*pooledConnection, error) {
 	select {
 	case conn, ok := <-p.available:
@@ -332,13 +324,13 @@ func (p *ConnectionPool) endedWait(ctx context.Context, err error) error {
 	return ErrPoolExhausted
 }
 
-// next returns an idle connection, if preferIdle is set and there is one.
-// Otherwise it reserves a place for a connection that is about to be opened,
-// and returns nothing. At MaxConnections it returns the channel that is closed
-// when a place becomes free. All of it happens under one lock, so callers that
-// open connections at the same time stay within the maximum, and a caller waits
-// only while the pool is at it.
-func (p *ConnectionPool) next(preferIdle bool) (idle *pooledConnection, freed <-chan struct{}, err error) {
+// next returns an idle connection with the credentials creds, if preferIdle is
+// set and there is one. Otherwise it reserves a place for a connection that is
+// about to be opened, and returns nothing. At MaxConnections it returns the
+// channel that is closed when a place becomes free. All of it happens under one
+// lock, so callers that open connections at the same time stay within the
+// maximum, and a caller waits only while the pool is at it.
+func (p *ConnectionPool) next(creds *ConnectionCredentials, preferIdle bool) (idle *pooledConnection, freed <-chan struct{}, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -346,12 +338,8 @@ func (p *ConnectionPool) next(preferIdle bool) (idle *pooledConnection, freed <-
 		return nil, nil, ErrPoolClosed
 	}
 	if preferIdle {
-		select {
-		case conn := <-p.available:
-			if conn != nil {
-				return conn, nil, nil
-			}
-		default:
+		if conn := p.takeIdleLocked(creds); conn != nil {
+			return conn, nil, nil
 		}
 	}
 	if len(p.connections)+p.opening >= p.config.MaxConnections {
@@ -359,6 +347,37 @@ func (p *ConnectionPool) next(preferIdle bool) (idle *pooledConnection, freed <-
 	}
 	p.opening++
 	return nil, nil, nil
+}
+
+// takeIdleLocked takes the first idle connection with the credentials creds out
+// of p.available and leaves the others there. It returns nil without one. The
+// caller holds p.mu for writing, so nothing is added to the channel meanwhile
+// and putting a connection back does not block.
+func (p *ConnectionPool) takeIdleLocked(creds *ConnectionCredentials) *pooledConnection {
+	for range len(p.available) {
+		select {
+		case conn := <-p.available:
+			if conn == nil {
+				continue
+			}
+			if conn.hasCredentials(creds) {
+				return conn
+			}
+			p.available <- conn
+		default:
+			return nil // a waiting caller took it
+		}
+	}
+	return nil
+}
+
+// hasCredentials reports whether c was bound with creds, or with the
+// credentials of the pool when creds is nil.
+func (c *pooledConnection) hasCredentials(creds *ConnectionCredentials) bool {
+	if c.credentials == nil || creds == nil {
+		return c.credentials == nil && creds == nil
+	}
+	return *c.credentials == *creds
 }
 
 // placeFreedLocked wakes the callers that wait in acquire. The caller holds
@@ -529,11 +548,8 @@ func (p *ConnectionPool) GetWithCredentials(ctx context.Context, dn, password st
 		Password: password,
 	}
 
-	conn, err := p.acquire(ctx, func(conn *pooledConnection) idleVerdict {
-		if conn != nil && p.canReuseConnection(conn, creds) {
-			return idleUsable
-		}
-		return idleSkipped
+	conn, err := p.acquire(ctx, creds, func(conn *pooledConnection) bool {
+		return p.canReuseConnection(conn, creds)
 	})
 	if err != nil {
 		return nil, err
@@ -567,21 +583,12 @@ func (p *ConnectionPool) canReuseConnection(conn *pooledConnection, creds *Conne
 		return false
 	}
 
-	// Check credential matching
-	if conn.credentials != nil && creds != nil {
-		// Both have credentials - must match exactly
-		return conn.credentials.DN == creds.DN &&
-			conn.credentials.Password == creds.Password
-	}
-
-	// Allow reuse only if both are nil (readonly connections)
-	// This prevents mixing readonly and authenticated connections
-	return conn.credentials == nil && creds == nil
+	return conn.hasCredentials(creds)
 }
 
 // createConnectionWithCredentials creates a new LDAP connection with specific credentials
 func (p *ConnectionPool) createConnectionWithCredentials(ctx context.Context, creds *ConnectionCredentials) (*ldap.Conn, error) {
-	_, freed, err := p.next(false)
+	_, freed, err := p.next(creds, false)
 	if err != nil {
 		return nil, err
 	}
