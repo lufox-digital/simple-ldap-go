@@ -21,6 +21,9 @@ var (
 	ErrConnectionUnhealthy = errors.New("connection is unhealthy")
 )
 
+// defaultPoolConnectionTimeout is the default of PoolConfig.ConnectionTimeout.
+const defaultPoolConnectionTimeout = 30 * time.Second
+
 // PoolConfig holds configuration options for the connection pool
 type PoolConfig struct {
 	// MaxConnections is the maximum number of concurrent connections (default: 10)
@@ -31,7 +34,8 @@ type PoolConfig struct {
 	MaxIdleTime time.Duration
 	// HealthCheckInterval is how frequently to check connection health (default: 30s)
 	HealthCheckInterval time.Duration
-	// ConnectionTimeout is the timeout for establishing new connections (default: 30s)
+	// ConnectionTimeout is the timeout for establishing new connections: the
+	// dial, the TLS handshake and the bind together (default: 30s)
 	ConnectionTimeout time.Duration
 	// GetTimeout is the timeout for getting a connection from the pool (default: 10s)
 	GetTimeout time.Duration
@@ -52,7 +56,7 @@ func DefaultPoolConfig() *PoolConfig {
 		MinConnections:         2,
 		MaxIdleTime:            5 * time.Minute,
 		HealthCheckInterval:    30 * time.Second,
-		ConnectionTimeout:      30 * time.Second,
+		ConnectionTimeout:      defaultPoolConnectionTimeout,
 		GetTimeout:             10 * time.Second,
 		EnableSelfHealing:      true,
 		LeakDetectionThreshold: 5 * time.Minute,
@@ -161,7 +165,7 @@ func NewConnectionPool(config *PoolConfig, ldapConfig Config, user, password str
 		config.HealthCheckInterval = 30 * time.Second
 	}
 	if config.ConnectionTimeout <= 0 {
-		config.ConnectionTimeout = 30 * time.Second
+		config.ConnectionTimeout = defaultPoolConnectionTimeout
 	}
 	if config.GetTimeout <= 0 {
 		config.GetTimeout = 10 * time.Second
@@ -532,37 +536,13 @@ func (p *ConnectionPool) createConnectionWithCredentials(ctx context.Context, cr
 		slog.String("server", p.ldapConfig.Server),
 		slog.String("dn", creds.DN))
 
-	dialOpts := make([]ldap.DialOpt, 0)
-	if p.ldapConfig.DialOptions != nil {
-		dialOpts = p.ldapConfig.DialOptions
-	}
-
-	// Check for context cancellation before dialing
-	select {
-	case <-connCtx.Done():
-		return nil, connCtx.Err()
-	default:
-	}
-
-	conn, err := ldap.DialURL(p.ldapConfig.Server, dialOpts...)
+	conn, err := dialContext(connCtx, &p.ldapConfig)
 	if err != nil {
 		p.logger.Error("connection_dial_failed",
 			slog.String("server", p.ldapConfig.Server),
 			slog.String("error", err.Error()),
 			slog.Duration("duration", time.Since(start)))
 		return nil, err
-	}
-
-	// Check for context cancellation before binding
-	select {
-	case <-connCtx.Done():
-		if closeErr := conn.Close(); closeErr != nil {
-			p.logger.Debug("connection_close_error",
-				slog.String("operation", "createConnectionWithCredentials"),
-				slog.String("error", closeErr.Error()))
-		}
-		return nil, connCtx.Err()
-	default:
 	}
 
 	// Bind with provided credentials (or pool credentials if nil)
@@ -573,7 +553,7 @@ func (p *ConnectionPool) createConnectionWithCredentials(ctx context.Context, cr
 		bindPassword = creds.Password
 	}
 
-	if err = conn.Bind(bindDN, bindPassword); err != nil {
+	if err = bindContext(connCtx, conn, bindDN, bindPassword); err != nil {
 		if closeErr := conn.Close(); closeErr != nil {
 			p.logger.Debug("connection_close_error",
 				slog.String("operation", "createConnectionWithCredentials"),
@@ -737,19 +717,7 @@ func (p *ConnectionPool) createConnection(ctx context.Context) (*ldap.Conn, erro
 	p.logger.Debug("creating_new_connection",
 		slog.String("server", p.ldapConfig.Server))
 
-	dialOpts := make([]ldap.DialOpt, 0)
-	if p.ldapConfig.DialOptions != nil {
-		dialOpts = p.ldapConfig.DialOptions
-	}
-
-	// Check for context cancellation before dialing
-	select {
-	case <-connCtx.Done():
-		return nil, connCtx.Err()
-	default:
-	}
-
-	conn, err := ldap.DialURL(p.ldapConfig.Server, dialOpts...)
+	conn, err := dialContext(connCtx, &p.ldapConfig)
 	if err != nil {
 		p.logger.Error("connection_dial_failed",
 			slog.String("server", p.ldapConfig.Server),
@@ -758,19 +726,7 @@ func (p *ConnectionPool) createConnection(ctx context.Context) (*ldap.Conn, erro
 		return nil, err
 	}
 
-	// Check for context cancellation before binding
-	select {
-	case <-connCtx.Done():
-		if err := conn.Close(); err != nil {
-			p.logger.Debug("connection_close_error",
-				slog.String("operation", "createConnection"),
-				slog.String("error", err.Error()))
-		}
-		return nil, connCtx.Err()
-	default:
-	}
-
-	if err = conn.Bind(p.user, p.password); err != nil {
+	if err = bindContext(connCtx, conn, p.user, p.password); err != nil {
 		if closeErr := conn.Close(); closeErr != nil {
 			p.logger.Debug("connection_close_error",
 				slog.String("operation", "createConnection"),

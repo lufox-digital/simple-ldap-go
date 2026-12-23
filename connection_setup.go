@@ -1,0 +1,173 @@
+package ldap
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"slices"
+	"time"
+
+	"github.com/go-ldap/ldap/v3"
+)
+
+// defaultBindTimeout ends a bind whose context has no deadline: neither the
+// caller nor WithTimeout set a limit. It is as long as ldap.DefaultTimeout,
+// which bounds a dial without a dialer of its own.
+var defaultBindTimeout = 60 * time.Second
+
+// setDialTimeout makes config dial with a net.Dialer that gives up after
+// timeout. A dial option added later can replace that dialer.
+func (config *Config) setDialTimeout(timeout time.Duration) {
+	config.dialer = &net.Dialer{Timeout: timeout}
+	config.DialOptions = append(config.DialOptions, ldap.DialWithDialer(config.dialer))
+}
+
+// dialContext connects to config.Server, with the TLS handshake for ldaps://,
+// and gives up when ctx ends.
+//
+// ldap.DialURL takes no context, so it runs in its own goroutine. When ctx
+// ends first, that goroutine closes a connection that is still established.
+// It ends with ctx's deadline for a dialer of this package (see dialOptions),
+// otherwise with the timeout of the dialer.
+func dialContext(ctx context.Context, config *Config) (*ldap.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	type outcome struct {
+		conn *ldap.Conn
+		err  error
+	}
+	done := make(chan outcome)
+	go func() {
+		conn, err := ldap.DialURL(config.Server, dialOptions(ctx, config)...)
+		select {
+		case done <- outcome{conn, err}:
+		case <-ctx.Done():
+			if conn != nil {
+				_ = conn.Close()
+			}
+		}
+	}()
+
+	select {
+	case out := <-done:
+		return out.conn, out.err
+	case <-ctx.Done():
+		return nil, fmt.Errorf("connecting to the server: %w", ctx.Err())
+	}
+}
+
+// dialOptions returns config's dial options, with ctx's deadline on the dialer
+// unless the caller supplied one through WithDialOptions or
+// Config.DialOptions: go-ldap does not let a caller's dialer be read back.
+func dialOptions(ctx context.Context, config *Config) []ldap.DialOpt {
+	deadline, _ := ctx.Deadline() // the zero time is no deadline
+
+	fallback := &net.Dialer{Timeout: ldap.DefaultTimeout, Deadline: deadline}
+	opts := slices.Concat([]ldap.DialOpt{ldap.DialWithDialer(fallback)}, config.DialOptions)
+	if config.dialer != nil && usesDialer(opts, config.dialer) {
+		dialer := *config.dialer
+		dialer.Deadline = deadline
+		opts = append(opts, ldap.DialWithDialer(&dialer))
+	}
+	return opts
+}
+
+// usesDialer reports whether a dial with opts uses dialer. The fields of
+// ldap.DialContext are not exported, but two of its values can be compared.
+func usesDialer(opts []ldap.DialOpt, dialer *net.Dialer) bool {
+	var got, want ldap.DialContext
+	for _, opt := range opts {
+		opt(&got)
+	}
+	ldap.DialWithTLSConfig(nil)(&got) // compare the dialer only
+	ldap.DialWithDialer(dialer)(&want)
+	return got == want
+}
+
+// bindContext binds conn and gives up when ctx ends, or after
+// defaultBindTimeout when ctx has no deadline. conn is closed when it gives up:
+// the identity of a connection with an unanswered bind is unknown, and
+// closing it is what ends the wait.
+func bindContext(ctx context.Context, conn *ldap.Conn, bindDN, bindPassword string) error {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultBindTimeout)
+		defer cancel()
+	}
+
+	closed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(closed)
+		_ = conn.Close()
+	})
+	err := conn.Bind(bindDN, bindPassword)
+	if stop() {
+		return err
+	}
+	<-closed
+	return fmt.Errorf("waiting for the answer to the bind: %w", ctx.Err())
+}
+
+// withOperationTimeout returns ctx limited by the operation timeout, if one is
+// set.
+func (l *LDAP) withOperationTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if l.operationTimeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, l.operationTimeout)
+}
+
+// bind binds an established connection, within the operation timeout (see
+// bindContext).
+func (l *LDAP) bind(ctx context.Context, conn *ldap.Conn, bindDN, bindPassword string) error {
+	ctx, cancel := l.withOperationTimeout(ctx)
+	defer cancel()
+	return bindContext(ctx, conn, bindDN, bindPassword)
+}
+
+// openPool creates the client's connection pool. A connection of the pool is
+// set up within the operation timeout when that is shorter than the pool's
+// ConnectionTimeout.
+//
+// A client whose pool cannot be created works with direct connections, so the
+// error is logged only. The exception is a server that let the operation
+// timeout pass: a direct connection would wait for it once more, so unless the
+// caller skips the connection check the error is returned to end New.
+func (l *LDAP) openPool(start time.Time) error {
+	// NewConnectionPool fills its defaults into the config it is given, so it
+	// gets a copy. The log below reads that copy, which is what the pool runs
+	// with; config.Pool still holds what the caller wrote.
+	poolConfig := poolConfigFor(l.config.Pool)
+	limited := l.operationTimeout > 0 && (poolConfig.ConnectionTimeout > l.operationTimeout ||
+		poolConfig.ConnectionTimeout <= 0 && l.operationTimeout < defaultPoolConnectionTimeout)
+	if limited {
+		poolConfig.ConnectionTimeout = l.operationTimeout
+	}
+
+	pool, err := NewConnectionPool(poolConfig, *l.config, l.user, l.password, l.logger)
+	if err != nil {
+		l.logger.Error("connection_pool_initialization_failed",
+			slog.String("server", l.config.Server),
+			slog.String("error", err.Error()),
+			slog.Duration("duration", time.Since(start)))
+		if limited && !l.config.SkipConnectionCheck && errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
+		// Log error but continue without pool - fallback to direct connections
+		l.logger.Warn("continuing_without_connection_pool",
+			slog.String("server", l.config.Server),
+			slog.String("reason", "pool initialization failed"))
+		return nil
+	}
+
+	l.connPool = pool
+	l.logger.Info("connection_pool_initialized",
+		slog.String("server", l.config.Server),
+		slog.Int("max_connections", poolConfig.MaxConnections),
+		slog.Int("min_connections", poolConfig.MinConnections))
+	return nil
+}

@@ -115,12 +115,13 @@ func normalizeDNKey(dn string) string {
 // connection is reused by the next caller, so leaving it bound as the verified
 // user leaks that identity to unrelated operations (#213). Non-pooled
 // connections are closed on release, so this is a no-op for them. If the rebind
-// fails the connection is closed rather than returned mis-bound to the pool.
-func (l *LDAP) rebindPooledConnToService(c *ldap.Conn, operation string) {
+// fails, or ctx ends before the server answers it, the connection is closed
+// rather than returned mis-bound to the pool.
+func (l *LDAP) rebindPooledConnToService(ctx context.Context, c *ldap.Conn, operation string) {
 	if l.connPool == nil {
 		return
 	}
-	if err := c.Bind(l.user, l.password); err != nil {
+	if err := l.bind(ctx, c, l.user, l.password); err != nil {
 		l.logger.Warn("connection_service_rebind_failed",
 			slog.String("operation", operation),
 			slog.String("error", err.Error()))
@@ -276,12 +277,12 @@ func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 	if userLookupErr == nil {
 		// User exists - perform real bind
 		userDN = user.DN()
-		bindErr = c.Bind(userDN, credPassword)
+		bindErr = l.bind(ctx, c, userDN, credPassword)
 	} else {
 		// User doesn't exist - perform dummy bind to maintain constant timing
 		// Use a predictable dummy DN that won't exist to ensure bind fails.
 		dummyDN := buildDummyBindDN(sAMAccountName, l.config.BaseDN)
-		_ = c.Bind(dummyDN, credPassword) // Dummy bind for timing, ignore result
+		_ = l.bind(ctx, c, dummyDN, credPassword) // Dummy bind for timing, ignore result
 		// Override bind error with user lookup error for proper error reporting
 		bindErr = userLookupErr
 		userDN = dummyDN
@@ -290,7 +291,7 @@ func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 	// The verification bind above re-authenticated this connection as the end
 	// user (or the dummy identity); restore the service-account bind before it
 	// returns to the pool (#213).
-	l.rebindPooledConnToService(c, "CheckPasswordForSAMAccountName")
+	l.rebindPooledConnToService(ctx, c, "CheckPasswordForSAMAccountName")
 
 	err = bindErr
 	if err != nil {
@@ -446,8 +447,8 @@ func (l *LDAP) CheckPasswordForDNContext(ctx context.Context, dn, password strin
 	_, credPassword := creds.GetCredentials()
 	if userLookupErr != nil {
 		// DN doesn't resolve - perform dummy bind to maintain constant timing.
-		_ = c.Bind(buildDummyBindDN(dn, l.config.BaseDN), credPassword)
-		l.rebindPooledConnToService(c, "CheckPasswordForDN")
+		_ = l.bind(ctx, c, buildDummyBindDN(dn, l.config.BaseDN), credPassword)
+		l.rebindPooledConnToService(ctx, c, "CheckPasswordForDN")
 
 		// An enumeration probe counts as a failed attempt, as on the
 		// sAMAccountName path.
@@ -463,11 +464,11 @@ func (l *LDAP) CheckPasswordForDNContext(ctx context.Context, dn, password strin
 		return nil, fmt.Errorf("failed to find user by DN %s: %w", dn, userLookupErr)
 	}
 
-	err = c.Bind(user.DN(), credPassword)
+	err = l.bind(ctx, c, user.DN(), credPassword)
 
 	// Restore the service-account bind before release; the verification result
 	// is kept in err (#213).
-	l.rebindPooledConnToService(c, "CheckPasswordForDN")
+	l.rebindPooledConnToService(ctx, c, "CheckPasswordForDN")
 
 	if err != nil {
 		// Security monitoring: Record authentication failure

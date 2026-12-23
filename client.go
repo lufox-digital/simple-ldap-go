@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"sync"
 	"time"
 
@@ -28,7 +29,7 @@ type LDAP struct {
 	perfMonitor      *PerformanceMonitor
 	connPool         *ConnectionPool
 	circuitBreaker   *CircuitBreaker
-	operationTimeout time.Duration // Timeout for LDAP operations (set via WithTimeout option)
+	operationTimeout time.Duration // Limit for a connection setup and for a bind (set via WithTimeout or WithConnectionOptions)
 	policies         *policyCache  // memoised ppolicy pwdMaxAge per policy DN
 }
 
@@ -69,6 +70,8 @@ type Config struct {
 	Resilience  *ResilienceConfig
 	Logger      *slog.Logger
 	DialOptions []ldap.DialOpt
+	// dialer is the one setDialTimeout added to DialOptions last.
+	dialer *net.Dialer
 
 	// SearchPageSize is the page size of the paged searches behind
 	// FindUsers, FindGroups and FindComputers and their Context variants,
@@ -226,26 +229,8 @@ func New(config Config, username, password string, opts ...Option) (*LDAP, error
 
 	// Initialize connection pool if configured
 	if config.Pool != nil {
-		// NewConnectionPool fills its defaults into the config it is given, so it
-		// gets a copy. The log below reads that copy, which is what the pool runs
-		// with; config.Pool still holds what the caller wrote.
-		poolConfig := poolConfigFor(config.Pool)
-		pool, err := NewConnectionPool(poolConfig, config, username, password, logger)
-		if err != nil {
-			logger.Error("connection_pool_initialization_failed",
-				slog.String("server", config.Server),
-				slog.String("error", err.Error()),
-				slog.Duration("duration", time.Since(start)))
-			// Log error but continue without pool - fallback to direct connections
-			logger.Warn("continuing_without_connection_pool",
-				slog.String("server", config.Server),
-				slog.String("reason", "pool initialization failed"))
-		} else {
-			client.connPool = pool
-			logger.Info("connection_pool_initialized",
-				slog.String("server", config.Server),
-				slog.Int("max_connections", poolConfig.MaxConnections),
-				slog.Int("min_connections", poolConfig.MinConnections))
+		if err := client.openPool(start); err != nil {
+			return nil, fmt.Errorf("failed to initialize LDAP client: %w", err)
 		}
 	}
 
@@ -467,7 +452,8 @@ func (l *LDAP) GetPerformanceStats() PerformanceStats {
 
 // WithCredentials creates a new LDAP client with different credentials.
 // This method allows for creating a client authenticated as a different user
-// while maintaining the same configuration and connection settings.
+// while maintaining the same configuration and connection settings, including
+// the operation timeout.
 //
 // Parameters:
 //   - dn: The distinguished name (DN) for the new credentials
@@ -477,7 +463,9 @@ func (l *LDAP) GetPerformanceStats() PerformanceStats {
 //   - *LDAP: A new LDAP client authenticated with the provided credentials
 //   - error: Any error encountered during client creation
 func (l *LDAP) WithCredentials(dn, password string) (*LDAP, error) {
-	return New(*l.config, dn, password)
+	return New(*l.config, dn, password, func(client *LDAP) {
+		client.operationTimeout = l.operationTimeout
+	})
 }
 
 // ReleaseConnection properly returns a connection to the pool or closes it if no pool exists.
@@ -752,11 +740,18 @@ func (l *LDAP) createDirectConnection(ctx context.Context) (*ldap.Conn, error) {
 // an end user would leak that identity to whichever caller borrows it next.
 //
 // The returned connection is not managed by the pool; close it directly.
+//
+// The dial, the TLS handshake and the bind end together with ctx or the
+// operation timeout. Without either, the dial ends with its dialer's timeout
+// and the bind after defaultBindTimeout.
 func (l *LDAP) dialAndBind(ctx context.Context, bindDN, bindPassword string) (*ldap.Conn, error) {
 	// Check context first
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+
+	ctx, cancel := l.withOperationTimeout(ctx)
+	defer cancel()
 
 	start := time.Now()
 
@@ -765,21 +760,8 @@ func (l *LDAP) dialAndBind(ctx context.Context, bindDN, bindPassword string) (*l
 		slog.String("server", l.config.Server),
 		slog.String("base_dn", l.config.BaseDN))
 
-	// Prepare dial options
-	dialOpts := make([]ldap.DialOpt, 0)
-	if l.config.DialOptions != nil {
-		dialOpts = l.config.DialOptions
-	}
-
-	// Check for context cancellation before dialing
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
-	}
-
 	// Dial the LDAP server
-	conn, err := ldap.DialURL(l.config.Server, dialOpts...)
+	conn, err := dialContext(ctx, l.config)
 	if err != nil {
 		l.logger.Error("ldap_connection_dial_failed",
 			slog.String("server", l.config.Server),
@@ -788,16 +770,8 @@ func (l *LDAP) dialAndBind(ctx context.Context, bindDN, bindPassword string) (*l
 		return nil, fmt.Errorf("failed to dial LDAP server: %w", err)
 	}
 
-	// Check for context cancellation before binding
-	select {
-	case <-ctx.Done():
-		_ = conn.Close()
-		return nil, ctx.Err()
-	default:
-	}
-
 	// Bind with credentials
-	if err := conn.Bind(bindDN, bindPassword); err != nil {
+	if err := bindContext(ctx, conn, bindDN, bindPassword); err != nil {
 		_ = conn.Close()
 		l.logger.Error("ldap_bind_failed",
 			slog.String("server", l.config.Server),
