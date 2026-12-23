@@ -326,11 +326,38 @@ func (l *LDAP) PasswordExpiryFor(ctx context.Context, user *User) (PasswordExpir
 ```
 Reports when a user's password expires. Active Directory answers per user; other directories need `Config.PasswordPolicyDN` or a `pwdPolicySubentry` on the entry, and report unknown rather than guessing.
 
+```go
+type PasswordExpiry struct {
+    Status PasswordExpiryStatus        // PasswordExpiryUnknown (zero value), PasswordNeverExpires, PasswordExpires, PasswordMustChange
+    Reason PasswordExpiryUnknownReason // set when Status is PasswordExpiryUnknown
+    At     time.Time                   // set when Status is PasswordExpires
+}
+```
+
+`Reason` is one of:
+
+- `PasswordExpiryNotReported`: the entry shows no `msDS-UserPasswordExpiryTimeComputed` (Active Directory) or no `pwdChangedTime` (OpenLDAP).
+- `PasswordExpiryNoPolicy`: neither `pwdPolicySubentry` nor `Config.PasswordPolicyDN` names a policy.
+- `PasswordExpiryPolicyNotReadable`: the bound account may not read the policy entry (`noSuchObject` without a matched DN, `insufficientAccessRights`, or no entry returned), or `pwdMaxAge` shows no value and is not provably absent.
+
+On OpenLDAP `PasswordNeverExpires` needs a `pwdMaxAge` of 0 or one that is provably absent: a base search with the filter `(!(pwdMaxAge=*))` matches the policy entry, which needs a bound account that may search the attribute. A policy entry that does not exist (`noSuchObject` with a matched DN) gives `ErrPasswordPolicyNotFound`. The policy read ends when the context ends.
+
 #### `UsersWithExpiringPasswords`
 ```go
 func (l *LDAP) UsersWithExpiringPasswords(ctx context.Context, within time.Duration) ([]ExpiringUser, error)
 ```
 Returns every user whose password expires inside the given window.
+
+When the bound account may not read the password policy of some enabled users, the call returns the list for all other users together with an `*UnresolvedExpiryError`, whose `Users` names the ones left out. It matches `ErrPasswordPolicyNotReadable`:
+
+```go
+expiring, err := client.UsersWithExpiringPasswords(ctx, 14*24*time.Hour)
+var unresolved *ldap.UnresolvedExpiryError
+if err != nil && !errors.As(err, &unresolved) {
+    return err
+}
+// expiring is complete except for unresolved.Users
+```
 
 #### `ResetPasswordForSAMAccountName` / `ResetPasswordForSAMAccountNameContext`
 ```go

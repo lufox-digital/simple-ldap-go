@@ -16,6 +16,11 @@ import (
 // client configuration) points at cannot be read.
 var ErrPasswordPolicyNotFound = errors.New("password policy not found")
 
+// ErrPasswordPolicyNotReadable is matched by the error with which
+// UsersWithExpiringPasswords reports users whose password policy the bound
+// account may not read (see UnresolvedExpiryError).
+var ErrPasswordPolicyNotReadable = errors.New("password policy not readable with the bound account")
+
 // PasswordExpiryStatus classifies what a directory reports about a password's
 // remaining lifetime.
 type PasswordExpiryStatus int
@@ -58,10 +63,55 @@ func (s PasswordExpiryStatus) String() string {
 	}
 }
 
+// PasswordExpiryUnknownReason says why the status is PasswordExpiryUnknown.
+type PasswordExpiryUnknownReason int
+
+const (
+	// PasswordExpiryReasonNone is the reason of every result that is not
+	// PasswordExpiryUnknown.
+	PasswordExpiryReasonNone PasswordExpiryUnknownReason = iota
+
+	// PasswordExpiryNotReported: the user entry shows nothing about the
+	// password's age, neither msDS-UserPasswordExpiryTimeComputed on Active
+	// Directory nor pwdChangedTime on OpenLDAP. The attribute is not set, or
+	// the bound account may not read it.
+	PasswordExpiryNotReported
+
+	// PasswordExpiryNoPolicy: the user entry shows no pwdPolicySubentry and
+	// Config.PasswordPolicyDN is empty, so the policy that decides is not
+	// known.
+	PasswordExpiryNoPolicy
+
+	// PasswordExpiryPolicyNotReadable: the bound account may not read the
+	// policy entry, or its pwdMaxAge shows no value and is not provably
+	// absent.
+	PasswordExpiryPolicyNotReadable
+)
+
+// String renders the reason for logs and error messages.
+func (r PasswordExpiryUnknownReason) String() string {
+	switch r {
+	case PasswordExpiryReasonNone:
+		return "none"
+	case PasswordExpiryNotReported:
+		return "not-reported"
+	case PasswordExpiryNoPolicy:
+		return "no-policy"
+	case PasswordExpiryPolicyNotReadable:
+		return "policy-not-readable"
+	default:
+		return "invalid"
+	}
+}
+
 // PasswordExpiry describes when a user's password expires.
 type PasswordExpiry struct {
 	// Status classifies the result. Read it before using At.
 	Status PasswordExpiryStatus
+
+	// Reason says why when Status is PasswordExpiryUnknown; it is
+	// PasswordExpiryReasonNone otherwise.
+	Reason PasswordExpiryUnknownReason
 
 	// At is the moment the password expires. It is only meaningful when
 	// Status is PasswordExpires; it is the zero time otherwise.
@@ -90,6 +140,23 @@ type ExpiringUser struct {
 	Expiry PasswordExpiry
 }
 
+// UnresolvedExpiryError is the error UsersWithExpiringPasswords returns next
+// to its list when the bound account may not read the password policy of some
+// users. It matches ErrPasswordPolicyNotReadable.
+type UnresolvedExpiryError struct {
+	// Users are the enabled users whose expiry is not known, each with
+	// PasswordExpiryUnknown and PasswordExpiryPolicyNotReadable.
+	Users []ExpiringUser
+}
+
+// Error implements the error interface.
+func (e *UnresolvedExpiryError) Error() string {
+	return fmt.Sprintf("password expiry of %d user(s) is unknown: %v", len(e.Users), ErrPasswordPolicyNotReadable)
+}
+
+// Unwrap makes errors.Is match ErrPasswordPolicyNotReadable.
+func (e *UnresolvedExpiryError) Unwrap() error { return ErrPasswordPolicyNotReadable }
+
 // policyCache memoises pwdMaxAge per policy DN so that scanning a directory
 // costs one lookup per distinct policy rather than one per user.
 type policyCache struct {
@@ -112,6 +179,20 @@ func newPolicyCache() *policyCache {
 // pwdMaxAge of the governing policy. The policy is taken from the entry's
 // pwdPolicySubentry, falling back to Config.PasswordPolicyDN. Without either,
 // the result is PasswordExpiryUnknown rather than a guess.
+//
+// A pwdMaxAge of 0 and a provably absent one give PasswordNeverExpires.
+// Absent is proven by a base search with the filter (!(pwdMaxAge=*)), which
+// matches only when the bound account may search the attribute. A policy the
+// bound account may not read gives PasswordExpiryUnknown with the reason
+// PasswordExpiryPolicyNotReadable: a pwdMaxAge without a value that is not
+// proven absent, insufficientAccessRights, a base search without an entry,
+// and noSuchObject without a matched DN, which is OpenLDAP's answer for an
+// entry it does not disclose. A noSuchObject that names a matched DN proves
+// that the policy entry does not exist and gives ErrPasswordPolicyNotFound.
+//
+// The policy read ends when ctx ends. A pwdMaxAge the bound account can read
+// is kept for the life of the client; an unreadable policy is read again on
+// the next call.
 func (l *LDAP) PasswordExpiryFor(ctx context.Context, user *User) (PasswordExpiry, error) {
 	if user == nil {
 		return PasswordExpiry{}, fmt.Errorf("password expiry: %w", ErrUserNotFound)
@@ -133,7 +214,7 @@ func activeDirectoryExpiry(user *User) PasswordExpiry {
 
 	switch user.PasswordExpiresAt {
 	case 0:
-		return PasswordExpiry{Status: PasswordExpiryUnknown}
+		return PasswordExpiry{Status: PasswordExpiryUnknown, Reason: PasswordExpiryNotReported}
 	case -1:
 		return PasswordExpiry{Status: PasswordNeverExpires}
 	default:
@@ -146,11 +227,20 @@ func activeDirectoryExpiry(user *User) PasswordExpiry {
 
 // ppolicyExpiry resolves expiry from pwdChangedTime and the governing policy.
 func (l *LDAP) ppolicyExpiry(ctx context.Context, user *User) (PasswordExpiry, error) {
+	return l.expiryUnderPolicy(user, func(policyDN string) (time.Duration, error) {
+		return l.passwordMaxAge(ctx, policyDN)
+	})
+}
+
+// expiryUnderPolicy is ppolicyExpiry with the read of pwdMaxAge given by
+// maxAgeOf, whose error matches ErrPasswordPolicyNotReadable for a policy the
+// bound account may not read.
+func (l *LDAP) expiryUnderPolicy(user *User, maxAgeOf func(policyDN string) (time.Duration, error)) (PasswordExpiry, error) {
 	if user.PwdChangedAt == 0 {
 		// No ppolicy state on the entry: either the overlay is absent or the
 		// password predates it. Reporting "unknown" is the honest answer —
 		// treating it as expiring would mail every account in the directory.
-		return PasswordExpiry{Status: PasswordExpiryUnknown}, nil
+		return PasswordExpiry{Status: PasswordExpiryUnknown, Reason: PasswordExpiryNotReported}, nil
 	}
 
 	policyDN := user.PasswordPolicyDN
@@ -158,10 +248,13 @@ func (l *LDAP) ppolicyExpiry(ctx context.Context, user *User) (PasswordExpiry, e
 		policyDN = l.config.PasswordPolicyDN
 	}
 	if policyDN == "" {
-		return PasswordExpiry{Status: PasswordExpiryUnknown}, nil
+		return PasswordExpiry{Status: PasswordExpiryUnknown, Reason: PasswordExpiryNoPolicy}, nil
 	}
 
-	maxAge, err := l.passwordMaxAge(ctx, policyDN)
+	maxAge, err := maxAgeOf(policyDN)
+	if errors.Is(err, ErrPasswordPolicyNotReadable) {
+		return PasswordExpiry{Status: PasswordExpiryUnknown, Reason: PasswordExpiryPolicyNotReadable}, nil
+	}
 	if err != nil {
 		return PasswordExpiry{}, err
 	}
@@ -176,7 +269,10 @@ func (l *LDAP) ppolicyExpiry(ctx context.Context, user *User) (PasswordExpiry, e
 	}, nil
 }
 
-// passwordMaxAge reads pwdMaxAge from a ppolicy entry, caching the result.
+// passwordMaxAge reads pwdMaxAge from a ppolicy entry, caching the result. It
+// returns 0 for a policy that provably holds none, and an error matching
+// ErrPasswordPolicyNotReadable, which is not cached, for one the bound account
+// may not read.
 func (l *LDAP) passwordMaxAge(ctx context.Context, policyDN string) (time.Duration, error) {
 	if cached, ok := l.policies.get(policyDN); ok {
 		return cached, nil
@@ -187,36 +283,82 @@ func (l *LDAP) passwordMaxAge(ctx context.Context, policyDN string) (time.Durati
 		return 0, err
 	}
 	defer func() {
+		if ctx.Err() != nil {
+			// A search the server has not answered may still be on the
+			// wire, and Put's health check would wait up to five seconds on
+			// the same server; a closed connection fails that check and is
+			// dropped (see unlockPpolicy).
+			_ = conn.Close()
+		}
 		l.logConnectionReleaseError("passwordMaxAge", l.ReleaseConnection(conn))
 	}()
+	search := boundedSearch(ctx, conn)
 
+	maxAge, err := readPwdMaxAge(search, l.config.Server, policyDN)
+	if err != nil {
+		return 0, fmt.Errorf("read password policy %q: %w", policyDN, err)
+	}
+	l.policies.put(policyDN, maxAge)
+
+	return maxAge, nil
+}
+
+// readPwdMaxAge reads pwdMaxAge of the policy entry with search. Its error
+// matches ErrPasswordPolicyNotFound when the entry does not exist, and
+// ErrPasswordPolicyNotReadable when the bound account may not read the entry
+// or cannot tell whether it holds pwdMaxAge.
+func readPwdMaxAge(search searchFunc, server, policyDN string) (time.Duration, error) {
 	req := ldap.NewSearchRequest(
 		policyDN,
 		ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
-		"(objectClass=*)",
+		anyObject,
 		[]string{"pwdMaxAge"},
 		nil,
 	)
 
-	res, err := conn.Search(req)
+	res, err := search(req)
 	if err != nil {
-		// A base-scoped search on a DN that does not exist fails with "No Such
-		// Object" rather than returning an empty result set, so translate that
-		// one code into the sentinel; anything else is a real transport or
-		// server error and is wrapped as-is.
-		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
-			return 0, fmt.Errorf("read password policy %q: %w", policyDN, ErrPasswordPolicyNotFound)
-		}
-
-		return 0, fmt.Errorf("read password policy %q: %w", policyDN, err)
+		return 0, maxAgeReadError(err)
+	}
+	if len(res.Entries) == 0 {
+		// The entry exists, but the bound account has search and no read
+		// access to it.
+		return 0, ErrPasswordPolicyNotReadable
 	}
 
-	// A base-scoped search either errors (handled above) or returns exactly the
-	// one entry, so res.Entries[0] is safe without a length guard.
-	maxAge := parsePwdMaxAge(res.Entries[0].GetAttributeValue("pwdMaxAge"))
-	l.policies.put(policyDN, maxAge)
+	if raw := res.Entries[0].GetEqualFoldAttributeValue("pwdMaxAge"); raw != "" {
+		return parsePwdMaxAge(raw), nil
+	}
 
-	return maxAge, nil
+	probe := &attributeProbe{search: search, server: server}
+	absent, err := probe.matchesAbsent(policyDN, "pwdMaxAge")
+	if err != nil {
+		return 0, err
+	}
+	if !absent {
+		return 0, ErrPasswordPolicyNotReadable
+	}
+
+	return 0, nil
+}
+
+// maxAgeReadError classifies a failed read of the policy entry: a
+// noSuchObject with a matched DN proves that the entry does not exist, while
+// one without a matched DN and insufficientAccessRights mean that the bound
+// account may not read it. Any other error is returned as it is.
+func maxAgeReadError(err error) error {
+	var ldapErr *ldap.Error
+	if !errors.As(err, &ldapErr) {
+		return err
+	}
+	switch {
+	case ldapErr.ResultCode == ldap.LDAPResultNoSuchObject && ldapErr.MatchedDN != "":
+		return ErrPasswordPolicyNotFound
+	case ldapErr.ResultCode == ldap.LDAPResultNoSuchObject, ldapErr.ResultCode == ldap.LDAPResultInsufficientAccessRights:
+		return ErrPasswordPolicyNotReadable
+	}
+
+	return err
 }
 
 // parsePwdMaxAge converts the ppolicy pwdMaxAge attribute, expressed in
@@ -277,6 +419,12 @@ func (c *policyCache) put(dn string, d time.Duration) {
 // Already-expired accounts are included: a caller warning about expiry
 // generally also wants to know who is past the deadline. Filter on
 // Expiry.Expired if that is not wanted.
+//
+// Enabled users whose password policy the bound account may not read are not
+// in the list, since a warning for them could be wrong. They are reported
+// instead: the error is then an *UnresolvedExpiryError that names them and
+// matches ErrPasswordPolicyNotReadable, and the returned list is complete for
+// all other users. The list is nil with every other error.
 func (l *LDAP) UsersWithExpiringPasswords(ctx context.Context, within time.Duration) ([]ExpiringUser, error) {
 	users, err := l.FindUsersContext(ctx)
 	if err != nil {
@@ -285,21 +433,42 @@ func (l *LDAP) UsersWithExpiringPasswords(ctx context.Context, within time.Durat
 
 	deadline := time.Now().UTC().Add(within)
 
-	resolve := func(u *User) (PasswordExpiry, error) { return l.PasswordExpiryFor(ctx, u) }
+	// The client's cache does not keep an unreadable policy, so the scan
+	// remembers it: one read per policy, not one per user.
+	unreadable := make(map[string]error)
+	maxAgeOf := func(policyDN string) (time.Duration, error) {
+		if err, ok := unreadable[policyDN]; ok {
+			return 0, err
+		}
+		maxAge, err := l.passwordMaxAge(ctx, policyDN)
+		if errors.Is(err, ErrPasswordPolicyNotReadable) {
+			unreadable[policyDN] = err
+		}
 
-	return collectExpiring(users, deadline, resolve)
+		return maxAge, err
+	}
+
+	return collectExpiring(users, deadline, func(u *User) (PasswordExpiry, error) {
+		if l.config.IsActiveDirectory {
+			return activeDirectoryExpiry(u), nil
+		}
+
+		return l.expiryUnderPolicy(u, maxAgeOf)
+	})
 }
 
 // collectExpiring is the loop half of UsersWithExpiringPasswords, split from
 // the enumeration so the disabled-skip and error-propagation paths are
 // testable with a fake resolver instead of a faulting directory. resolve is
-// called only for enabled users, in order.
+// called only for enabled users, in order. Users whose policy cannot be read
+// are returned in an *UnresolvedExpiryError next to the list.
 func collectExpiring(
 	users []User,
 	deadline time.Time,
 	resolve func(*User) (PasswordExpiry, error),
 ) ([]ExpiringUser, error) {
 	expiring := make([]ExpiringUser, 0, len(users))
+	var unresolved []ExpiringUser
 
 	for i := range users {
 		user := &users[i]
@@ -311,6 +480,10 @@ func collectExpiring(
 		if err != nil {
 			return nil, err
 		}
+		if expiry.Reason == PasswordExpiryPolicyNotReadable {
+			unresolved = append(unresolved, ExpiringUser{User: user, Expiry: expiry})
+			continue
+		}
 
 		if entry, ok := classifyExpiring(user, expiry, deadline); ok {
 			expiring = append(expiring, entry)
@@ -318,6 +491,10 @@ func collectExpiring(
 	}
 
 	sortExpiringUsers(expiring)
+
+	if len(unresolved) > 0 {
+		return expiring, &UnresolvedExpiryError{Users: unresolved}
+	}
 
 	return expiring, nil
 }
