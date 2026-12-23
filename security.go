@@ -835,6 +835,18 @@ func (rl *RateLimiter) RecordFailure(identifier string) {
 	rl.metrics.FailedAuth++
 }
 
+// RecordAborted takes back an attempt that CheckLimit allowed and that ended
+// without an answer about the password, for example because the directory was
+// not available. It does not end a lockout.
+func (rl *RateLimiter) RecordAborted(identifier string) {
+	rl.mutex.Lock()
+	defer rl.mutex.Unlock()
+
+	if entry, exists := rl.entries[identifier]; exists && entry.Attempts > 0 {
+		entry.Attempts--
+	}
+}
+
 // GetMetrics returns current rate limiter metrics
 func (rl *RateLimiter) GetMetrics() RateLimiterMetrics {
 	rl.mutex.RLock()
