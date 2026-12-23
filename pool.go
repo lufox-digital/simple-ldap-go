@@ -279,8 +279,16 @@ func (p *ConnectionPool) Put(conn *ldap.Conn) error {
 // putContext is Put for a caller that waits for the health check until ctx
 // ends. A connection whose check has not ended by then is closed.
 func (p *ConnectionPool) putContext(ctx context.Context, conn *ldap.Conn) error {
+	_, err := p.checkIn(ctx, conn)
+	return err
+}
+
+// checkIn is putContext that also reports whether conn is idle in the pool now.
+// It is not when the pool did not lend it or its health check failed; it is
+// closed then, which is no error for the caller that gives it back.
+func (p *ConnectionPool) checkIn(ctx context.Context, conn *ldap.Conn) (idle bool, err error) {
 	if conn == nil {
-		return nil
+		return false, nil
 	}
 
 	p.mu.RLock()
@@ -291,7 +299,7 @@ func (p *ConnectionPool) putContext(ctx context.Context, conn *ldap.Conn) error 
 				slog.String("operation", "Put"),
 				slog.String("error", err.Error()))
 		}
-		return ErrPoolClosed
+		return false, ErrPoolClosed
 	}
 	p.mu.RUnlock()
 
@@ -310,7 +318,7 @@ func (p *ConnectionPool) putContext(ctx context.Context, conn *ldap.Conn) error 
 				slog.String("operation", "Put"),
 				slog.String("error", err.Error()))
 		}
-		return nil
+		return false, nil
 	}
 
 	pooledConn.inUse = false
@@ -328,7 +336,7 @@ func (p *ConnectionPool) putContext(ctx context.Context, conn *ldap.Conn) error 
 		if err != nil {
 			// Close ran during the health check and has already closed
 			// every pool connection, this one included.
-			return err
+			return false, err
 		}
 		if returned {
 			atomic.AddInt32(&p.stats.ActiveConnections, -1)
@@ -336,17 +344,17 @@ func (p *ConnectionPool) putContext(ctx context.Context, conn *ldap.Conn) error 
 			p.logger.Debug("connection_returned_to_pool",
 				slog.Time("last_used", lastUsed),
 				slog.Int64("usage_count", usageCount))
-			return nil
+			return true, nil
 		}
 		// Pool is full, close the connection
 		p.closeConnection(pooledConn)
 		atomic.AddInt32(&p.stats.ActiveConnections, -1)
-		return nil
+		return false, nil
 	} else {
 		// Connection is unhealthy, close it
 		p.closeConnection(pooledConn)
 		atomic.AddInt32(&p.stats.ActiveConnections, -1)
-		return nil
+		return false, nil
 	}
 }
 
@@ -1038,14 +1046,19 @@ func (p *ConnectionPool) performHealthChecks() {
 }
 
 // addIdleConnection opens a connection and makes it available to the next
-// caller. createConnection hands out a connection that is checked out, as Get
-// needs it; Put checks it in.
+// caller, within ctx. createConnection hands out a connection that is checked
+// out, as Get needs it; checkIn gives it back. A connection that fails the
+// health check there is closed, which is ErrConnectionUnhealthy.
 func (p *ConnectionPool) addIdleConnection(ctx context.Context) error {
 	conn, err := p.createConnection(ctx)
 	if err != nil {
 		return err
 	}
-	return p.Put(conn)
+	idle, err := p.checkIn(ctx, conn)
+	if err == nil && !idle {
+		return ErrConnectionUnhealthy
+	}
+	return err
 }
 
 // cleanupIdleConnections removes connections that have been idle too long
