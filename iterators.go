@@ -2,6 +2,7 @@ package ldap
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"log/slog"
 	"slices"
@@ -28,6 +29,10 @@ import (
 // passed through unchanged, and so is every entry of a request that carries a
 // control the follow-ups do not repeat (see followUpControls), such as ASQ or
 // DirSync.
+//
+// When the search runs into a time, size or administrative limit, the server
+// sends the entries it found so far before that result. The iterator yields
+// those entries first and the limit's error last.
 func (l *LDAP) SearchIter(ctx context.Context, searchRequest *ldap.SearchRequest) iter.Seq2[*ldap.Entry, error] {
 	return func(yield func(*ldap.Entry, error) bool) {
 		// Get connection with circuit breaker protection
@@ -41,38 +46,54 @@ func (l *LDAP) SearchIter(ctx context.Context, searchRequest *ldap.SearchRequest
 		// Perform the search
 		search := boundedSearch(ctx, conn)
 		result, err := search(searchRequest)
-		if err != nil {
+		if err != nil && !limitReached(result, err) {
 			yield(nil, err)
 			return
 		}
 
-		// Iterate over entries
-		for _, entry := range result.Entries {
-			// Check for context cancellation
-			select {
-			case <-ctx.Done():
-				yield(nil, ctx.Err())
-				return
-			default:
-			}
-
-			if !l.yieldCompletedEntry(ctx, conn, search, searchRequest, entry, yield) {
-				return
-			}
+		goOn, endErr := l.yieldEntries(ctx, "SearchIter", conn, search, searchRequest, result.Entries, yield)
+		if goOn {
+			endErr = err // the limit that cut the answer short, or nil
+		}
+		if endErr != nil {
+			yield(nil, endErr)
 		}
 	}
 }
 
-// yieldCompletedEntry completes the ranges of entry and yields it, or yields
-// the follow-up's error, which names the entry, in its place. It reports
-// whether SearchIter goes on: not when the caller stopped, and not after an
-// error when the connection or ctx is gone.
-func (l *LDAP) yieldCompletedEntry(ctx context.Context, conn *ldap.Conn, search searchFunc,
-	req *ldap.SearchRequest, entry *ldap.Entry, yield func(*ldap.Entry, error) bool) bool {
-	if err := l.completeEntryRanges(ctx, "SearchIter", search, req, entry); err != nil {
-		return yield(nil, err) && !rangeErrorEndsSearch(ctx, conn, err)
+// limitReached reports whether a search ended at a limit with result holding
+// the entries found until then: the server's time, size or administrative
+// limit, or the size limit the client enforces (EnforceSizeLimit).
+func limitReached(result *ldap.SearchResult, err error) bool {
+	return result != nil && (errors.Is(err, ldap.ErrSizeLimitExceeded) || ldap.IsErrorAnyOf(err,
+		ldap.LDAPResultTimeLimitExceeded, ldap.LDAPResultSizeLimitExceeded, ldap.LDAPResultAdminLimitExceeded))
+}
+
+// yieldEntries completes the ranges of each entry and yields it, or yields the
+// follow-up's error, which names the entry, in its place. goOn is false when the iteration has to
+// end: with a nil err the caller stopped, otherwise err is the error the
+// iterator still has to yield, because ctx or the connection is gone.
+func (l *LDAP) yieldEntries(ctx context.Context, operation string, conn *ldap.Conn, search searchFunc,
+	req *ldap.SearchRequest, entries []*ldap.Entry, yield func(*ldap.Entry, error) bool) (goOn bool, err error) {
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+
+		rangeErr := l.completeEntryRanges(ctx, operation, search, req, entry)
+		switch {
+		case rangeErr == nil:
+			goOn = yield(entry, nil)
+		case rangeErrorEndsSearch(ctx, conn):
+			return false, rangeErr
+		default:
+			goOn = yield(nil, rangeErr)
+		}
+		if !goOn {
+			return false, nil
+		}
 	}
-	return yield(entry, nil)
+	return true, nil
 }
 
 // SearchPagedIter performs a paged LDAP search and returns an iterator.
@@ -82,12 +103,12 @@ func (l *LDAP) yieldCompletedEntry(ctx context.Context, conn *ldap.Conn, search 
 //
 // Each page ends when ctx ends, as SearchIter does, and Active Directory
 // ranges are completed in the same way, including how a failed follow-up is
-// yielded. When ctx ends between two pages, or a follow-up fails because ctx
-// ended or the connection was lost, the paged search is abandoned on the
-// server with a request for zero entries that carries the last cookie, as the
-// list finders do; the call waits for that request's answer until ctx ends,
-// but at most 5 seconds.
-// A caller that stops the loop before the last page, at an entry or at an
+// yielded. A page that ends at a limit yields its entries before the error,
+// also as in SearchIter, and is the last one. When ctx ends between two pages,
+// or a follow-up fails because ctx ended or the connection was lost, the paged
+// search is abandoned on the server with a request for zero entries that
+// carries the last cookie, as the list finders do; the call waits for that
+// request's answer until ctx ends, but at most 5 seconds. A caller that stops the loop before the last page, at an entry or at an
 // error, gets the same: the paged search is abandoned before the iterator
 // returns. The pages carry the request's controls followed by the
 // iterator's paging control, on a copy, so searchRequest is unchanged when
@@ -136,7 +157,7 @@ func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRe
 			}
 
 			response, err := search(&pagedRequest)
-			if err != nil {
+			if err != nil && !limitReached(response, err) {
 				// A page that arrived as the context ended still carries
 				// the cookie the server needs to drop the search.
 				if ctx.Err() != nil && response != nil {
@@ -148,31 +169,18 @@ func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRe
 			}
 			cookie = pagingCookie(response)
 
-			// Yield entries from this page
-			for _, entry := range response.Entries {
-				// Check for context cancellation
-				if err := ctx.Err(); err != nil {
-					stop(cookie, err)
-					return
+			goOn, endErr := l.yieldEntries(ctx, "SearchPagedIter", conn, search, searchRequest, response.Entries, yield)
+			if !goOn {
+				quit(cookie)
+				if endErr != nil {
+					yield(nil, endErr)
 				}
-
-				if err := l.completeEntryRanges(ctx, "SearchPagedIter", search, searchRequest, entry); err != nil {
-					if rangeErrorEndsSearch(ctx, conn, err) {
-						stop(cookie, err)
-						return
-					}
-					if !yield(nil, err) {
-						quit(cookie)
-						return
-					}
-					continue
-				}
-
-				if !yield(entry, nil) {
-					// Caller terminated iteration early
-					quit(cookie)
-					return
-				}
+				return
+			}
+			if err != nil {
+				// An answer cut at a limit has no cookie to go on with.
+				yield(nil, err)
+				return
 			}
 
 			// An empty cookie, or no paging control at all, ends the search.
@@ -272,7 +280,7 @@ func yieldGroupMembers(ctx context.Context, search searchFunc, entry *ldap.Entry
 // rangeErrorEndsSearch reports whether a failed range follow-up ends the
 // iteration: when ctx has ended or the connection is lost, every later
 // follow-up would fail the same way.
-func rangeErrorEndsSearch(ctx context.Context, conn *ldap.Conn, err error) bool {
+func rangeErrorEndsSearch(ctx context.Context, conn *ldap.Conn) bool {
 	return ctx.Err() != nil || conn.IsClosing()
 }
 
