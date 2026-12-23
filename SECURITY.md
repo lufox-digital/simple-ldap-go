@@ -315,6 +315,8 @@ func userFilter(name string) (string, error) {
 
 ### Rate Limiting and DoS Prevention
 
+The example uses `golang.org/x/text/unicode/norm`.
+
 ```go
 var (
     errInvalidLogin = errors.New("invalid credentials")
@@ -345,20 +347,16 @@ func limitedLogin(ctx context.Context, logger *slog.Logger, limiter *ldap.RateLi
         return errInvalidLogin
     }
 
-    // The directory finds one account under many spellings of its name, so the
-    // attempts are counted for the entry. An unknown name has a counter as well.
-    key := "name:" + username
-    user, err := client.FindUserBySAMAccountNameContext(ctx, username)
-    if err == nil {
-        key = "dn:" + user.DN()
-    } else if !errors.Is(err, ldap.ErrUserNotFound) {
-        return loginAnswer(logger, err)
-    }
+    // The directory finds one account under many spellings of its name, such as
+    // other case, full-width letters and repeated spaces. They share a counter
+    // here, whether the account exists or not. A directory may ignore further
+    // differences, so keep its own lockout policy on as well.
+    key := strings.ToLower(strings.Join(strings.Fields(norm.NFKC.String(username)), " "))
     if !limiter.CheckLimit(key) {
         return errors.New("too many attempts")
     }
 
-    _, err = client.CheckPasswordForSAMAccountNameContext(ctx, username, password)
+    _, err := client.CheckPasswordForSAMAccountNameContext(ctx, username, password)
     answer := loginAnswer(logger, err)
     switch {
     case answer == nil:
