@@ -1052,9 +1052,9 @@ by default rather than opted into.
 | OWASP category | What the library provides |
 | --- | --- |
 | A01 Broken Access Control | Authorization is the directory's job. The library binds as the configured service account and lets the server enforce ACLs; `CheckPasswordForSAMAccountName` and `CheckPasswordForDN` verify an end user's own credentials without elevating. |
-| A02 Cryptographic Failures | `WithTLS(*tls.Config)` and `Config.TLSConfig`; build the config with `CreateSecureTLSConfig(*TLSConfig)` and check an existing one with `ValidateTLSConfig`. A password write to Active Directory over a non-`ldaps://` server is refused outright (`ErrActiveDirectoryMustBeLDAPS`); the RFC 3062 path on other directories warns instead, because a trusted transport may sit underneath. |
+| A02 Cryptographic Failures | `Config.TLSConfig` applies to every connection of the client, and `WithTLS(*tls.Config)` replaces it; build the config with `CreateSecureTLSConfig(*TLSConfig)` and check an existing one with `ValidateTLSConfig`. A password write to Active Directory over a non-`ldaps://` server is refused outright (`ErrActiveDirectoryMustBeLDAPS`); the RFC 3062 path on other directories warns instead, because a trusted transport may sit underneath. |
 | A03 Injection | Every filter value goes through `EscapeFilterValue`; `ValidateLDAPFilter` and `ValidateDN` reject malformed input before a query is built. Identifier validation is chosen per directory: `ValidateSAMAccountName` for Active Directory, the relaxed `ValidateUID` otherwise. |
-| A04 Insecure Design | `DefaultSecurityConfig()` returns the hardened defaults; `RateLimiter` (`NewRateLimiter`, `CheckLimit`, `RecordFailure`, `RecordSuccess`) bounds credential-stuffing attempts per identifier, keyed on a case-folded and DN-canonicalised identifier so case variants share one counter. |
+| A04 Insecure Design | `RateLimiter` (`NewRateLimiter`, `CheckLimit`, `RecordFailure`, `RecordSuccess`) bounds credential-stuffing attempts per identifier. The client does not create one, so call it before a password check. `DefaultSecurityConfig()` returns values for your own checks; the library does not read a `SecurityConfig` and does not enforce `RequireSecureConnection`. |
 | A05 Security Misconfiguration | `ValidateServerURL` rejects a malformed or unexpected scheme; `ValidateTLSConfig` rejects a TLS config that would silently downgrade. |
 | A07 Identification and Authentication Failures | `PasswordValidator` (`DefaultPasswordValidator`, `ValidatePassword`) enforces password strength; `SecureCredential` holds credentials with an expiry and zeroizes them (`Zeroize`, `ZeroizeCredentials`). |
 | A09 Security Logging and Monitoring Failures | Structured `log/slog` output throughout, with credentials masked; see [STRUCTURED_LOGGING.md](STRUCTURED_LOGGING.md). |
@@ -1074,7 +1074,6 @@ client, err := ldap.New(
         TLSConfig:         tlsConfig,
     },
     serviceUser, servicePassword,
-    ldap.WithTLS(tlsConfig),
     ldap.WithLogger(logger),
 )
 if err != nil {
