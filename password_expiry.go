@@ -363,13 +363,15 @@ func maxAgeReadError(err error) error {
 
 // parsePwdMaxAge converts the ppolicy pwdMaxAge attribute, expressed in
 // seconds, into a duration. An absent, malformed or zero value yields 0,
-// which callers read as "passwords do not expire".
+// which callers read as "passwords do not expire". So does a value outside the
+// 32-bit range of a C int: slapd stores it, but its ppolicy overlay then
+// applies no policy to the account.
 func parsePwdMaxAge(value string) time.Duration {
 	if value == "" {
 		return 0
 	}
 
-	seconds, err := strconv.ParseInt(value, 10, 64)
+	seconds, err := strconv.ParseInt(value, 10, 32)
 	if err != nil || seconds <= 0 {
 		return 0
 	}

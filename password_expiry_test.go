@@ -140,6 +140,9 @@ func TestParsePwdMaxAge(t *testing.T) {
 		{"not a number", "ninety days", 0},
 		{"ninety days in seconds", "7776000", 90 * 24 * time.Hour},
 		{"one hour", "3600", time.Hour},
+		{"largest C int", "2147483647", 2147483647 * time.Second},
+		{"above the C int range", "2147483648", 0},
+		{"above the 64-bit range", "99999999999999999999", 0},
 	}
 
 	for _, tt := range tests {

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-ldap/ldap/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -78,4 +79,30 @@ func TestIntegrationPasswordExpiry_PolicyVisibility(t *testing.T) {
 			assert.Equal(t, unreadable, expiry(t, reader, policyDN))
 		})
 	}
+}
+
+// TestIntegrationPasswordExpiry_MaxAgeOutsideInt: slapd stores a pwdMaxAge
+// beyond a C int and then applies no policy, so a password that is too old
+// under an equally old policy with a small pwdMaxAge is accepted.
+func TestIntegrationPasswordExpiry_MaxAgeOutsideInt(t *testing.T) {
+	tc := SetupTestContainer(t)
+	defer tc.Close(t)
+
+	client, policyDN, data := ppolicyFixture(t, tc, time.Second)
+	time.Sleep(2500 * time.Millisecond) // the overlay counts whole seconds
+	err := bindAs(t, tc, data.ValidUserDN, "FreshPassword123!")
+	require.True(t, ldap.IsErrorWithCode(err, ldap.LDAPResultInvalidCredentials), "control: the password has expired, got %v", err)
+
+	admin := adminConn(t, tc)
+	defer func() { _ = admin.Close() }()
+	mod := ldap.NewModifyRequest(policyDN, nil)
+	mod.Replace("pwdMaxAge", []string{"2147483648"})
+	require.NoError(t, admin.Modify(mod), "slapd stores the value")
+	require.NoError(t, bindAs(t, tc, data.ValidUserDN, "FreshPassword123!"), "slapd applies no policy")
+
+	user, err := client.FindUserByDNContext(t.Context(), data.ValidUserDN)
+	require.NoError(t, err)
+	got, err := client.PasswordExpiryFor(t.Context(), user)
+	require.NoError(t, err)
+	assert.Equal(t, PasswordExpiry{Status: PasswordNeverExpires}, got)
 }
