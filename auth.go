@@ -126,6 +126,14 @@ func (l *LDAP) authenticationAllowed(key, operation string, account slog.Attr, c
 	return false
 }
 
+// noConnection reports whether err, from the lookup of a user, means that the
+// client got no connection. That says nothing about the user, and another try
+// would wait as long again.
+func noConnection(err error) bool {
+	return errors.Is(err, ErrPoolExhausted) || errors.Is(err, ErrClientBindRejected) ||
+		errors.Is(err, context.DeadlineExceeded) || ldap.IsErrorWithCode(err, ldap.ErrorNetwork)
+}
+
 // recordAuthentication tells the rate limiter, if there is one, how an attempt
 // of key ended.
 func (l *LDAP) recordAuthentication(key string, err error) {
@@ -256,28 +264,6 @@ func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 		slog.String("username_masked", maskedUsername),
 		slog.String("client_ip_masked", maskSensitiveData(clientIP)))
 
-	c, err := l.GetConnectionContext(ctx)
-	if err != nil {
-		return nil, connectionError("SAM account", "authentication", err)
-	}
-	defer func() {
-		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
-			l.logger.Debug("connection_close_error",
-				slog.String("operation", "CheckPasswordForSAMAccountName"),
-				slog.String("error", releaseErr.Error()))
-		}
-	}()
-
-	// Check for context cancellation before user lookup
-	select {
-	case <-ctx.Done():
-		l.logger.Debug("authentication_cancelled_before_user_lookup",
-			slog.String("username_masked", maskedUsername),
-			slog.String("error", ctx.Err().Error()))
-		return nil, fmt.Errorf("authentication cancelled for user %s: %w", sAMAccountName, WrapLDAPError("CheckPasswordForSAMAccountName", l.config.Server, ctx.Err()))
-	default:
-	}
-
 	// Timing attack mitigation: Always perform both user lookup and bind attempt
 	// to ensure constant time behavior regardless of whether user exists
 	user, userLookupErr := l.FindUserBySAMAccountNameContext(ctx, sAMAccountName)
@@ -291,6 +277,24 @@ func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 		return nil, fmt.Errorf("authentication cancelled before bind for user %s: %w", sAMAccountName, WrapLDAPError("CheckPasswordForSAMAccountName", l.config.Server, ctx.Err()))
 	default:
 	}
+
+	if noConnection(userLookupErr) {
+		return nil, connectionError("SAM account", "authentication", userLookupErr)
+	}
+
+	// The lookup has given its connection back, so the check never holds one
+	// while it waits for another.
+	c, err := l.GetConnectionContext(ctx)
+	if err != nil {
+		return nil, connectionError("SAM account", "authentication", err)
+	}
+	defer func() {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
+			l.logger.Debug("connection_close_error",
+				slog.String("operation", "CheckPasswordForSAMAccountName"),
+				slog.String("error", releaseErr.Error()))
+		}
+	}()
 
 	_, credPassword := creds.GetCredentials()
 
@@ -405,28 +409,6 @@ func (l *LDAP) CheckPasswordForDNContext(ctx context.Context, dn, password strin
 		slog.String("dn_masked", maskedDN),
 		slog.String("client_ip_masked", maskSensitiveData(clientIP)))
 
-	c, err := l.GetConnectionContext(ctx)
-	if err != nil {
-		return nil, connectionError("DN", "authentication", err)
-	}
-	defer func() {
-		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
-			l.logger.Debug("connection_close_error",
-				slog.String("operation", "CheckPasswordForDN"),
-				slog.String("error", releaseErr.Error()))
-		}
-	}()
-
-	// Check for context cancellation before user lookup
-	select {
-	case <-ctx.Done():
-		l.logger.Debug("authentication_cancelled_before_user_lookup",
-			slog.String("dn_masked", maskedDN),
-			slog.String("error", ctx.Err().Error()))
-		return nil, fmt.Errorf("authentication cancelled for DN %s: %w", dn, WrapLDAPError("CheckPasswordForDN", l.config.Server, ctx.Err()))
-	default:
-	}
-
 	// Timing attack mitigation (#219): always follow the lookup with a bind and
 	// the service rebind so existent and non-existent DNs take the same number
 	// of network round-trips, mirroring the sAMAccountName path.
@@ -441,6 +423,24 @@ func (l *LDAP) CheckPasswordForDNContext(ctx context.Context, dn, password strin
 		return nil, fmt.Errorf("authentication cancelled before bind for DN %s: %w", dn, WrapLDAPError("CheckPasswordForDN", l.config.Server, ctx.Err()))
 	default:
 	}
+
+	if noConnection(userLookupErr) {
+		return nil, connectionError("DN", "authentication", userLookupErr)
+	}
+
+	// The lookup has given its connection back, so the check never holds one
+	// while it waits for another.
+	c, err := l.GetConnectionContext(ctx)
+	if err != nil {
+		return nil, connectionError("DN", "authentication", err)
+	}
+	defer func() {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
+			l.logger.Debug("connection_close_error",
+				slog.String("operation", "CheckPasswordForDN"),
+				slog.String("error", releaseErr.Error()))
+		}
+	}()
 
 	_, credPassword := creds.GetCredentials()
 	if userLookupErr != nil {
