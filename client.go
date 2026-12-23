@@ -227,11 +227,14 @@ func New(config Config, username, password string, opts ...Option) (*LDAP, error
 			slog.Duration("timeout", config.Resilience.CircuitBreaker.Timeout))
 	}
 
+	// The pool and the connection check share the operation timeout, so New as a
+	// whole ends with it.
+	ctx, cancel := client.withOperationTimeout(context.Background())
+	defer cancel()
+
 	// Initialize connection pool if configured
 	if config.Pool != nil {
-		if err := client.openPool(start); err != nil {
-			return nil, fmt.Errorf("failed to initialize LDAP client: %w", err)
-		}
+		client.openPool(ctx, start)
 	}
 
 	// Initialize performance monitor if metrics are enabled
@@ -256,18 +259,7 @@ func New(config Config, username, password string, opts ...Option) (*LDAP, error
 
 	// Verify the server answers, unless the caller asked not to.
 	if !config.SkipConnectionCheck {
-		conn, err := client.GetConnection()
-		if err == nil {
-			// The check took a connection out of the pool; without this it stays
-			// checked out for the life of the client, so ActiveConnections never
-			// falls back to zero and one slot of MaxConnections is gone.
-			if releaseErr := client.ReleaseConnection(conn); releaseErr != nil {
-				logger.Warn("initial_connection_release_failed",
-					slog.String("server", config.Server),
-					slog.String("error", releaseErr.Error()))
-			}
-		}
-		if err != nil {
+		if err := client.checkConnection(ctx); err != nil {
 			logger.Error("ldap_client_initialization_failed",
 				slog.String("server", config.Server),
 				slog.String("error", err.Error()),

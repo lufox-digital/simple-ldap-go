@@ -829,7 +829,7 @@ type PoolConfig struct {
 }
 ```
 
-`ConnectionTimeout` (default 30 seconds) ends the setup of a pooled connection: the dial, the TLS handshake and the bind together. An operation timeout set with `WithTimeout(connectionTimeout, operationTimeout)` or `WithConnectionOptions` ends the setup of every connection, pooled or not, when it is shorter, and also each bind that verifies a password. A context with an earlier deadline ends them earlier. The error satisfies `errors.Is(err, context.DeadlineExceeded)`. Without an operation timeout and without a deadline on the context, an unpooled dial and a bind end after 60 seconds each. The operation timeout does not limit searches and writes; pass a context with a deadline to their `Context` variants.
+`ConnectionTimeout` (default 30 seconds) ends the setup of a pooled connection: the dial, the TLS handshake and the bind together. An operation timeout set with `WithTimeout(connectionTimeout, operationTimeout)` or `WithConnectionOptions` ends the setup of every connection, pooled or not, when it is shorter. It also ends each bind that verifies a password, and `New` as a whole, including the minimum connections of the pool and the direct connection `New` tries when the pool cannot be opened. A context with an earlier deadline ends them earlier. The error satisfies `errors.Is(err, context.DeadlineExceeded)`. Without an operation timeout and without a deadline on the context, an unpooled dial and a bind end after 60 seconds each. The operation timeout does not limit searches and writes; pass a context with a deadline to their `Context` variants.
 
 #### CacheConfig
 ```go

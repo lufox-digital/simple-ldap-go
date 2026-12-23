@@ -160,8 +160,8 @@ func WithDialOptions(dialOpts ...ldap.DialOpt) Option {
 //
 // The connectionTimeout ends the dial, with the TLS handshake for ldaps://.
 // The operationTimeout ends the whole setup of a connection, that is the dial
-// and the bind together, and each bind that verifies a password. New and the
-// connection pool then return an error that satisfies
+// and the bind together, New as a whole with the minimum connections of its
+// pool, and each bind that verifies a password. The error then satisfies
 // errors.Is(err, context.DeadlineExceeded). A context with an earlier deadline
 // ends them earlier. Searches and writes are not limited by the
 // operationTimeout; pass a context with a deadline to their Context variants.

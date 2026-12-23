@@ -276,6 +276,164 @@ func TestNew_SilentPoolIsNotRetried(t *testing.T) {
 	assert.Equal(t, int32(1), listener.accepted.Load())
 }
 
+// New as a whole ends at the operation timeout, also when a connection of the
+// pool gives up earlier: the direct connection gets the time that is left.
+func TestNew_PoolAndDirectConnectionShareTheLimit(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct{ connection, operation time.Duration }{
+		"equal":                          {time.Second, time.Second},
+		"pool connection gives up first": {time.Second, 2 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			listener := newSilentListener(t, nil)
+			start := time.Now()
+			_, err := New(Config{
+				Server: "ldap://" + listener.Addr().String(), BaseDN: "DC=example,DC=com",
+				Pool: &PoolConfig{MaxConnections: 2, MinConnections: 2, ConnectionTimeout: tt.connection},
+			}, setupUser, setupPassword, WithTimeout(time.Minute, tt.operation))
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.InDelta(t, tt.operation.Seconds(), time.Since(start).Seconds(), 0.7)
+			listener.assertClientClosed(t)
+		})
+	}
+}
+
+// newFirstStallsServer starts an ldaps:// front for server that never answers
+// the TLS handshake of the first connection.
+func newFirstStallsServer(t *testing.T, server *fakeLDAPServer) string {
+	t.Helper()
+	serverTLS, _ := testTLS()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for first := true; ; first = false {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			if first {
+				go func() {
+					_, _ = io.Copy(io.Discard, conn)
+					_ = conn.Close()
+				}()
+				continue
+			}
+			go forwardWithoutBinds(tls.Server(conn, serverTLS), server.listener.Addr().String(),
+				func(int, string) bool { return false })
+		}
+	}()
+	return "ldaps://" + listener.Addr().String()
+}
+
+// A dial that ends at its own connection timeout is no operation timeout: New
+// goes on with a direct connection.
+func TestNew_DialTimeoutOfThePoolFallsBack(t *testing.T) {
+	t.Parallel()
+
+	url := newFirstStallsServer(t, newFakeLDAPServer(t, func(fakeSearch) fakeResult { return fakeResult{} }))
+	client, err := New(Config{
+		Server: url, BaseDN: "DC=example,DC=com", Pool: &PoolConfig{MaxConnections: 1, MinConnections: 1},
+	}, setupUser, setupPassword, WithTLS(testClientTLS()), WithTimeout(setupLimit, 5*time.Second))
+	require.NoError(t, err)
+	assert.Nil(t, client.connPool)
+	require.NoError(t, client.Close())
+}
+
+// The limit does not make New fail on a working server whose pool starts
+// empty, or whose health check fails because the base DN is not readable: the
+// connection check opens a connection instead of waiting for an idle one.
+func TestNew_EmptyPoolConnectsWithinTheLimit(t *testing.T) {
+	t.Parallel()
+
+	for name, tt := range map[string]struct {
+		minConnections int
+		result         fakeResult
+	}{
+		"no minimum":           {0, fakeResult{}},
+		"unreadable base DN":   {1, fakeResult{resultCode: ldap.LDAPResultNoSuchObject}},
+		"minimum and readable": {1, fakeResult{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			server := newFakeLDAPServer(t, func(fakeSearch) fakeResult { return tt.result })
+			client, err := New(Config{
+				Server: server.url(), BaseDN: "DC=example,DC=com",
+				Pool: &PoolConfig{MaxConnections: 2, MinConnections: tt.minConnections},
+			}, setupUser, setupPassword, WithTimeout(time.Second, 2*time.Second))
+			require.NoError(t, err)
+			assert.NotNil(t, client.connPool)
+			assert.Zero(t, client.connPool.Stats().ActiveConnections)
+			require.NoError(t, client.Close())
+		})
+	}
+}
+
+// A server that binds but answers no search does not hold New either: the
+// pool's health checks end at the operation timeout.
+func TestNew_UnansweredHealthCheckEnds(t *testing.T) {
+	t.Parallel()
+
+	for name, minConnections := range map[string]int{"warmed": 2, "empty": 0} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			block := make(chan struct{})
+			server := newFakeLDAPServer(t, silentDirectory(block))
+			t.Cleanup(func() { close(block) })
+			start := time.Now()
+			client, err := New(Config{
+				Server: server.url(), BaseDN: "DC=example,DC=com",
+				Pool: &PoolConfig{MaxConnections: 2, MinConnections: minConnections},
+			}, setupUser, setupPassword, WithTimeout(time.Minute, setupLimit))
+			assert.Less(t, time.Since(start), 2*time.Second)
+			if minConnections > 0 {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				return
+			}
+			require.NoError(t, err, "the bind was answered in time")
+			require.NoError(t, client.Close())
+		})
+	}
+}
+
+// Get's check of an idle connection ends with the caller's context, and a
+// context that has already ended costs no connection.
+func TestPoolGet_HealthCheckEndsWithTheContext(t *testing.T) {
+	t.Parallel()
+
+	block := make(chan struct{})
+	var stalled atomic.Bool
+	server := newFakeLDAPServer(t, func(fakeSearch) fakeResult {
+		if stalled.Load() {
+			<-block
+		}
+		return fakeResult{}
+	})
+	pool, err := NewConnectionPool(&PoolConfig{MaxConnections: 1, MinConnections: 1},
+		Config{Server: server.url(), BaseDN: "DC=example,DC=com"}, setupUser, setupPassword, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { close(block) })
+
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 20 {
+		_, err := pool.Get(ended)
+		require.ErrorIs(t, err, context.Canceled)
+	}
+	assert.Equal(t, int32(1), pool.Stats().IdleConnections)
+
+	stalled.Store(true)
+	assertSetupEnds(t, func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), setupLimit)
+		defer cancel()
+		_, err := pool.Get(ctx)
+		return err
+	})
+	require.NoError(t, pool.Close())
+}
+
 // A cancelled context ends a bind that has no other limit.
 func TestConnectionSetup_CancelEndsTheBind(t *testing.T) {
 	t.Parallel()

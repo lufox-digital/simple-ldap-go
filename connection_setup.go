@@ -2,7 +2,6 @@ package ldap
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -129,39 +128,35 @@ func (l *LDAP) bind(ctx context.Context, conn *ldap.Conn, bindDN, bindPassword s
 	return bindContext(ctx, conn, bindDN, bindPassword)
 }
 
-// openPool creates the client's connection pool. A connection of the pool is
-// set up within the operation timeout when that is shorter than the pool's
-// ConnectionTimeout.
+// openPool creates the client's connection pool, within ctx. A connection the
+// pool opens later is set up within the operation timeout when that is shorter
+// than the pool's ConnectionTimeout.
 //
 // A client whose pool cannot be created works with direct connections, so the
-// error is logged only. The exception is a server that let the operation
-// timeout pass: a direct connection would wait for it once more, so unless the
-// caller skips the connection check the error is returned to end New.
-func (l *LDAP) openPool(start time.Time) error {
-	// NewConnectionPool fills its defaults into the config it is given, so it
-	// gets a copy. The log below reads that copy, which is what the pool runs
-	// with; config.Pool still holds what the caller wrote.
+// error is logged only.
+func (l *LDAP) openPool(ctx context.Context, start time.Time) {
+	// The pool fills its defaults into the config it is given, so it gets a
+	// copy. The log below reads that copy, which is what the pool runs with;
+	// config.Pool still holds what the caller wrote.
 	poolConfig := poolConfigFor(l.config.Pool)
-	limited := l.operationTimeout > 0 && (poolConfig.ConnectionTimeout > l.operationTimeout ||
-		poolConfig.ConnectionTimeout <= 0 && l.operationTimeout < defaultPoolConnectionTimeout)
-	if limited {
-		poolConfig.ConnectionTimeout = l.operationTimeout
+	if poolConfig.ConnectionTimeout <= 0 {
+		poolConfig.ConnectionTimeout = defaultPoolConnectionTimeout
+	}
+	if l.operationTimeout > 0 {
+		poolConfig.ConnectionTimeout = min(poolConfig.ConnectionTimeout, l.operationTimeout)
 	}
 
-	pool, err := NewConnectionPool(poolConfig, *l.config, l.user, l.password, l.logger)
+	pool, err := newConnectionPoolContext(ctx, poolConfig, *l.config, l.user, l.password, l.logger)
 	if err != nil {
 		l.logger.Error("connection_pool_initialization_failed",
 			slog.String("server", l.config.Server),
 			slog.String("error", err.Error()),
 			slog.Duration("duration", time.Since(start)))
-		if limited && !l.config.SkipConnectionCheck && errors.Is(err, context.DeadlineExceeded) {
-			return err
-		}
 		// Log error but continue without pool - fallback to direct connections
 		l.logger.Warn("continuing_without_connection_pool",
 			slog.String("server", l.config.Server),
 			slog.String("reason", "pool initialization failed"))
-		return nil
+		return
 	}
 
 	l.connPool = pool
@@ -169,5 +164,41 @@ func (l *LDAP) openPool(start time.Time) error {
 		slog.String("server", l.config.Server),
 		slog.Int("max_connections", poolConfig.MaxConnections),
 		slog.Int("min_connections", poolConfig.MinConnections))
+}
+
+// checkConnection verifies within ctx that the server accepts the client's
+// credentials, and gives the connection back.
+func (l *LDAP) checkConnection(ctx context.Context) error {
+	if l.connPool == nil {
+		conn, err := l.createDirectConnection(ctx)
+		if err != nil {
+			return err
+		}
+		l.logCheckRelease(l.ReleaseConnection(conn))
+		return nil
+	}
+
+	// Get would wait for its GetTimeout when no connection is idle, which is
+	// how a pool without a minimum starts.
+	get := l.connPool.Get
+	if l.connPool.Stats().IdleConnections == 0 {
+		get = l.connPool.createConnection
+	}
+	conn, err := get(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get connection from pool: %w", err)
+	}
+	// The check took a connection out of the pool; without this it stays
+	// checked out for the life of the client, so ActiveConnections never falls
+	// back to zero and one slot of MaxConnections is gone.
+	l.logCheckRelease(l.connPool.putContext(ctx, conn))
 	return nil
+}
+
+func (l *LDAP) logCheckRelease(err error) {
+	if err != nil {
+		l.logger.Warn("initial_connection_release_failed",
+			slog.String("server", l.config.Server),
+			slog.String("error", err.Error()))
+	}
 }
