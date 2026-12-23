@@ -189,6 +189,12 @@ func newConnectionPoolContext(ctx context.Context, config *PoolConfig, ldapConfi
 	if config.GetTimeout <= 0 {
 		config.GetTimeout = 10 * time.Second
 	}
+	if config.LeakDetectionThreshold <= 0 {
+		config.LeakDetectionThreshold = 5 * time.Minute
+	}
+	if config.LeakEvictionThreshold <= 0 {
+		config.LeakEvictionThreshold = 10 * time.Minute
+	}
 
 	pool := &ConnectionPool{
 		config:          config,
