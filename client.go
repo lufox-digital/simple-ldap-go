@@ -61,7 +61,8 @@ type Config struct {
 	TLSConfig        *tls.Config
 
 	// DialTimeout ends the dial, with the TLS handshake for ldaps://. Zero means
-	// 60 seconds. WithTimeout, WithConnectionOptions and a net.Dialer in
+	// 60 seconds. A dial whose context is cancelled before its deadline keeps
+	// its socket until then, although the caller no longer waits. WithTimeout, WithConnectionOptions and a net.Dialer in
 	// DialOptions set their own limit, which comes before this one. The bind is
 	// limited by the operation timeout of WithTimeout and by PoolConfig's
 	// ConnectionTimeout.
@@ -367,7 +368,7 @@ func (l *LDAP) GetConnectionContext(ctx context.Context) (*ldap.Conn, error) {
 				slog.String("server", l.config.Server),
 				slog.String("error", err.Error()),
 				slog.Duration("duration", time.Since(start)))
-			return nil, fmt.Errorf("failed to get connection from pool: %w", err)
+			return nil, bareContextError(ctx, fmt.Errorf("failed to get connection from pool: %w", err))
 		}
 
 		l.logger.Debug("connection_retrieved_from_pool",
@@ -378,7 +379,17 @@ func (l *LDAP) GetConnectionContext(ctx context.Context) (*ldap.Conn, error) {
 	}
 
 	// Create direct connection without pool
-	return l.createDirectConnection(ctx)
+	conn, err := l.createDirectConnection(ctx)
+	return conn, bareContextError(ctx, err)
+}
+
+// bareContextError returns the error of ctx itself when err comes from the end
+// of ctx, because callers compare it with ==, and err otherwise.
+func bareContextError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+		return ctxErr
+	}
+	return err
 }
 
 // GetConnectionProtected returns a new LDAP connection with circuit breaker protection.
@@ -500,13 +511,26 @@ func (l *LDAP) WithCredentials(dn, password string) (*LDAP, error) {
 //	}
 //	defer l.ReleaseConnection(conn)
 func (l *LDAP) ReleaseConnection(conn *ldap.Conn) error {
+	return l.releaseConnectionContext(context.Background(), conn)
+}
+
+// releaseConnectionContext is ReleaseConnection for an operation that was
+// limited by ctx: the pool's health check ends with it. When ctx has ended, a
+// request the server has not answered may still be on the wire. The connection
+// is closed first then: that ends a goroutine that still waits for the answer,
+// and the pool drops a closed connection.
+func (l *LDAP) releaseConnectionContext(ctx context.Context, conn *ldap.Conn) error {
 	if conn == nil {
 		return nil
 	}
 
+	if ctx.Err() != nil {
+		closeBounded(conn)
+	}
+
 	// If connection pool exists, return connection to pool
 	if l.connPool != nil {
-		if err := l.connPool.Put(conn); err != nil {
+		if err := l.connPool.putContext(ctx, conn); err != nil {
 			l.logger.Debug("connection_pool_return_error",
 				slog.String("error", err.Error()))
 			// If Put fails, close the connection directly
@@ -526,20 +550,6 @@ func (l *LDAP) ReleaseConnection(conn *ldap.Conn) error {
 	}
 
 	return nil
-}
-
-// releaseConnectionContext is ReleaseConnection for an operation that was
-// limited by ctx. When ctx has ended, a request the server has not answered may
-// still be on the wire, and the pool's health check would wait up to its own
-// five seconds on the same server. The connection is closed first: that ends a
-// goroutine that still waits for the answer, and Put drops a closed
-// connection. While ctx is live the connection goes back as usual.
-func (l *LDAP) releaseConnectionContext(ctx context.Context, conn *ldap.Conn) error {
-	if conn != nil && ctx.Err() != nil {
-		conn.SetTimeout(closeWait) // a blocked write must not hold Close
-		_ = conn.Close()
-	}
-	return l.ReleaseConnection(conn)
 }
 
 // cacheEnabled returns true if caching is active for this client.

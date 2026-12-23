@@ -152,18 +152,7 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, operation, dn string, includeA
 	if err != nil {
 		return connectionError("unlock", "user", err)
 	}
-	defer func() {
-		if ctx.Err() != nil {
-			// A request the server has not answered may still be on the
-			// wire, the Delete with a goroutine waiting for its answer, and
-			// Put's health check would wait up to its own five seconds on
-			// the same server. Closing the connection ends all of it; the
-			// pool has no call to drop a connection, but Put drops one
-			// whose health check fails, and a closed connection fails it.
-			_ = c.Close()
-		}
-		l.logConnectionReleaseError(operation, l.ReleaseConnection(c))
-	}()
+	defer func() { l.logConnectionReleaseError(operation, l.releaseConnectionContext(ctx, c)) }()
 	search := boundedSearch(ctx, c)
 
 	res, err := search(ldap.NewSearchRequest(
