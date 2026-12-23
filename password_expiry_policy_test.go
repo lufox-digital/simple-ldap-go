@@ -55,7 +55,7 @@ func TestPasswordExpiryFor_PolicyVisibility(t *testing.T) {
 		{name: "policy refused", dir: lockDirectory{policyCode: ldap.LDAPResultInsufficientAccessRights}, want: unreadable},
 		{name: "policy not disclosed", dir: lockDirectory{}, want: unreadable},
 		{name: "policy search returns no entry", hidden: true, want: unreadable},
-		{name: "policy missing", dir: lockDirectory{matchedDN: "dc=example,dc=com"}, wantErr: ErrPasswordPolicyNotFound},
+		{name: "policy missing", dir: lockDirectory{matchedDN: "dc=example,dc=com"}, want: PasswordExpiry{Status: PasswordNeverExpires}},
 		{name: "policy read fails", dir: lockDirectory{policyCode: ldap.LDAPResultBusy}, wantErr: errBusyMatcher},
 		{name: "probe fails", dir: lockDirectory{policy: []fakeAttr{}, probeCode: ldap.LDAPResultBusy}, wantErr: errBusyMatcher},
 	}

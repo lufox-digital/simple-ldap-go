@@ -106,3 +106,33 @@ func TestIntegrationPasswordExpiry_MaxAgeOutsideInt(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, PasswordExpiry{Status: PasswordNeverExpires}, got)
 }
+
+// TestIntegrationPasswordExpiry_MissingNamedPolicy: slapd applies no policy
+// to an account whose pwdPolicySubentry names a deleted entry, also when a
+// default policy exists, and accepts a password that is too old under both.
+func TestIntegrationPasswordExpiry_MissingNamedPolicy(t *testing.T) {
+	tc := SetupTestContainer(t)
+	defer tc.Close(t)
+
+	client, _, data := ppolicyFixture(t, tc, time.Second)
+	gone := addPolicy(t, tc, "gone", map[string]string{"pwdMaxAge": "1"})
+	assignPolicy(t, tc, data.ValidUserDN, gone)
+	time.Sleep(2500 * time.Millisecond) // the overlay counts whole seconds
+	err := bindAs(t, tc, data.ValidUserDN, "FreshPassword123!")
+	require.True(t, ldap.IsErrorWithCode(err, ldap.LDAPResultInvalidCredentials), "control: the password has expired, got %v", err)
+
+	admin := adminConn(t, tc)
+	defer func() { _ = admin.Close() }()
+	require.NoError(t, admin.Del(ldap.NewDelRequest(gone, nil)), "delete the policy")
+	require.NoError(t, bindAs(t, tc, data.ValidUserDN, "FreshPassword123!"), "slapd applies no policy")
+
+	user, err := client.FindUserByDNContext(t.Context(), data.ValidUserDN)
+	require.NoError(t, err)
+	got, err := client.PasswordExpiryFor(t.Context(), user)
+	require.NoError(t, err)
+	assert.Equal(t, PasswordExpiry{Status: PasswordNeverExpires}, got)
+
+	due, err := client.UsersWithExpiringPasswords(t.Context(), time.Hour)
+	require.NoError(t, err, "one missing policy does not end the scan")
+	assert.Empty(t, due)
+}

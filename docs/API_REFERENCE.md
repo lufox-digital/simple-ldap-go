@@ -340,7 +340,7 @@ type PasswordExpiry struct {
 - `PasswordExpiryNoPolicy`: neither `pwdPolicySubentry` nor `Config.PasswordPolicyDN` names a policy.
 - `PasswordExpiryPolicyNotReadable`: the bound account may not read the policy entry (`noSuchObject` without a matched DN, `insufficientAccessRights`, or no entry returned), or `pwdMaxAge` shows no value and is not provably absent.
 
-On OpenLDAP `PasswordNeverExpires` needs a `pwdMaxAge` of 0, one outside the 32-bit integer range (the overlay then applies no policy), or one that is provably absent: a base search with the filter `(!(pwdMaxAge=*))` matches the policy entry, which needs a bound account that may search the attribute. A policy entry that does not exist (`noSuchObject` with a matched DN) gives `ErrPasswordPolicyNotFound`. The policy read ends when the context ends.
+On OpenLDAP `PasswordNeverExpires` needs a `pwdMaxAge` of 0, one outside the 32-bit integer range (the overlay then applies no policy), or one that is provably absent: a base search with the filter `(!(pwdMaxAge=*))` matches the policy entry, which needs a bound account that may search the attribute. A policy entry that does not exist (`noSuchObject` with a matched DN) gives `PasswordNeverExpires` when the user's `pwdPolicySubentry` names it, since the overlay then applies no policy, and `ErrPasswordPolicyNotFound` when `Config.PasswordPolicyDN` does. The policy read ends when the context ends.
 
 #### `UsersWithExpiringPasswords`
 ```go

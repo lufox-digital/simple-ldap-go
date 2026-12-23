@@ -188,7 +188,10 @@ func newPolicyCache() *policyCache {
 // proven absent, insufficientAccessRights, a base search without an entry,
 // and noSuchObject without a matched DN, which is OpenLDAP's answer for an
 // entry it does not disclose. A noSuchObject that names a matched DN proves
-// that the policy entry does not exist and gives ErrPasswordPolicyNotFound.
+// that the policy entry does not exist. For a policy named by the entry's
+// pwdPolicySubentry that gives PasswordNeverExpires, since the overlay then
+// applies no policy; for Config.PasswordPolicyDN it gives
+// ErrPasswordPolicyNotFound.
 //
 // The policy read ends when ctx ends. A pwdMaxAge the bound account can read
 // is kept for the life of the client; an unreadable policy is read again on
@@ -254,6 +257,10 @@ func (l *LDAP) expiryUnderPolicy(user *User, maxAgeOf func(policyDN string) (tim
 	maxAge, err := maxAgeOf(policyDN)
 	if errors.Is(err, ErrPasswordPolicyNotReadable) {
 		return PasswordExpiry{Status: PasswordExpiryUnknown, Reason: PasswordExpiryPolicyNotReadable}, nil
+	}
+	if user.PasswordPolicyDN != "" && errors.Is(err, ErrPasswordPolicyNotFound) {
+		// The overlay then applies no policy, not its default one.
+		return PasswordExpiry{Status: PasswordNeverExpires}, nil
 	}
 	if err != nil {
 		return PasswordExpiry{}, err
