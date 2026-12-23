@@ -244,13 +244,7 @@ func (l *LDAP) checkConnection(ctx context.Context) error {
 		return nil
 	}
 
-	// Get would wait for its GetTimeout when no connection is idle, which is
-	// how a pool without a minimum starts.
-	get := l.connPool.Get
-	if l.connPool.Stats().IdleConnections == 0 {
-		get = l.connPool.createConnection
-	}
-	conn, err := get(ctx)
+	conn, err := l.connPool.Get(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get connection from pool: %w", l.clientBindError(err))
 	}

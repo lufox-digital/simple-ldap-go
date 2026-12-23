@@ -34,6 +34,7 @@ func newTestPool(config *PoolConfig) *ConnectionPool {
 		healthCheckStop: make(chan struct{}),
 		cleanupStop:     make(chan struct{}),
 		connMap:         make(map[*ldap.Conn]*pooledConnection),
+		freed:           make(chan struct{}),
 	}
 }
 
@@ -1003,8 +1004,8 @@ func TestGetContextCancelled(t *testing.T) {
 	})
 }
 
-func TestGetTimesOutAndCreatesConnection(t *testing.T) {
-	t.Run("Get times out waiting for available and tries to create", func(t *testing.T) {
+func TestGetCreatesConnection(t *testing.T) {
+	t.Run("Get tries to create a connection when none is available", func(t *testing.T) {
 		pool := newTestPool(&PoolConfig{
 			MaxConnections:    5,
 			MinConnections:    0,
@@ -1014,7 +1015,6 @@ func TestGetTimesOutAndCreatesConnection(t *testing.T) {
 
 		ctx := context.Background()
 		conn, err := pool.Get(ctx)
-		// Will timeout waiting for available, then try createConnection which will fail
 		assert.Nil(t, conn)
 		assert.Error(t, err) // Connection refused on 127.0.0.1:1
 	})
