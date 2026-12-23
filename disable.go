@@ -120,9 +120,33 @@ func (l *LDAP) EnableComputerContext(ctx context.Context, dn string) error {
 // covered by the offline-server connection-error test in disable_test.go.
 func (l *LDAP) updateUACBit(ctx context.Context, dn string, bit uint32, set bool, notFoundErr error) (err error) {
 	defer func() { err = matchContextErrors(err) }()
+	entry, err := l.readUAC(ctx, dn, notFoundErr)
+	if err != nil {
+		return err
+	}
+
+	_, next, changed, applyErr := applyUACBitToEntry(entry, bit, set)
+	if applyErr != nil {
+		return applyErr
+	}
+	if !changed {
+		// Already in the desired state — nothing to do. Writing the
+		// same value is harmless but we skip the round-trip.
+		return nil
+	}
+
+	return l.ModifyUserContext(ctx, dn, map[string][]string{
+		"userAccountControl": {strconv.FormatUint(uint64(next), 10)},
+	})
+}
+
+// readUAC reads the entry dn with its userAccountControl. It gives its connection
+// back before it returns, so that updateUACBit does not hold one while
+// ModifyUserContext waits for another.
+func (l *LDAP) readUAC(ctx context.Context, dn string, notFoundErr error) (*ldap.Entry, error) {
 	conn, err := l.GetConnectionContext(ctx)
 	if err != nil {
-		return connectionError("modify", "uac", err)
+		return nil, connectionError("modify", "uac", err)
 	}
 	defer func() {
 		l.logConnectionReleaseError("updateUACBit", l.releaseConnectionContext(ctx, conn))
@@ -142,24 +166,7 @@ func (l *LDAP) updateUACBit(ctx context.Context, dn string, bit uint32, set bool
 	// because there is at most one entry by definition (ScopeBaseObject
 	// + SizeLimit=1) and paging adds an unnecessary control round-trip.
 	sr, searchErr := boundedSearch(ctx, conn)(searchReq)
-	entry, mapErr := classifyUACSearchResult(sr, searchErr, dn, notFoundErr, l.config.Server)
-	if mapErr != nil {
-		return mapErr
-	}
-
-	_, next, changed, applyErr := applyUACBitToEntry(entry, bit, set)
-	if applyErr != nil {
-		return applyErr
-	}
-	if !changed {
-		// Already in the desired state — nothing to do. Writing the
-		// same value is harmless but we skip the round-trip.
-		return nil
-	}
-
-	return l.ModifyUserContext(ctx, dn, map[string][]string{
-		"userAccountControl": {strconv.FormatUint(uint64(next), 10)},
-	})
+	return classifyUACSearchResult(sr, searchErr, dn, notFoundErr, l.config.Server)
 }
 
 // logConnectionReleaseError emits a debug log line when releasing a
