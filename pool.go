@@ -1188,6 +1188,22 @@ func (p *ConnectionPool) recoverFromLeak(conn *pooledConnection) error {
 	return nil
 }
 
+// claimLeak takes a connection that detectLeakedConnections reported out of the
+// checked-out connections, so that a late Put no longer finds it. It returns
+// false when the connection is no leak any more: while the monitor handled the
+// ones before it, the caller gave it back, and another caller may have checked
+// it out since, which starts its time anew.
+func (p *ConnectionPool) claimLeak(conn *pooledConnection) bool {
+	p.connMapMu.Lock()
+	defer p.connMapMu.Unlock()
+
+	if p.connMap[conn.conn] != conn || time.Since(conn.checkedOutAt) <= p.config.LeakEvictionThreshold {
+		return false
+	}
+	delete(p.connMap, conn.conn)
+	return true
+}
+
 // monitorLeaks runs periodically to detect and recover from connection leaks
 func (p *ConnectionPool) monitorLeaks() {
 	if !p.config.EnableSelfHealing {
@@ -1203,6 +1219,9 @@ func (p *ConnectionPool) monitorLeaks() {
 		slog.Int("count", len(leaked)))
 
 	for _, conn := range leaked {
+		if !p.claimLeak(conn) {
+			continue
+		}
 		if err := p.recoverFromLeak(conn); err != nil {
 			p.logger.Error("leak_recovery_failed",
 				slog.String("connection_id", fmt.Sprintf("%p", conn.conn)),
