@@ -63,6 +63,10 @@ type Config struct {
 	// the defaults of crypto/tls, which trust the system's CAs. A TLS
 	// configuration from WithTLS, WithDialOptions or DialOptions replaces it as
 	// a whole. An ldap:// connection is not encrypted, with or without it.
+	//
+	// The client reads the configuration at every dial, also in the
+	// background, so do not change it after New. New logs a warning when it
+	// sets InsecureSkipVerify.
 	TLSConfig *tls.Config
 
 	// DialTimeout ends the dial, with the TLS handshake for ldaps://. Zero means
@@ -94,6 +98,8 @@ type Config struct {
 	DialOptions []ldap.DialOpt
 	// dialer is the one setDialTimeout added to DialOptions last.
 	dialer *net.Dialer
+	// optionTLS is the configuration WithTLS added to DialOptions last.
+	optionTLS *tls.Config
 
 	// SearchPageSize is the page size of the paged searches behind
 	// FindUsers, FindGroups and FindComputers and their Context variants,
@@ -216,6 +222,8 @@ func New(config Config, username, password string, opts ...Option) (*LDAP, error
 			slog.String("server", config.Server),
 			slog.String("hint", "no cache and no metrics: set EnableCache, EnableMetrics or EnableOptimizations to enable them"))
 	}
+
+	client.warnUnverifiedCertificate()
 
 	// Initialize cache if enabled.
 	// config.Cache may have been set by the caller or by a WithCache option
