@@ -103,8 +103,9 @@ func TestPasswordExpiryFor_ReasonWithoutPolicyRead(t *testing.T) {
 	}
 }
 
-// TestPasswordExpiryFor_UnreadablePolicyIsReadAgain: access granted later is
-// seen by the same client.
+// TestPasswordExpiryFor_UnreadablePolicyIsReadAgain: an unreadable policy is
+// remembered for policyRecheckAfter, and access granted later is then seen by
+// the same client.
 func TestPasswordExpiryFor_UnreadablePolicyIsReadAgain(t *testing.T) {
 	t.Parallel()
 
@@ -114,10 +115,19 @@ func TestPasswordExpiryFor_UnreadablePolicyIsReadAgain(t *testing.T) {
 	client := newFakeOpenLDAPClient(t, newFakeLDAPServer(t, func(req fakeSearch) fakeResult { return (<-dirs).handle(req) }))
 	user := &User{PwdChangedAt: 1750000000, PasswordPolicyDN: lockPolicyDN}
 
-	for _, want := range []PasswordExpiryStatus{PasswordExpiryUnknown, PasswordExpires} {
+	start := time.Now()
+	for _, step := range []struct {
+		after time.Duration
+		want  PasswordExpiryStatus
+	}{
+		{0, PasswordExpiryUnknown},
+		{policyRecheckAfter - time.Second, PasswordExpiryUnknown},
+		{policyRecheckAfter, PasswordExpires},
+	} {
+		client.policies.now = func() time.Time { return start.Add(step.after) }
 		got, err := client.PasswordExpiryFor(context.Background(), user)
 		require.NoError(t, err)
-		assert.Equal(t, want, got.Status)
+		assert.Equal(t, step.want, got.Status, "after %v", step.after)
 	}
 }
 

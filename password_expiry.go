@@ -157,15 +157,29 @@ func (e *UnresolvedExpiryError) Error() string {
 // Unwrap makes errors.Is match ErrPasswordPolicyNotReadable.
 func (e *UnresolvedExpiryError) Unwrap() error { return ErrPasswordPolicyNotReadable }
 
+// policyRecheckAfter is how long the client keeps an answer that a change of
+// access rights or of the directory can overturn, such as an unreadable or a
+// missing policy, so that asking for many users does not repeat the request.
+const policyRecheckAfter = time.Minute
+
 // policyCache memoises pwdMaxAge per policy DN so that scanning a directory
-// costs one lookup per distinct policy rather than one per user.
+// costs one lookup per distinct policy rather than one per user. A policy that
+// cannot be read or does not exist is remembered for policyRecheckAfter.
 type policyCache struct {
+	now    func() time.Time
 	mu     sync.Mutex
 	maxAge map[string]time.Duration
+	failed map[string]policyFailure
+}
+
+// policyFailure is the error of a policy read, kept until the given time.
+type policyFailure struct {
+	err   error
+	until time.Time
 }
 
 func newPolicyCache() *policyCache {
-	return &policyCache{maxAge: make(map[string]time.Duration)}
+	return &policyCache{now: time.Now, maxAge: make(map[string]time.Duration), failed: make(map[string]policyFailure)}
 }
 
 // PasswordExpiryFor reports when the given user's password expires.
@@ -193,10 +207,11 @@ func newPolicyCache() *policyCache {
 // applies no policy; for Config.PasswordPolicyDN it gives
 // ErrPasswordPolicyNotFound.
 //
+// Readable answers are kept for the life of the client, and an unreadable or
+// missing policy for one minute, so access granted later is seen after that.
+//
 // The policy read ends when ctx ends, and the error then matches the standard
-// context error and ErrContextDeadlineExceeded or ErrContextCancelled. A pwdMaxAge the bound account can read
-// is kept for the life of the client; an unreadable policy is read again on
-// the next call.
+// context error and ErrContextDeadlineExceeded or ErrContextCancelled.
 func (l *LDAP) PasswordExpiryFor(ctx context.Context, user *User) (PasswordExpiry, error) {
 	if user == nil {
 		return PasswordExpiry{}, fmt.Errorf("password expiry: %w", ErrUserNotFound)
@@ -231,15 +246,6 @@ func activeDirectoryExpiry(user *User) PasswordExpiry {
 
 // ppolicyExpiry resolves expiry from pwdChangedTime and the governing policy.
 func (l *LDAP) ppolicyExpiry(ctx context.Context, user *User) (PasswordExpiry, error) {
-	return l.expiryUnderPolicy(user, func(policyDN string) (time.Duration, error) {
-		return l.passwordMaxAge(ctx, policyDN)
-	})
-}
-
-// expiryUnderPolicy is ppolicyExpiry with the read of pwdMaxAge given by
-// maxAgeOf, whose error matches ErrPasswordPolicyNotReadable for a policy the
-// bound account may not read.
-func (l *LDAP) expiryUnderPolicy(user *User, maxAgeOf func(policyDN string) (time.Duration, error)) (PasswordExpiry, error) {
 	if user.PwdChangedAt == 0 {
 		// No ppolicy state on the entry: either the overlay is absent or the
 		// password predates it. Reporting "unknown" is the honest answer —
@@ -255,7 +261,7 @@ func (l *LDAP) expiryUnderPolicy(user *User, maxAgeOf func(policyDN string) (tim
 		return PasswordExpiry{Status: PasswordExpiryUnknown, Reason: PasswordExpiryNoPolicy}, nil
 	}
 
-	maxAge, err := maxAgeOf(policyDN)
+	maxAge, err := l.passwordMaxAge(ctx, policyDN)
 	if errors.Is(err, ErrPasswordPolicyNotReadable) {
 		return PasswordExpiry{Status: PasswordExpiryUnknown, Reason: PasswordExpiryPolicyNotReadable}, nil
 	}
@@ -279,11 +285,15 @@ func (l *LDAP) expiryUnderPolicy(user *User, maxAgeOf func(policyDN string) (tim
 
 // passwordMaxAge reads pwdMaxAge from a ppolicy entry, caching the result. It
 // returns 0 for a policy that provably holds none, and an error matching
-// ErrPasswordPolicyNotReadable, which is not cached, for one the bound account
-// may not read.
+// ErrPasswordPolicyNotReadable for one the bound account may not read or
+// ErrPasswordPolicyNotFound for one that does not exist; these two errors are
+// cached for policyRecheckAfter.
 func (l *LDAP) passwordMaxAge(ctx context.Context, policyDN string) (time.Duration, error) {
 	if cached, ok := l.policies.get(policyDN); ok {
 		return cached, nil
+	}
+	if err := l.policies.failure(policyDN); err != nil {
+		return 0, err
 	}
 
 	var maxAge time.Duration
@@ -293,7 +303,12 @@ func (l *LDAP) passwordMaxAge(ctx context.Context, policyDN string) (time.Durati
 		return err
 	})
 	if err != nil {
-		return 0, fmt.Errorf("read password policy %q: %w", policyDN, err)
+		err = fmt.Errorf("read password policy %q: %w", policyDN, err)
+		if errors.Is(err, ErrPasswordPolicyNotReadable) || errors.Is(err, ErrPasswordPolicyNotFound) {
+			l.policies.putFailure(policyDN, err)
+		}
+
+		return 0, err
 	}
 	l.policies.put(policyDN, maxAge)
 
@@ -441,6 +456,32 @@ func (c *policyCache) put(dn string, d time.Duration) {
 	c.maxAge[dn] = d
 }
 
+// failure returns the remembered error of the policy dn, or nil.
+func (c *policyCache) failure(dn string) error {
+	if c == nil {
+		return nil
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	f, ok := c.failed[dn]
+	if !ok || !c.now().Before(f.until) {
+		return nil
+	}
+
+	return f.err
+}
+
+func (c *policyCache) putFailure(dn string, err error) {
+	if c == nil {
+		return
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.failed[dn] = policyFailure{err: err, until: c.now().Add(policyRecheckAfter)}
+}
+
 // UsersWithExpiringPasswords returns the enabled users whose password expires
 // within the given window, oldest deadline first.
 //
@@ -473,27 +514,8 @@ func (l *LDAP) UsersWithExpiringPasswords(ctx context.Context, within time.Durat
 
 	deadline := time.Now().UTC().Add(within)
 
-	// The client's cache does not keep an unreadable policy, so the scan
-	// remembers it: one read per policy, not one per user.
-	unreadable := make(map[string]error)
-	maxAgeOf := func(policyDN string) (time.Duration, error) {
-		if err, ok := unreadable[policyDN]; ok {
-			return 0, err
-		}
-		maxAge, err := l.passwordMaxAge(ctx, policyDN)
-		if errors.Is(err, ErrPasswordPolicyNotReadable) {
-			unreadable[policyDN] = err
-		}
-
-		return maxAge, err
-	}
-
 	return collectExpiring(users, deadline, func(u *User) (PasswordExpiry, error) {
-		if l.config.IsActiveDirectory {
-			return activeDirectoryExpiry(u), nil
-		}
-
-		return l.expiryUnderPolicy(u, maxAgeOf)
+		return l.PasswordExpiryFor(ctx, u)
 	})
 }
 

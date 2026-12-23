@@ -109,6 +109,59 @@ func TestUsersWithExpiringPasswords_MissingPolicy(t *testing.T) {
 	require.ErrorIs(t, err, ErrPasswordPolicyNotFound, "a missing default policy is a configuration error")
 }
 
+// TestPasswordExpiryFor_LoopNeedsFewConnections: calls for many users reuse
+// the answers about policies and policy names, also negative ones; without a
+// pool every request that is not saved dials and binds.
+func TestPasswordExpiryFor_LoopNeedsFewConnections(t *testing.T) {
+	t.Parallel()
+
+	const refusedDN, missingDN = "cn=refused,dc=example,dc=com", "cn=missing,dc=example,dc=com"
+	dir := expiryDirectory{
+		policies: map[string][]fakeAttr{defaultPolicyDN: maxAgeAttr("3600")},
+		answers: map[string]fakeResult{
+			refusedDN: {resultCode: ldap.LDAPResultInsufficientAccessRights},
+			missingDN: {resultCode: ldap.LDAPResultNoSuchObject, matchedDN: "dc=example,dc=com"},
+		},
+	}
+	for i := range 200 {
+		dir.users = append(dir.users, fmt.Sprintf("uid=u%03d,ou=people,dc=example,dc=com", i))
+	}
+
+	for name, tt := range map[string]struct {
+		policyDN string
+		hidden   []string
+		want     string
+		max      int
+	}{
+		"unreadable policy": {policyDN: refusedDN, want: "unknown", max: 1},
+		"missing policy":    {policyDN: missingDN, want: "never-expires", max: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := dir
+			dir.hidden = tt.hidden
+			client, server := dir.client(t)
+			before := server.connections()
+			for _, dn := range dir.users {
+				user := changedUser(dn)
+				user.PasswordPolicyDN = tt.policyDN
+				got, err := client.PasswordExpiryFor(context.Background(), user)
+				require.NoError(t, err)
+				require.Equal(t, tt.want, got.Status.String(), dn)
+			}
+			assert.LessOrEqual(t, server.connections()-before, tt.max)
+		})
+	}
+}
+
+// connections returns the number of connections accepted so far.
+func (s *fakeLDAPServer) connections() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.conns
+}
+
 // TestPasswordExpiryFor_ContextErrorsMatchBothNames: an ended context matches
 // the standard error and the library's own, whichever request it ends.
 func TestPasswordExpiryFor_ContextErrorsMatchBothNames(t *testing.T) {
