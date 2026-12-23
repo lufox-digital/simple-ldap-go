@@ -58,7 +58,12 @@ type Config struct {
 	// Directory reports expiry per user without it. Empty means expiry is
 	// reported as unknown rather than guessed.
 	PasswordPolicyDN string
-	TLSConfig        *tls.Config
+
+	// TLSConfig applies to every ldaps:// connection of the client. Nil means
+	// the defaults of crypto/tls, which trust the system's CAs. A TLS
+	// configuration from WithTLS, WithDialOptions or DialOptions replaces it as
+	// a whole. An ldap:// connection is not encrypted, with or without it.
+	TLSConfig *tls.Config
 
 	// DialTimeout ends the dial, with the TLS handshake for ldaps://. Zero means
 	// 60 seconds. A dial whose context is cancelled before its deadline keeps

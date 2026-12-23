@@ -30,7 +30,8 @@ func WithLogger(logger *slog.Logger) Option {
 }
 
 // WithTLS configures TLS settings for secure LDAP connections.
-// This option allows fine-grained control over TLS configuration.
+// This option allows fine-grained control over TLS configuration. It comes
+// before Config.TLSConfig; nil leaves that in place.
 //
 // Example:
 //
