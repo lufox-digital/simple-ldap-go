@@ -518,6 +518,19 @@ func TestCheckPassword_UnansweredRebindDropsTheConnection(t *testing.T) {
 	assert.Equal(t, int32(1), client.connPool.Stats().TotalConnections)
 }
 
+// A pool that cannot open its minimum of connections closes those it opened.
+func TestNewConnectionPool_FailedWarmupClosesTheOpenedConnections(t *testing.T) {
+	t.Parallel()
+
+	server := newFakeLDAPServer(t, func(fakeSearch) fakeResult { return fakeResult{} })
+	filter := newBindFilter(t, server, func(conn, _ int, _ string) bool { return conn == 2 })
+	_, err := NewConnectionPool(&PoolConfig{MaxConnections: 2, MinConnections: 2, ConnectionTimeout: setupLimit},
+		Config{Server: "ldap://" + filter.Addr().String()}, setupUser, setupPassword, nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Eventually(t, func() bool { return filter.open.Load() == 0 }, setupSlack, 5*time.Millisecond,
+		"the first connection stayed open")
+}
+
 // New without a connection check keeps returning a client when the server
 // does not answer the pool.
 func TestNew_SkipConnectionCheckToleratesASilentPool(t *testing.T) {

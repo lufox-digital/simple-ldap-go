@@ -187,6 +187,7 @@ func NewConnectionPool(config *PoolConfig, ldapConfig Config, user, password str
 	// Pre-warm the pool with minimum connections
 	if err := pool.warmPool(context.Background()); err != nil {
 		logger.Error("pool_warm_failed", slog.String("error", err.Error()))
+		_ = pool.Close() // the connections opened before the one that failed
 		return nil, err
 	}
 
