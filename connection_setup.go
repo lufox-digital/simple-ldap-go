@@ -126,7 +126,7 @@ func bindContext(ctx context.Context, conn *ldap.Conn, bindDN, bindPassword stri
 // set.
 func (l *LDAP) withOperationTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	if l.operationTimeout <= 0 {
-		return ctx, func() {}
+		return ctx, func() { /* ctx is the caller's, so there is nothing to release */ }
 	}
 	return context.WithTimeout(ctx, l.operationTimeout)
 }

@@ -112,6 +112,32 @@ func normalizeDNKey(dn string) string {
 	return b.String()
 }
 
+// authenticationAllowed asks the rate limiter, if there is one, whether key may
+// try to authenticate, and logs a refusal.
+func (l *LDAP) authenticationAllowed(key, operation string, account slog.Attr, clientIP string, start time.Time) bool {
+	if l.rateLimiter == nil || l.rateLimiter.CheckLimit(key) {
+		return true
+	}
+	l.logger.Warn("authentication_rate_limited",
+		slog.String("operation", operation),
+		account,
+		slog.String("client_ip_masked", maskSensitiveData(clientIP)),
+		slog.Duration("duration", time.Since(start)))
+	return false
+}
+
+// recordAuthentication tells the rate limiter, if there is one, how an attempt
+// of key ended.
+func (l *LDAP) recordAuthentication(key string, err error) {
+	switch {
+	case l.rateLimiter == nil:
+	case err != nil:
+		l.rateLimiter.RecordFailure(key)
+	default:
+		l.rateLimiter.RecordSuccess(key)
+	}
+}
+
 // rebindPooledConnToService restores the service-account identity on a pooled
 // connection after a password check rebound it as the end user. A pooled
 // connection is reused by the next caller, so leaving it bound as the verified
@@ -221,15 +247,8 @@ func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 	clientIP := extractClientIP(ctx)
 
 	// Security monitoring: Check rate limiting before authentication attempt
-	if l.rateLimiter != nil {
-		if !l.rateLimiter.CheckLimit(rlKey) {
-			l.logger.Warn("authentication_rate_limited",
-				slog.String("operation", "CheckPasswordForSAMAccountName"),
-				slog.String("username_masked", maskedUsername),
-				slog.String("client_ip_masked", maskSensitiveData(clientIP)),
-				slog.Duration("duration", time.Since(start)))
-			return nil, fmt.Errorf("authentication blocked by rate limiting for user %s", sAMAccountName)
-		}
+	if !l.authenticationAllowed(rlKey, "CheckPasswordForSAMAccountName", slog.String("username_masked", maskedUsername), clientIP, start) {
+		return nil, fmt.Errorf("authentication blocked by rate limiting for user %s", sAMAccountName)
 	}
 
 	l.logger.Debug("authentication_attempt_sam_account",
@@ -274,41 +293,28 @@ func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 	}
 
 	_, credPassword := creds.GetCredentials()
-	var bindErr error
-	var userDN string
 
+	// An unknown user gets a bind as well, to maintain constant timing. Its DN is
+	// a predictable one that does not exist, so that bind fails.
+	userDN := buildDummyBindDN(sAMAccountName, l.config.BaseDN)
 	if userLookupErr == nil {
-		// User exists - perform real bind
 		userDN = user.DN()
-		bindErr = l.bind(ctx, c, userDN, credPassword)
-	} else {
-		// User doesn't exist - perform dummy bind to maintain constant timing
-		// Use a predictable dummy DN that won't exist to ensure bind fails.
-		dummyDN := buildDummyBindDN(sAMAccountName, l.config.BaseDN)
-		_ = l.bind(ctx, c, dummyDN, credPassword) // Dummy bind for timing, ignore result
-		// Override bind error with user lookup error for proper error reporting
-		bindErr = userLookupErr
-		userDN = dummyDN
 	}
+	err = l.bind(ctx, c, userDN, credPassword)
 
 	// The verification bind above re-authenticated this connection as the end
 	// user (or the dummy identity); restore the service-account bind before it
 	// returns to the pool (#213).
 	l.rebindPooledConnToService(ctx, c, "CheckPasswordForSAMAccountName")
 
-	err = bindErr
+	errorType := "bind_failed"
+	if userLookupErr != nil {
+		// The lookup is what failed, whatever the dummy bind returned.
+		err, errorType = userLookupErr, "user_lookup_failed"
+	}
+	l.recordAuthentication(rlKey, err)
+
 	if err != nil {
-		// Security monitoring: Record authentication failure
-		if l.rateLimiter != nil {
-			l.rateLimiter.RecordFailure(rlKey)
-		}
-
-		// Determine error type for logging
-		errorType := "bind_failed"
-		if userLookupErr != nil {
-			errorType = "user_lookup_failed"
-		}
-
 		l.logger.Warn("authentication_failed",
 			slog.String("operation", "CheckPasswordForSAMAccountName"),
 			slog.String("username_masked", maskedUsername),
@@ -322,11 +328,6 @@ func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 
 		// Return consistent error message regardless of whether user exists
 		return nil, authenticationError("user", sAMAccountName, ldapErr)
-	}
-
-	// Security monitoring: Record authentication success
-	if l.rateLimiter != nil {
-		l.rateLimiter.RecordSuccess(rlKey)
 	}
 
 	l.logger.Info("authentication_successful",
@@ -395,15 +396,8 @@ func (l *LDAP) CheckPasswordForDNContext(ctx context.Context, dn, password strin
 	clientIP := extractClientIP(ctx)
 
 	// Security monitoring: Check rate limiting before authentication attempt
-	if l.rateLimiter != nil {
-		if !l.rateLimiter.CheckLimit(rlKey) {
-			l.logger.Warn("authentication_rate_limited",
-				slog.String("operation", "CheckPasswordForDN"),
-				slog.String("dn_masked", maskedDN),
-				slog.String("client_ip_masked", maskSensitiveData(clientIP)),
-				slog.Duration("duration", time.Since(start)))
-			return nil, fmt.Errorf("authentication blocked by rate limiting for DN %s", dn)
-		}
+	if !l.authenticationAllowed(rlKey, "CheckPasswordForDN", slog.String("dn_masked", maskedDN), clientIP, start) {
+		return nil, fmt.Errorf("authentication blocked by rate limiting for DN %s", dn)
 	}
 
 	l.logger.Debug("authentication_attempt_dn",
