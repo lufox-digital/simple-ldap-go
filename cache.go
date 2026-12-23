@@ -919,12 +919,13 @@ func (c *LRUCache) InvalidateByPrimaryKey(primaryKey string) int {
 		return 0
 	}
 
-	// Take the keys out of the index before their entries are deleted: an entry
-	// stored in between then registers its key anew and stays findable.
+	// The index stays locked until the entries are deleted. A second
+	// invalidation then returns only when they are gone, and an entry stored
+	// meanwhile registers its key afterwards and stays findable.
 	c.keyIndexMu.Lock()
+	defer c.keyIndexMu.Unlock()
 	cacheKeys := c.keyIndex[primaryKey]
 	delete(c.keyIndex, primaryKey)
-	c.keyIndexMu.Unlock()
 
 	if len(cacheKeys) == 0 {
 		c.logger.Debug("no_cache_keys_for_primary",

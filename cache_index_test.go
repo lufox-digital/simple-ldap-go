@@ -1,7 +1,9 @@
 package ldap
 
 import (
-	"log/slog"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -9,47 +11,57 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// An entry that is stored while its DN is being invalidated stays in the index,
-// so the next write finds it.
-func TestCache_EntryStoredDuringInvalidationStaysIndexed(t *testing.T) {
-	t.Parallel()
-
-	// The hook runs in each delete, which holds the cache's lock. A store starts
-	// during the first delete and waits for that lock; the first two deletes
-	// last long enough for it to get the lock before the last one, which waits
-	// for its end.
-	var (
-		cache *LRUCache
-		err   error
-	)
-	stored := make(chan error, 1)
-	store := func(key string) error { return cache.SetWithPrimaryKey(key, "value", time.Minute, stalledUserDN) }
-	deletes := 0
-	logger := slog.New(onMessage{"cache_delete", func() {
-		switch deletes++; deletes {
-		case 1:
-			go func() { stored <- store("first") }()
-			time.Sleep(50 * time.Millisecond)
-		case 2, 3:
-			time.Sleep(50 * time.Millisecond)
-		case 4:
-			select {
-			case err := <-stored:
-				assert.NoError(t, err)
-			case <-time.After(5 * time.Second):
-				t.Error("the store did not run between the deletes")
-			}
-		}
-	}})
-	cache, err = NewLRUCache(&CacheConfig{Enabled: true, TTL: time.Minute, MaxSize: 10, MaxMemoryMB: 1}, logger)
+func newIndexedCache(t *testing.T) *LRUCache {
+	t.Helper()
+	cache, err := NewLRUCache(&CacheConfig{Enabled: true, TTL: time.Minute, MaxSize: 10, MaxMemoryMB: 1}, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cache.Close() })
-	for _, key := range []string{"first", "second", "third", "fourth"} {
-		require.NoError(t, store(key))
-	}
-	cache.InvalidateByPrimaryKey(stalledUserDN)
+	return cache
+}
 
-	_, found := cache.Get("first")
-	require.True(t, found)
-	assert.Equal(t, 1, cache.InvalidateByPrimaryKey(stalledUserDN), "the next write does not find the entry")
+// A key that is registered while the entries of its DN are being deleted stays
+// in the index, so that the next write finds the entry stored under it. Not
+// parallel: it looks for the one goroutine that is deleting.
+func TestCache_EntryStoredDuringInvalidationStaysIndexed(t *testing.T) {
+	cache := newIndexedCache(t)
+	require.NoError(t, cache.SetWithPrimaryKey("user", "old", time.Minute, stalledUserDN))
+
+	cache.mu.Lock() // holds the invalidation back in its delete
+	var both sync.WaitGroup
+	both.Go(func() { cache.InvalidateByPrimaryKey(stalledUserDN) })
+	require.Eventually(t, func() bool {
+		buf := make([]byte, 1<<20)
+		return strings.Contains(string(buf[:runtime.Stack(buf, true)]), "(*LRUCache).Delete(")
+	}, 5*time.Second, time.Millisecond)
+	both.Go(func() { cache.RegisterCacheKey(stalledUserDN, "user") }) // the second half of a store
+	time.Sleep(20 * time.Millisecond)
+	cache.mu.Unlock()
+	both.Wait()
+
+	assert.Equal(t, []string{"user"}, cache.GetRelatedKeys(stalledUserDN))
+}
+
+// An invalidation returns only when the entries of the DN are gone, also when
+// another one is already deleting them: a read after the write must not find
+// the old user.
+func TestCache_InvalidationWaitsForARunningOne(t *testing.T) {
+	t.Parallel()
+
+	cache := newIndexedCache(t)
+	require.NoError(t, cache.SetWithPrimaryKey("user", "old", time.Minute, stalledUserDN))
+
+	cache.mu.Lock() // holds the first invalidation back in its delete
+	done := make(chan struct{}, 2)
+	for range 2 {
+		go func() { cache.InvalidateByPrimaryKey(stalledUserDN); done <- struct{}{} }()
+	}
+	select {
+	case <-done:
+		t.Error("an invalidation returned before the entry was deleted")
+	case <-time.After(100 * time.Millisecond):
+	}
+	cache.mu.Unlock()
+	<-done
+	_, found := cache.Get("user")
+	assert.False(t, found)
 }
