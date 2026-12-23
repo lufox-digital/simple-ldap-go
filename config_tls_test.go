@@ -1,6 +1,7 @@
 package ldap
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -8,8 +9,10 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"log/slog"
 	"math/big"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -236,6 +239,55 @@ func TestCreateSecureTLSConfig_RootCAs(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.NoError(t, client.Close())
+		})
+	}
+}
+
+// New warns once when the TLS configuration it dials with does not verify the
+// server's certificate.
+func TestNew_WarnsAboutUnverifiedCertificates(t *testing.T) {
+	t.Parallel()
+
+	insecure := &tls.Config{InsecureSkipVerify: true, ServerName: "secret.example.com"} // #nosec G402 -- the case under test
+	verifying := &tls.Config{MinVersion: tls.VersionTLS12}
+	const server = "ldaps://127.0.0.1:636"
+
+	for name, tt := range map[string]struct {
+		server  string
+		field   *tls.Config
+		options []Option
+		source  string // empty means no warning
+	}{
+		"field":                        {server: server, field: insecure, source: "Config.TLSConfig"},
+		"upper case scheme":            {server: "LDAPS://127.0.0.1:636", field: insecure, source: "Config.TLSConfig"},
+		"WithTLS":                      {server: server, options: []Option{WithTLS(insecure)}, source: "WithTLS"},
+		"WithTLS over the field":       {server: server, field: insecure, options: []Option{WithTLS(insecure)}, source: "WithTLS"},
+		"with a dialer":                {server: server, field: insecure, options: []Option{WithTimeout(time.Second, time.Second)}, source: "Config.TLSConfig"},
+		"no TLS configuration":         {server: server},
+		"verifying field":              {server: server, field: verifying},
+		"WithTLS replaces the field":   {server: server, field: insecure, options: []Option{WithTLS(verifying)}},
+		"dial option replaces field":   {server: server, field: insecure, options: []Option{WithDialOptions(ldap.DialWithTLSConfig(verifying))}},
+		"dial option replaces WithTLS": {server: server, options: []Option{WithTLS(insecure), WithDialOptions(ldap.DialWithTLSConfig(verifying))}},
+		"no TLS connection":            {server: "ldap://127.0.0.1:389", field: insecure},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			config := tlsTestConfig(tt.server, tt.field)
+			config.SkipConnectionCheck = true
+			config.Logger = slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+			client, err := New(config, setupUser, setupPassword, tt.options...)
+			require.NoError(t, err)
+			require.NoError(t, client.Close())
+
+			if tt.source == "" {
+				assert.Empty(t, buf.String())
+				return
+			}
+			assert.Equal(t, 1, strings.Count(buf.String(), "\n"), buf.String())
+			assert.Contains(t, buf.String(), "tls_certificate_verification_disabled")
+			assert.Contains(t, buf.String(), "source="+tt.source)
+			assert.NotContains(t, buf.String(), setupPassword)
 		})
 	}
 }

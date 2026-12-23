@@ -31,7 +31,9 @@ func WithLogger(logger *slog.Logger) Option {
 
 // WithTLS configures TLS settings for secure LDAP connections.
 // This option allows fine-grained control over TLS configuration. It comes
-// before Config.TLSConfig; nil leaves that in place.
+// before Config.TLSConfig; nil leaves that in place. As with that field, do not
+// change the configuration after New, which logs a warning when it sets
+// InsecureSkipVerify.
 //
 // Example:
 //
@@ -44,6 +46,7 @@ func WithTLS(tlsConfig *tls.Config) Option {
 	return func(l *LDAP) {
 		// Add TLS configuration to dial options
 		if tlsConfig != nil {
+			l.config.optionTLS = tlsConfig
 			l.config.DialOptions = append(l.config.DialOptions, ldap.DialWithTLSConfig(tlsConfig))
 		}
 	}

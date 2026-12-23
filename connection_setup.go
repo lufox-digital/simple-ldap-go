@@ -2,9 +2,11 @@ package ldap
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/go-ldap/ldap/v3"
@@ -97,6 +99,44 @@ func dialOptions(ctx context.Context, config *Config) []ldap.DialOpt {
 		opts = append(opts, ldap.DialWithDialer(&dialer))
 	}
 	return opts
+}
+
+// warnUnverifiedCertificate logs when the client does not verify the
+// certificate of its ldaps:// server. It cannot tell for a TLS configuration in
+// a dial option of the caller, which go-ldap does not let be read back.
+func (l *LDAP) warnUnverifiedCertificate() {
+	if !strings.HasPrefix(strings.ToLower(l.config.Server), "ldaps://") {
+		return
+	}
+	opts := dialOptions(context.Background(), l.config)
+	for _, candidate := range []struct {
+		source    string
+		tlsConfig *tls.Config
+	}{{"WithTLS", l.config.optionTLS}, {"Config.TLSConfig", l.config.TLSConfig}} {
+		if candidate.tlsConfig == nil || !usesTLSConfig(opts, candidate.tlsConfig) {
+			continue
+		}
+		if candidate.tlsConfig.InsecureSkipVerify {
+			l.logger.Warn("tls_certificate_verification_disabled",
+				slog.String("server", l.config.Server),
+				slog.String("source", candidate.source),
+				slog.String("risk", "InsecureSkipVerify is set: any server that answers at this address is accepted"),
+				slog.String("recommendation", "add the CA of the server to RootCAs and unset InsecureSkipVerify"))
+		}
+		return
+	}
+}
+
+// usesTLSConfig reports whether a dial with opts uses tlsConfig (see
+// usesDialer).
+func usesTLSConfig(opts []ldap.DialOpt, tlsConfig *tls.Config) bool {
+	var got, want ldap.DialContext
+	for _, opt := range opts {
+		opt(&got)
+	}
+	ldap.DialWithDialer(nil)(&got) // compare the TLS configuration only
+	ldap.DialWithTLSConfig(tlsConfig)(&want)
+	return got == want
 }
 
 // usesDialer reports whether a dial with opts uses dialer. The fields of
