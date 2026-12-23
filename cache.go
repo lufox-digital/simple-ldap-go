@@ -919,33 +919,26 @@ func (c *LRUCache) InvalidateByPrimaryKey(primaryKey string) int {
 		return 0
 	}
 
-	// Get all related cache keys
-	c.keyIndexMu.RLock()
-	cacheKeys, exists := c.keyIndex[primaryKey]
-	c.keyIndexMu.RUnlock()
+	// Take the keys out of the index before their entries are deleted: an entry
+	// stored in between then registers its key anew and stays findable.
+	c.keyIndexMu.Lock()
+	cacheKeys := c.keyIndex[primaryKey]
+	delete(c.keyIndex, primaryKey)
+	c.keyIndexMu.Unlock()
 
-	if !exists || len(cacheKeys) == 0 {
+	if len(cacheKeys) == 0 {
 		c.logger.Debug("no_cache_keys_for_primary",
 			slog.String("primary_key", primaryKey))
 		return 0
 	}
 
-	// Copy the keys to avoid holding the lock while deleting
-	keysToDelete := make([]string, len(cacheKeys))
-	copy(keysToDelete, cacheKeys)
-
 	// Delete all related cache entries
 	deleted := 0
-	for _, cacheKey := range keysToDelete {
+	for _, cacheKey := range cacheKeys {
 		if c.Delete(cacheKey) {
 			deleted++
 		}
 	}
-
-	// Clean up the index
-	c.keyIndexMu.Lock()
-	delete(c.keyIndex, primaryKey)
-	c.keyIndexMu.Unlock()
 
 	c.logger.Debug("cache_invalidated_by_primary",
 		slog.String("primary_key", primaryKey),
