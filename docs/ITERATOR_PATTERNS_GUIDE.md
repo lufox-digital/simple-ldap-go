@@ -416,6 +416,25 @@ for entry, _ := range client.SearchIter(ctx, searchRequest) {
 }
 ```
 
+`SearchIter` and `SearchPagedIter` go on after one kind of error only: an `*AttributeRangeError` stands for
+one entry whose Active Directory attribute range could not be completed. Any other error is the last thing the
+iterator yields. When it is a time, size or administrative limit, the entries found until then came before it:
+
+```go
+var missing []string
+for entry, err := range client.SearchPagedIter(ctx, searchRequest, 500) {
+    var rangeErr *ldap.AttributeRangeError
+    if errors.As(err, &rangeErr) {
+        missing = append(missing, rangeErr.DN) // this entry only, the search goes on
+        continue
+    }
+    if err != nil {
+        return fmt.Errorf("result is incomplete: %w", err)
+    }
+    processEntry(entry)
+}
+```
+
 ### 3. Choose Right Iterator
 ```go
 // For small result sets (< 1000 entries)
