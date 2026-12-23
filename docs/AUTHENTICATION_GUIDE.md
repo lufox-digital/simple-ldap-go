@@ -425,6 +425,9 @@ type DelegatedAuth struct {
 }
 
 func (d *DelegatedAuth) AuthenticateUser(username, password string) (*ldap.User, error) {
+    if password == "" {
+        return nil, ldap.ErrInvalidCredentials
+    }
     ctx := context.Background()
 
     // Find user with service account
