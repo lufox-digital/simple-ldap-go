@@ -28,6 +28,17 @@ Creates a standard LDAP client with the provided configuration and credentials.
 
 Until v1.18.0 this was decided by the server's name instead: a host containing `example.`, `localhost`, `test.com` or one of a dozen similar substrings had the dial skipped along with the cache, the pool and the metrics, and `FindUsers` returned fabricated data for it.
 
+When the directory refuses the bind with the given credentials, the error matches `ErrClientBindRejected` and `IsAuthenticationError` is false: a service account that is refused says nothing about a user. Pass `WithUserCredentials()` when a user signs in through `New`:
+
+```go
+client, err := ldap.New(config, userDN, password, ldap.WithUserCredentials())
+if ldap.IsAuthenticationError(err) {
+    // wrong password, or an account that may not log in
+}
+```
+
+The option holds for every connection of the client, also for one that its pool opens later.
+
 The LDAP client automatically enables optimizations based on the configuration:
 - Connection pooling when `config.Pool != nil` (`client.go`)
 - Caching when `config.EnableCache` or `config.EnableOptimizations` is true (`client.go`). Both default to false, so a client caches only when asked to.
@@ -93,7 +104,7 @@ Cumulative counters, not deltas — take a baseline and subtract it to measure a
 ```go
 func (l *LDAP) WithCredentials(dn, password string) (*LDAP, error)
 ```
-Creates a new client instance with different credentials.
+Creates a new client instance with different credentials. They count as those of a user, as with `WithUserCredentials`.
 
 ---
 
@@ -1035,6 +1046,8 @@ var (
     ErrDNDuplicated     = errors.New("DN is not unique")
     ErrInvalidDN        = errors.New("invalid DN syntax")
     ErrInvalidFilter    = errors.New("invalid LDAP filter")
+
+    ErrClientBindRejected = errors.New("bind of the client rejected")
 )
 ```
 

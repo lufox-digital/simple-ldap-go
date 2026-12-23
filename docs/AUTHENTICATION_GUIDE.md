@@ -418,7 +418,8 @@ func (sm *SessionManager) Validate(token string) (*Session, error) {
 
 ```go
 type DelegatedAuth struct {
-    serviceClient *ldap.LDAP // Admin client
+    config        ldap.Config // the directory, as for serviceClient
+    serviceClient *ldap.LDAP  // Admin client
 }
 
 func (d *DelegatedAuth) AuthenticateUser(username, password string) (*ldap.User, error) {
@@ -430,17 +431,16 @@ func (d *DelegatedAuth) AuthenticateUser(username, password string) (*ldap.User,
         return nil, fmt.Errorf("user lookup failed: %w", err)
     }
 
-    // Create temporary client for auth verification
-    tempConfig := ldap.Config{
-        Server: d.serviceClient.config.Server,
-        BaseDN: d.serviceClient.config.BaseDN,
+    // Bind as the user. With WithUserCredentials a refused bind is an
+    // authentication error; without it, it is ldap.ErrClientBindRejected.
+    userClient, err := ldap.New(d.config, user.DN(), password, ldap.WithUserCredentials())
+    if ldap.IsAuthenticationError(err) {
+        return nil, ldap.ErrInvalidCredentials
     }
-
-    // Attempt to bind with user credentials
-    _, err = ldap.New(tempConfig, user.DN(), password)
     if err != nil {
-        return nil, fmt.Errorf("authentication failed: %w", err)
+        return nil, fmt.Errorf("directory not available: %w", err)
     }
+    defer func() { _ = userClient.Close() }()
 
     return user, nil
 }

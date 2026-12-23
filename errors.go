@@ -234,7 +234,10 @@ func GetLDAPResultCode(err error) int {
 // wrong password, an account that may not log in, or a password that the
 // directory's policy refuses. It is false for an unknown user, whose password
 // check returns ErrUserNotFound, and when the directory refuses the client's
-// own bind (ErrClientBindRejected), which says nothing about the user.
+// own bind (ErrClientBindRejected), which says nothing about the user. A client
+// that a user signs in with, through New with WithUserCredentials or through
+// LDAP.WithCredentials, binds as that user: its refused bind is an
+// authentication error.
 func IsAuthenticationError(err error) bool {
 	if errors.Is(err, ErrClientBindRejected) {
 		return false
@@ -553,9 +556,10 @@ var (
 
 	// ErrClientBindRejected matches when the directory refuses the bind with
 	// the credentials given to New, also on a connection opened later. The
-	// error of the directory is in the same chain. A client from
-	// WithCredentials has the credentials of a user, so its refused bind is an
-	// authentication error instead.
+	// error of the directory is in the same chain. With the option
+	// WithUserCredentials, and for a client from LDAP.WithCredentials, the
+	// credentials are those of a user, so a refused bind is an authentication
+	// error instead (see IsAuthenticationError).
 	ErrClientBindRejected = errors.New("bind of the client rejected")
 
 	// Connection errors

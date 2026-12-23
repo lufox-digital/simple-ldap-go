@@ -29,6 +29,28 @@ func WithLogger(logger *slog.Logger) Option {
 	}
 }
 
+// WithUserCredentials tells New that its username and password are those of a
+// user who signs in, not of a service account. When the directory refuses their
+// bind, IsAuthenticationError is then true for the error of New, and
+// ErrClientBindRejected does not match it. The same holds for every connection
+// that the client opens later, pooled or not. LDAP.WithCredentials sets it for
+// the client it returns.
+//
+// Do not set it for a client that checks the passwords of other users: a
+// refusal of its own bind would look like a wrong password of the user.
+//
+// Example:
+//
+//	client, err := New(config, userDN, password, WithUserCredentials())
+//	if IsAuthenticationError(err) {
+//	    // wrong password, or an account that may not log in
+//	}
+func WithUserCredentials() Option {
+	return func(l *LDAP) {
+		l.userCredentials = true
+	}
+}
+
 // WithTLS configures TLS settings for secure LDAP connections.
 // This option allows fine-grained control over TLS configuration. It comes
 // before Config.TLSConfig; nil leaves that in place. As with that field, do not

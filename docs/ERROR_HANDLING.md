@@ -44,6 +44,11 @@ var (
     ErrAccountLocked      = errors.New("account locked")
     ErrAccountDisabled    = errors.New("account disabled")
 
+    // The bind with the credentials given to New is refused. Not for a client
+    // with WithUserCredentials or from WithCredentials: there it is an
+    // authentication error.
+    ErrClientBindRejected = errors.New("bind of the client rejected")
+
     // Connection and pool
     ErrConnectionFailed    = errors.New("connection failed")
     ErrServerUnavailable   = errors.New("server unavailable")

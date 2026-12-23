@@ -31,7 +31,7 @@ type LDAP struct {
 	circuitBreaker   *CircuitBreaker
 	operationTimeout time.Duration // Limit for a connection setup and for a bind (set via WithTimeout or WithConnectionOptions)
 	policies         *policyCache  // memoised ppolicy pwdMaxAge per policy DN
-	userCredentials  bool          // user and password are those of a user (set by WithCredentials)
+	userCredentials  bool          // user and password are those of a user (set by WithUserCredentials)
 }
 
 // Config contains the configuration for LDAP connections
@@ -502,9 +502,8 @@ func (l *LDAP) GetPerformanceStats() PerformanceStats {
 //   - *LDAP: A new LDAP client authenticated with the provided credentials
 //   - error: Any error encountered during client creation
 func (l *LDAP) WithCredentials(dn, password string) (*LDAP, error) {
-	return New(*l.config, dn, password, func(client *LDAP) {
+	return New(*l.config, dn, password, WithUserCredentials(), func(client *LDAP) {
 		client.operationTimeout = l.operationTimeout
-		client.userCredentials = true
 	})
 }
 
