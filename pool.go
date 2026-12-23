@@ -52,7 +52,8 @@ type PoolConfig struct {
 	EnableSelfHealing bool
 	// LeakDetectionThreshold is the duration after which a connection is suspected as leaked (default: 5min)
 	LeakDetectionThreshold time.Duration
-	// LeakEvictionThreshold is the duration after which a leaked connection is force-evicted (default: 10min)
+	// LeakEvictionThreshold is the duration after which a leaked connection is force-evicted
+	// (default: 10min, or twice LeakDetectionThreshold when that is longer)
 	LeakEvictionThreshold time.Duration
 }
 
@@ -190,7 +191,7 @@ func poolConfigWithDefaults(config *PoolConfig) *PoolConfig {
 		config.LeakDetectionThreshold = 5 * time.Minute
 	}
 	if config.LeakEvictionThreshold <= 0 {
-		config.LeakEvictionThreshold = 10 * time.Minute
+		config.LeakEvictionThreshold = max(10*time.Minute, 2*config.LeakDetectionThreshold)
 	}
 	return config
 }

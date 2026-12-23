@@ -17,6 +17,9 @@ func TestPool_LeakThresholdDefaults(t *testing.T) {
 		"not set":  {0, 0, 5 * time.Minute, 10 * time.Minute},
 		"negative": {-1, -1, 5 * time.Minute, 10 * time.Minute},
 		"set":      {time.Hour, 2 * time.Hour, time.Hour, 2 * time.Hour},
+		// The first warning comes before the eviction.
+		"only a short detection": {time.Minute, 0, time.Minute, 10 * time.Minute},
+		"only a long detection":  {time.Hour, 0, time.Hour, 2 * time.Hour},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var pool *ConnectionPool
