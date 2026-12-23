@@ -964,7 +964,7 @@ func (p *ConnectionPool) closeConnectionLocked(conn *pooledConnection) {
 
 	p.logger.Debug("connection_closed",
 		slog.Time("created_at", conn.createdAt),
-		slog.Int64("usage_count", conn.usageCount),
+		slog.Int64("usage_count", atomic.LoadInt64(&conn.usageCount)),
 		slog.Duration("lifetime", time.Since(conn.createdAt)))
 }
 
