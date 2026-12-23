@@ -280,6 +280,12 @@ func New(config Config, username, password string, opts ...Option) (*LDAP, error
 				slog.String("server", config.Server),
 				slog.String("error", err.Error()),
 				slog.Duration("duration", time.Since(start)))
+			// The caller gets no client, so the background goroutines of the
+			// cache, the pool and the performance monitor end here.
+			if closeErr := client.Close(); closeErr != nil {
+				logger.Debug("ldap_client_close_error",
+					slog.String("error", closeErr.Error()))
+			}
 			return nil, fmt.Errorf("failed to initialize LDAP client: %w", err)
 		}
 	}
