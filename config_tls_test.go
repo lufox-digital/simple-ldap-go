@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/pem"
 	"math/big"
 	"net"
 	"testing"
@@ -18,8 +19,9 @@ import (
 )
 
 // newPrivateCA returns the TLS configuration of a server on 127.0.0.1 whose
-// certificate a private CA has signed, and that of a client that trusts the CA.
-func newPrivateCA(t *testing.T) (server, client *tls.Config) {
+// certificate a private CA has signed, that of a client that trusts the CA, and
+// the CA in PEM form.
+func newPrivateCA(t *testing.T) (server, client *tls.Config, caPEM string) {
 	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
@@ -51,14 +53,15 @@ func newPrivateCA(t *testing.T) (server, client *tls.Config) {
 			Certificates: []tls.Certificate{{Certificate: [][]byte{leafDER}, PrivateKey: serverKey}},
 			MinVersion:   tls.VersionTLS12,
 		},
-		&tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+		&tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+		string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}))
 }
 
 // newPrivateCAServer starts an ldaps:// server that knows one user and returns
-// its URL and the configuration of a client that trusts it.
-func newPrivateCAServer(t *testing.T) (url string, trusting *tls.Config) {
+// its URL, the configuration of a client that trusts it, and its CA in PEM form.
+func newPrivateCAServer(t *testing.T) (url string, trusting *tls.Config, caPEM string) {
 	t.Helper()
-	serverTLS, trusting := newPrivateCA(t)
+	serverTLS, trusting, caPEM := newPrivateCA(t)
 	server := newStallingServer(t)
 	listener, err := tls.Listen("tcp", "127.0.0.1:0", serverTLS)
 	require.NoError(t, err)
@@ -72,7 +75,7 @@ func newPrivateCAServer(t *testing.T) (url string, trusting *tls.Config) {
 			go forwardWithoutBinds(conn, server.listener.Addr().String(), func(int, string) bool { return false })
 		}
 	}()
-	return "ldaps://" + listener.Addr().String(), trusting
+	return "ldaps://" + listener.Addr().String(), trusting, caPEM
 }
 
 func tlsTestConfig(url string, tlsConfig *tls.Config) Config {
@@ -142,7 +145,7 @@ func TestConfigTLSConfig_AppliesToEveryConnection(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			url, trusting := newPrivateCAServer(t)
+			url, trusting, _ := newPrivateCAServer(t)
 			require.NoError(t, connect(tlsTestConfig(url, trusting)))
 
 			var unknown x509.UnknownAuthorityError
@@ -156,7 +159,7 @@ func TestConfigTLSConfig_AppliesToEveryConnection(t *testing.T) {
 func TestConfigTLSConfig_OptionComesFirst(t *testing.T) {
 	t.Parallel()
 
-	url, trusting := newPrivateCAServer(t)
+	url, trusting, _ := newPrivateCAServer(t)
 	other := &tls.Config{RootCAs: x509.NewCertPool(), MinVersion: tls.VersionTLS12} // trusts nobody
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 
@@ -184,6 +187,48 @@ func TestConfigTLSConfig_OptionComesFirst(t *testing.T) {
 				options = append(options, tt.option)
 			}
 			client, err := New(config, setupUser, setupPassword, options...)
+			if tt.wantErr {
+				var unknown x509.UnknownAuthorityError
+				require.ErrorAs(t, err, &unknown)
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, client.Close())
+		})
+	}
+}
+
+// The RootCAs of a TLSConfig replace the CAs of the system. An entry without a
+// certificate adds no trust.
+func TestCreateSecureTLSConfig_RootCAs(t *testing.T) {
+	t.Parallel()
+
+	url, _, caPEM := newPrivateCAServer(t)
+	_, _, otherPEM := newPrivateCA(t)
+
+	for name, tt := range map[string]struct {
+		rootCAs   []string
+		wantErr   bool
+		wantValid bool
+	}{
+		"the CA":                 {rootCAs: []string{caPEM}, wantValid: true},
+		"a second entry":         {rootCAs: []string{otherPEM, caPEM}, wantValid: true},
+		"two in one entry":       {rootCAs: []string{otherPEM + caPEM}, wantValid: true},
+		"another CA":             {rootCAs: []string{otherPEM}, wantErr: true, wantValid: true},
+		"no certificate in it":   {rootCAs: []string{"/etc/ssl/ca.pem"}, wantErr: true},
+		"none, the system's CAs": {wantErr: true, wantValid: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tlsConfig := CreateSecureTLSConfig(&TLSConfig{RootCAs: tt.rootCAs})
+			assert.Equal(t, len(tt.rootCAs) == 0, tlsConfig.RootCAs == nil, "nil means the system's CAs")
+			if tt.wantValid {
+				require.NoError(t, ValidateTLSConfig(tlsConfig))
+			} else {
+				require.ErrorContains(t, ValidateTLSConfig(tlsConfig), "no certificate")
+			}
+
+			client, err := New(tlsTestConfig(url, tlsConfig), setupUser, setupPassword)
 			if tt.wantErr {
 				var unknown x509.UnknownAuthorityError
 				require.ErrorAs(t, err, &unknown)

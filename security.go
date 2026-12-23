@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"log/slog"
 	"net"
@@ -596,7 +597,8 @@ type TLSConfig struct {
 	// Certificates specifies client certificates
 	Certificates []tls.Certificate
 
-	// RootCAs specifies custom root CAs
+	// RootCAs holds the certificates of the CAs to trust, in PEM form, instead
+	// of the system's CAs. It holds the certificates themselves, not file names.
 	RootCAs []string
 }
 
@@ -1149,6 +1151,11 @@ func ValidateTLSConfig(config *tls.Config) error {
 		return fmt.Errorf("InsecureSkipVerify is enabled - this is insecure")
 	}
 
+	// An empty pool trusts no server; nil means the system's CAs
+	if config.RootCAs != nil && config.RootCAs.Equal(x509.NewCertPool()) {
+		return fmt.Errorf("RootCAs holds no certificate")
+	}
+
 	// Validate cipher suites if specified
 	if len(config.CipherSuites) > 0 {
 		secureCiphers := map[uint16]bool{
@@ -1174,7 +1181,9 @@ func ValidateTLSConfig(config *tls.Config) error {
 	return nil
 }
 
-// CreateSecureTLSConfig creates a secure TLS configuration from TLSConfig
+// CreateSecureTLSConfig creates a secure TLS configuration from TLSConfig. An
+// entry of RootCAs without a PEM certificate adds no trust. When no entry has
+// one, the configuration trusts no server, and ValidateTLSConfig refuses it.
 func CreateSecureTLSConfig(cfg *TLSConfig) *tls.Config {
 	if cfg == nil {
 		return &tls.Config{
@@ -1196,6 +1205,13 @@ func CreateSecureTLSConfig(cfg *TLSConfig) *tls.Config {
 		InsecureSkipVerify: cfg.InsecureSkipVerify, // #nosec G402 -- user-configurable
 		ServerName:         cfg.ServerName,
 		Certificates:       cfg.Certificates,
+	}
+
+	if len(cfg.RootCAs) > 0 {
+		tlsConfig.RootCAs = x509.NewCertPool()
+		for _, ca := range cfg.RootCAs {
+			tlsConfig.RootCAs.AppendCertsFromPEM([]byte(ca))
+		}
 	}
 
 	// Set secure defaults if not specified
