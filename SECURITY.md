@@ -363,9 +363,10 @@ func limitedLogin(ctx context.Context, logger *slog.Logger, limiter *ldap.RateLi
         limiter.RecordSuccess(key)
     case answer == errInvalidLogin:
         limiter.RecordFailure(key)
-    case ctx.Err() == nil:
-        // The directory did not answer, so the attempt does not count. One that
-        // the client cancelled does: the directory may have checked it.
+    case !errors.Is(ctx.Err(), context.Canceled):
+        // The directory did not answer, also not until the deadline of the
+        // request, so the attempt does not count. One that the client cancelled
+        // does: the directory may have checked the password.
         limiter.RecordAborted(key)
     }
     return answer

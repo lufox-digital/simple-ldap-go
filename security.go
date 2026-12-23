@@ -839,10 +839,11 @@ func (rl *RateLimiter) RecordFailure(identifier string) {
 // without an answer about the password, for example because the directory was
 // not available. It does not end a lockout.
 //
-// Call it only when the attempt failed on the side of the directory, not when
-// the context of the request has ended: the directory may have checked the
-// password by then, and a client that cancels its requests would never reach
-// the limit.
+// Call it when the attempt failed on the side of the directory, which includes a
+// deadline of the request that passed without an answer. Do not call it when the
+// request was cancelled (context.Canceled): the client controls that, the
+// directory may have checked the password by then, and a client that cancels its
+// requests would never reach the limit.
 func (rl *RateLimiter) RecordAborted(identifier string) {
 	rl.mutex.Lock()
 	defer rl.mutex.Unlock()
