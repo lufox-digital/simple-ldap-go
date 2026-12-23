@@ -123,7 +123,7 @@ func newProductionClient(username, password, caPEM string) (*ldap.LDAP, error) {
 }
 ```
 
-`Config.TLSConfig` applies to every connection of the client: direct and pooled ones, those of `WithCredentials` and those of a password check. A TLS configuration passed with `WithTLS`, `WithDialOptions` or `Config.DialOptions` replaces it as a whole. Do not change the `tls.Config` after `New`. When it sets `InsecureSkipVerify`, `New` logs the warning `tls_certificate_verification_disabled`; for a configuration in a dial option it cannot tell. The field has no effect on an `ldap://` connection, which is not encrypted.
+`Config.TLSConfig` applies to every connection of the client: direct and pooled ones, those of `WithCredentials` and those of a password check. A TLS configuration passed with `WithTLS`, `WithDialOptions` or `Config.DialOptions` replaces it as a whole. Do not change the `tls.Config` after `New`. When it sets `InsecureSkipVerify` without a verification function of its own, `New` logs the warning `tls_certificate_verification_disabled`; for a configuration in a dial option it cannot tell. The field has no effect on an `ldap://` connection, which is not encrypted.
 
 ### Development Configuration
 
@@ -316,21 +316,59 @@ func userFilter(name string) (string, error) {
 ### Rate Limiting and DoS Prevention
 
 ```go
+var (
+    errInvalidLogin = errors.New("invalid credentials")
+    errUnavailable  = errors.New("service unavailable")
+)
+
+// loginAnswer turns the error of a password check into the answer for the user:
+// the same for a wrong password and an unknown account. Any other error, such as
+// a lost connection or ldap.ErrClientBindRejected for the service account, says
+// nothing about the password and is logged for the operator.
+func loginAnswer(logger *slog.Logger, err error) error {
+    switch {
+    case err == nil:
+        return nil
+    case ldap.IsAuthenticationError(err), errors.Is(err, ldap.ErrUserNotFound):
+        return errInvalidLogin
+    default:
+        logger.Error("password check failed", "error", err)
+        return errUnavailable
+    }
+}
+
 // The client does not limit password checks by itself. Use one limiter for the
 // lifetime of the application and close it at the end.
-func limitedLogin(limiter *ldap.RateLimiter, client *ldap.LDAP, username, password string) error {
-    // The directory ignores case and extra spaces in a name, so all spellings of
-    // one account share a counter.
-    key := strings.ToLower(strings.Join(strings.Fields(username), " "))
+func limitedLogin(ctx context.Context, logger *slog.Logger, limiter *ldap.RateLimiter, client *ldap.LDAP, username, password string) error {
+    // On Active Directory use ValidateSAMAccountName
+    if password == "" || ldap.ValidateUID(username) != nil {
+        return errInvalidLogin
+    }
+
+    // The directory finds one account under many spellings of its name, so the
+    // attempts are counted for the entry. An unknown name has a counter as well.
+    key := "name:" + username
+    user, err := client.FindUserBySAMAccountNameContext(ctx, username)
+    if err == nil {
+        key = "dn:" + user.DN()
+    } else if !errors.Is(err, ldap.ErrUserNotFound) {
+        return loginAnswer(logger, err)
+    }
     if !limiter.CheckLimit(key) {
         return errors.New("too many attempts")
     }
-    if _, err := client.CheckPasswordForSAMAccountName(username, password); err != nil {
+
+    _, err = client.CheckPasswordForSAMAccountNameContext(ctx, username, password)
+    answer := loginAnswer(logger, err)
+    switch answer {
+    case nil:
+        limiter.RecordSuccess(key)
+    case errInvalidLogin:
         limiter.RecordFailure(key)
-        return err
+    default:
+        limiter.RecordAborted(key) // the attempt does not count
     }
-    limiter.RecordSuccess(key)
-    return nil
+    return answer
 }
 
 func newLimiter(logger *slog.Logger) *ldap.RateLimiter {
@@ -408,12 +446,14 @@ func logLimiterMetrics(limiter *ldap.RateLimiter) {
 #### Secure Authentication
 
 ```go
-func authenticateUser(ctx context.Context, client *ldap.LDAP, username, password string) error {
-    _, err := client.CheckPasswordForSAMAccountNameContext(ctx, username, password)
-    if ldap.IsAuthenticationError(err) || errors.Is(err, ldap.ErrUserNotFound) {
-        return errors.New("invalid credentials") // the same for an unknown account
+// loginAnswer is defined under Rate Limiting and DoS Prevention.
+func authenticateUser(ctx context.Context, logger *slog.Logger, client *ldap.LDAP, username, password string) error {
+    // On Active Directory use ValidateSAMAccountName
+    if password == "" || ldap.ValidateUID(username) != nil {
+        return errInvalidLogin
     }
-    return err
+    _, err := client.CheckPasswordForSAMAccountNameContext(ctx, username, password)
+    return loginAnswer(logger, err)
 }
 ```
 
@@ -449,7 +489,7 @@ func handleLDAPError(logger *slog.Logger, err error) {
         logger.Info("authentication failed") // the same for an unknown account
     case ldap.IsValidationError(err):
         logger.Warn("input validation failed", "error", err)
-    default: // for example a lost connection
+    default: // for example a lost connection, or ldap.ErrClientBindRejected
         logger.Error("LDAP operation failed", "error", err)
     }
 }
