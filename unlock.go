@@ -130,6 +130,7 @@ func (l *LDAP) UnlockUserIncludingAdministrativeLockContext(ctx context.Context,
 // attribute is read again; no value left is success, another value is the
 // refusal.
 func (l *LDAP) unlockPpolicy(ctx context.Context, operation, dn string, includeAdministrative bool) (err error) {
+	defer func() { err = matchContextErrors(err) }()
 	var outcome unlockOutcome
 	defer func() { l.logUnlockOutcome(operation, dn, outcome, err) }()
 	if l.perfMonitor != nil {

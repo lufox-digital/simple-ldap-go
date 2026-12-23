@@ -109,10 +109,10 @@ func WrapLDAPError(op, server string, err error) error {
 
 	// Handle context errors
 	if errors.Is(err, ErrContextCancelled) || errors.Is(err, context.Canceled) {
-		return fmt.Errorf("%s: %w", op, ErrContextCancelled)
+		return matchContextErrors(fmt.Errorf("%s: %w", op, ErrContextCancelled))
 	}
 	if errors.Is(err, ErrContextDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("%s: %w", op, ErrContextDeadlineExceeded)
+		return matchContextErrors(fmt.Errorf("%s: %w", op, ErrContextDeadlineExceeded))
 	}
 
 	// Handle LDAP-specific errors
@@ -122,6 +122,37 @@ func WrapLDAPError(op, server string, err error) error {
 
 	// Default wrapping for other errors
 	return NewLDAPError(op, server, err)
+}
+
+// contextError is the error of an ended context with the counterpart it does
+// not match by itself. Its text is that of the error.
+type contextError struct {
+	error
+	counterpart error
+}
+
+// Unwrap returns both errors, so errors.Is and errors.As search both.
+func (e *contextError) Unwrap() []error {
+	return []error{e.error, e.counterpart}
+}
+
+// matchContextErrors makes the error of an ended context match the standard
+// library's error and this library's own. Any other error, and nil, is returned
+// as it is.
+func matchContextErrors(err error) error {
+	for _, pair := range [][2]error{
+		{context.DeadlineExceeded, ErrContextDeadlineExceeded},
+		{context.Canceled, ErrContextCancelled},
+	} {
+		standard, own := errors.Is(err, pair[0]), errors.Is(err, pair[1])
+		if standard && !own {
+			return &contextError{err, pair[1]}
+		}
+		if own && !standard {
+			return &contextError{err, pair[0]}
+		}
+	}
+	return err
 }
 
 // classifyLDAPError classifies LDAP errors and maps them to specific error types.

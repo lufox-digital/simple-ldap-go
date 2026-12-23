@@ -856,7 +856,7 @@ func (co *ConcurrentLDAPOperations) BulkCreateUsers(ctx context.Context, users [
 				return err
 			})
 
-			errors[index] = err
+			errors[index] = matchContextErrors(err)
 		}(i, user)
 	}
 
@@ -884,10 +884,10 @@ func (co *ConcurrentLDAPOperations) BulkFindUsers(ctx context.Context, dns []str
 			})
 
 			if semErr != nil {
-				errors[index] = semErr
+				errors[index] = matchContextErrors(semErr)
 			} else {
 				users[index] = user
-				errors[index] = err
+				errors[index] = matchContextErrors(err)
 			}
 		}(i, dn)
 	}
@@ -910,7 +910,7 @@ func (co *ConcurrentLDAPOperations) BulkDeleteUsers(ctx context.Context, dns []s
 				return co.client.DeleteUserContext(ctx, userDN)
 			})
 
-			errors[index] = err
+			errors[index] = matchContextErrors(err)
 		}(i, dn)
 	}
 

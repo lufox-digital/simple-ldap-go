@@ -118,7 +118,8 @@ func (l *LDAP) EnableComputerContext(ctx context.Context, dn string) error {
 // unit tests without an LDAP server. updateUACBit itself only
 // orchestrates conn → search → classify → apply → modify and is
 // covered by the offline-server connection-error test in disable_test.go.
-func (l *LDAP) updateUACBit(ctx context.Context, dn string, bit uint32, set bool, notFoundErr error) error {
+func (l *LDAP) updateUACBit(ctx context.Context, dn string, bit uint32, set bool, notFoundErr error) (err error) {
+	defer func() { err = matchContextErrors(err) }()
 	conn, err := l.GetConnectionContext(ctx)
 	if err != nil {
 		return connectionError("modify", "uac", err)

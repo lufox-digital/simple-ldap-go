@@ -997,7 +997,8 @@ func (l *LDAP) AddUserToGroup(dn, groupDN string) error {
 //     or context cancellation error
 //
 // This operation requires write permissions on the target group object.
-func (l *LDAP) AddUserToGroupContext(ctx context.Context, dn, groupDN string) error {
+func (l *LDAP) AddUserToGroupContext(ctx context.Context, dn, groupDN string) (err error) {
+	defer func() { err = matchContextErrors(err) }()
 	start := time.Now()
 	l.logger.Info("user_group_add_started",
 		slog.String("operation", "AddUserToGroup"),
@@ -1077,7 +1078,8 @@ func (l *LDAP) RemoveUserFromGroup(dn, groupDN string) error {
 //     or context cancellation error
 //
 // This operation requires write permissions on the target group object.
-func (l *LDAP) RemoveUserFromGroupContext(ctx context.Context, dn, groupDN string) error {
+func (l *LDAP) RemoveUserFromGroupContext(ctx context.Context, dn, groupDN string) (err error) {
+	defer func() { err = matchContextErrors(err) }()
 	start := time.Now()
 	l.logger.Info("user_group_remove_started",
 		slog.String("operation", "RemoveUserFromGroup"),
@@ -1205,6 +1207,7 @@ func (l *LDAP) CreateUser(user FullUser, password string) (string, error) {
 //   - DisplayName defaults to CN if not specified
 //   - The user is created at the specified Path relative to BaseDN, or directly under BaseDN if Path is nil
 func (l *LDAP) CreateUserContext(ctx context.Context, user FullUser, password string) (dn string, err error) {
+	defer func() { err = matchContextErrors(err) }()
 	start := time.Now()
 
 	// Record operation completion on return
@@ -1381,6 +1384,7 @@ func (l *LDAP) ModifyUser(dn string, attributes map[string][]string) error {
 //   - error: Any LDAP operation error, including user not found, insufficient permissions,
 //     or context cancellation error
 func (l *LDAP) ModifyUserContext(ctx context.Context, dn string, attributes map[string][]string) (err error) {
+	defer func() { err = matchContextErrors(err) }()
 	start := time.Now()
 
 	// Record operation completion on return
@@ -1485,6 +1489,7 @@ func (l *LDAP) DeleteUser(dn string) error {
 //
 // Warning: This operation is irreversible. Ensure you have proper backups and permissions before deletion.
 func (l *LDAP) DeleteUserContext(ctx context.Context, dn string) (err error) {
+	defer func() { err = matchContextErrors(err) }()
 	start := time.Now()
 
 	// Record operation completion on return
@@ -1643,7 +1648,7 @@ func (l *LDAP) BulkCreateUsersContext(ctx context.Context, users []FullUser, pas
 // missing of its items because ctx ended, and nil otherwise.
 func unprocessedError(ctx context.Context, missing int) error {
 	if missing > 0 && ctx.Err() != nil {
-		return fmt.Errorf("%d items without a result: %w", missing, ctx.Err())
+		return matchContextErrors(fmt.Errorf("%d items without a result: %w", missing, ctx.Err()))
 	}
 	return nil
 }
@@ -1730,7 +1735,8 @@ func (l *LDAP) BulkModifyUsersContext(ctx context.Context, modifications []UserM
 
 // bulkModifyUser is the work function of BulkModifyUsersContext: it replaces
 // the attributes of one user and drops the user's cache entries.
-func bulkModifyUser(ctx context.Context, client *LDAP, data UserModification) error {
+func bulkModifyUser(ctx context.Context, client *LDAP, data UserModification) (err error) {
+	defer func() { err = matchContextErrors(err) }()
 	conn, err := client.GetConnectionContext(ctx)
 	if err != nil {
 		return err

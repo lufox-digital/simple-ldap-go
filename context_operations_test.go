@@ -50,8 +50,11 @@ func (o *stallingObject) ToModifyRequest(changes map[string][]string) (*ldap.Mod
 type contextOperation struct {
 	name string
 	// ad makes the client one for Active Directory.
-	ad  bool
-	run func(ctx context.Context, l *LDAP) error
+	ad bool
+	// matchesBoth marks a read whose error of an ended context matches the
+	// standard error and the library's own, as every write's does.
+	matchesBoth bool
+	run         func(ctx context.Context, l *LDAP) error
 }
 
 func firstError[T any](results []WorkResult[T], err error) error {
@@ -116,24 +119,24 @@ func readOperations() []contextOperation {
 			_, err := l.FindComputersContext(ctx)
 			return err
 		}},
-		{name: "CheckPasswordForSAMAccountName", run: func(ctx context.Context, l *LDAP) error {
+		{name: "CheckPasswordForSAMAccountName", matchesBoth: true, run: func(ctx context.Context, l *LDAP) error {
 			_, err := l.CheckPasswordForSAMAccountNameContext(ctx, "jdoe", "Passw0rd!")
 			return err
 		}},
-		{name: "CheckPasswordForDN", run: func(ctx context.Context, l *LDAP) error {
+		{name: "CheckPasswordForDN", matchesBoth: true, run: func(ctx context.Context, l *LDAP) error {
 			_, err := l.CheckPasswordForDNContext(ctx, stalledUserDN, "Passw0rd!")
 			return err
 		}},
-		{name: "DisableUser", ad: true, run: func(ctx context.Context, l *LDAP) error {
+		{name: "DisableUser", ad: true, matchesBoth: true, run: func(ctx context.Context, l *LDAP) error {
 			return l.DisableUserContext(ctx, stalledUserDN)
 		}},
-		{name: "EnableUser", ad: true, run: func(ctx context.Context, l *LDAP) error {
+		{name: "EnableUser", ad: true, matchesBoth: true, run: func(ctx context.Context, l *LDAP) error {
 			return l.EnableUserContext(ctx, stalledUserDN)
 		}},
-		{name: "DisableComputer", ad: true, run: func(ctx context.Context, l *LDAP) error {
+		{name: "DisableComputer", ad: true, matchesBoth: true, run: func(ctx context.Context, l *LDAP) error {
 			return l.DisableComputerContext(ctx, stalledUserDN)
 		}},
-		{name: "EnableComputer", ad: true, run: func(ctx context.Context, l *LDAP) error {
+		{name: "EnableComputer", ad: true, matchesBoth: true, run: func(ctx context.Context, l *LDAP) error {
 			return l.EnableComputerContext(ctx, stalledUserDN)
 		}},
 		{name: "UnlockUser", run: func(ctx context.Context, l *LDAP) error {
@@ -159,11 +162,11 @@ func readOperations() []contextOperation {
 			}
 			return nil
 		}},
-		{name: "Search", run: func(ctx context.Context, l *LDAP) error {
+		{name: "Search", matchesBoth: true, run: func(ctx context.Context, l *LDAP) error {
 			_, err := Search[*stallingObject](ctx, l, "(objectClass=person)", "")
 			return err
 		}},
-		{name: "FindByDN", run: func(ctx context.Context, l *LDAP) error {
+		{name: "FindByDN", matchesBoth: true, run: func(ctx context.Context, l *LDAP) error {
 			_, err := FindByDN[*stallingObject](ctx, l, stalledUserDN)
 			return err
 		}},
@@ -230,8 +233,11 @@ func writeOperations() []contextOperation {
 			return Delete(ctx, l, object)
 		}},
 		{name: "BatchProcess", run: func(ctx context.Context, l *LDAP) error {
-			_, err := BatchProcess(ctx, l, []BatchOperation[*stallingObject]{{Operation: "delete", Object: object}})
-			return err
+			results, err := BatchProcess(ctx, l, []BatchOperation[*stallingObject]{{Operation: "delete", Object: object}})
+			if err == nil {
+				return nil
+			}
+			return results[0].Error
 		}},
 	}
 }
@@ -274,8 +280,9 @@ func (s *stallingServer) client(t *testing.T, ad bool, pool *PoolConfig) *LDAP {
 	return client
 }
 
-// assertEndsWithContext runs operation with a context of 200ms.
-func assertEndsWithContext(t *testing.T, client *LDAP, operation func(context.Context, *LDAP) error) {
+// assertEndsWithContext runs operation with a context of 200ms and returns its
+// error.
+func assertEndsWithContext(t *testing.T, client *LDAP, operation func(context.Context, *LDAP) error) (err error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -283,12 +290,13 @@ func assertEndsWithContext(t *testing.T, client *LDAP, operation func(context.Co
 	start := time.Now()
 	go func() { done <- operation(ctx, client) }()
 	select {
-	case err := <-done:
+	case err = <-done:
 		assertDeadlineError(t, err)
 		assert.Less(t, time.Since(start), 2*time.Second, "the call ended long after its 200ms context")
 	case <-time.After(3 * time.Second):
 		t.Fatal("still blocked 3s after the 200ms context began")
 	}
+	return err
 }
 
 func TestContextOperations_EndWithTheContext(t *testing.T) {
@@ -304,7 +312,11 @@ func TestContextOperations_EndWithTheContext(t *testing.T) {
 					server := newStallingServer(t)
 					client := server.client(t, operation.ad, pool)
 					server.stalled.Store(kind == "read")
-					assertEndsWithContext(t, client, operation.run)
+					err := assertEndsWithContext(t, client, operation.run)
+					if kind == "write" || operation.matchesBoth {
+						assert.ErrorIs(t, err, context.DeadlineExceeded)
+						assert.ErrorIs(t, err, ErrContextDeadlineExceeded)
+					}
 				})
 			}
 		}
@@ -320,10 +332,11 @@ func TestWriteWithContext_EndsABlockedWrite(t *testing.T) {
 	t.Cleanup(func() { _ = peer.Close() })
 	conn := ldap.NewConn(pipe, false)
 	conn.Start()
-	assertEndsWithContext(t, &LDAP{config: &Config{}, logger: slog.Default()}, func(ctx context.Context, l *LDAP) error {
+	err := assertEndsWithContext(t, &LDAP{config: &Config{}, logger: slog.Default()}, func(ctx context.Context, l *LDAP) error {
 		defer func() { _ = l.releaseConnectionContext(ctx, conn) }()
 		return deleteWithContext(ctx, conn, ldap.NewDelRequest(stalledUserDN, nil))
 	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 // The unicodePwd write of Active Directory needs ldaps://, which the fake
@@ -332,7 +345,7 @@ func TestWritePassword_ActiveDirectoryEndsWithTheContext(t *testing.T) {
 	t.Parallel()
 
 	client := newStallingServer(t).client(t, true, nil)
-	assertEndsWithContext(t, client, func(ctx context.Context, l *LDAP) error {
+	err := assertEndsWithContext(t, client, func(ctx context.Context, l *LDAP) error {
 		conn, err := l.GetConnection()
 		if err != nil {
 			return err
@@ -340,6 +353,7 @@ func TestWritePassword_ActiveDirectoryEndsWithTheContext(t *testing.T) {
 		defer func() { _ = conn.Close() }()
 		return l.writePassword(ctx, conn, passwordWrite{userDN: stalledUserDN, newEncoded: "x"})
 	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 // When the context ends a bulk call, the items without a result are not
