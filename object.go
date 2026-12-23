@@ -28,7 +28,7 @@ func NewObject(cn, dn string) Object {
 // objectFromEntry creates an Object from an LDAP entry.
 func objectFromEntry(entry *ldap.Entry) Object {
 	return Object{
-		cn: entry.GetAttributeValue("cn"),
+		cn: entry.GetEqualFoldAttributeValue("cn"),
 		dn: entry.DN,
 	}
 }

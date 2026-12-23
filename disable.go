@@ -219,7 +219,7 @@ func classifyUACSearchResult(sr *ldap.SearchResult, searchErr error, dn string, 
 // The dn is taken from entry.DN for error messages; entry.DN is
 // always populated by go-ldap on a base-object search.
 func applyUACBitToEntry(entry *ldap.Entry, bit uint32, set bool) (current, next uint32, changed bool, err error) {
-	raw := entry.GetAttributeValue("userAccountControl")
+	raw := entry.GetEqualFoldAttributeValue("userAccountControl")
 	if raw == "" {
 		// No userAccountControl on the entry — only AD has this
 		// attribute. Return a clear error so OpenLDAP callers get a

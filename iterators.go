@@ -265,7 +265,7 @@ func yieldGroupMembers(ctx context.Context, search searchFunc, entry *ldap.Entry
 		}
 	}
 
-	return emit(entry.GetAttributeValues("memberUid")) && emit(entry.GetAttributeValues("uniqueMember"))
+	return emit(entry.GetEqualFoldAttributeValues("memberUid")) && emit(entry.GetEqualFoldAttributeValues("uniqueMember"))
 }
 
 // rangeErrorEndsSearch reports whether a failed range follow-up ends the
