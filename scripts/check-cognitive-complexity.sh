@@ -10,12 +10,18 @@
 # Usage: scripts/check-cognitive-complexity.sh [base-ref]   (default: origin/main)
 # Needs: go install github.com/uudashr/gocognit/cmd/gocognit@latest
 #
-# Test files are not checked. A function that has to stay complex gets a
-# //gocognit:ignore comment with the reason.
+# Test files are not checked. A function that has to stay complex gets the line
+# //gocognit:ignore directly above its "func", and the reason in the comment above
+# that line. Functions of one name in a directory (init, build tags) are compared
+# in the order of their complexity.
 set -euo pipefail
 
 limit=15
-base=$(git merge-base "${1:-origin/main}" HEAD)
+ref=${1:-origin/main}
+base=$(git merge-base "$ref" HEAD) || {
+  echo "No common commit of $ref and HEAD: fetch the full history, or name another base." >&2
+  exit 2
+}
 cd "$(git rev-parse --show-toplevel)"
 
 tmp=$(mktemp -d)
@@ -23,21 +29,26 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/tree"
 git archive "$base" | tar -x -C "$tmp/tree"
 
-# Reads file names, prints complexity, file, function and line of each function.
+# Reads file names separated by NUL, prints complexity, file, function and line of
+# each function, the most complex first. A name in the index may have no file.
 measure() {
-  { grep -v '_test\.go$' || true; } | tr '\n' '\0' |
-    xargs -0 -r gocognit -f '{{.Complexity}}{{"\t"}}{{.Pos.Filename}}{{"\t"}}{{.FuncName}}{{"\t"}}{{.Pos.Line}}'
+  while IFS= read -r -d '' name; do
+    if [[ $name == *.go && $name != *_test.go && -f $name ]]; then printf '%s\0' "$name"; fi
+  done |
+    xargs -0 -r gocognit -f '{{.Complexity}}{{"\t"}}{{.Pos.Filename}}{{"\t"}}{{.FuncName}}{{"\t"}}{{.Pos.Line}}' |
+    sort -t $'\t' -k1,1nr
 }
 
-git ls-tree -r --name-only "$base" | { grep '\.go$' || true; } | (cd "$tmp/tree" && measure) >"$tmp/base"
-git ls-files --cached --others --exclude-standard -- '*.go' | measure >"$tmp/head"
+git ls-tree -r -z --name-only "$base" | (cd "$tmp/tree" && measure) >"$tmp/base"
+git ls-files -z --cached --others --exclude-standard | measure >"$tmp/head"
 
 awk -F '\t' -v limit="$limit" '
   { dir = $2; sub(/[^\/]*$/, "", dir); key = dir SUBSEP $3 }
-  FILENAME == ARGV[1] { if ($1 > before[key]) before[key] = $1; next }
-  $1 > limit && $1 > before[key] {
+  FILENAME == ARGV[1] { before[key, ++old[key]] = $1; next }
+  { n = ++seen[key] }
+  $1 > limit && $1 > before[key, n] + 0 {
     printf "%s:%s: cognitive complexity of %s is %d (limit %d, before: %s)\n",
-      $2, $4, $3, $1, limit, key in before && before[key] ? before[key] : "new"
+      $2, $4, $3, $1, limit, n <= old[key] ? before[key, n] : "new"
     failed = 1
   }
   END { exit failed }
