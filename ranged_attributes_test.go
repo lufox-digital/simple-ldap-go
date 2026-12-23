@@ -36,7 +36,8 @@ type fakeEntry struct {
 
 // fakeSearch is one search request as the fake server received it.
 type fakeSearch struct {
-	conn       int // which accepted connection carried the search
+	boundAs    string // the DN of the last bind that was accepted on the connection
+	conn       int    // which accepted connection carried the search
 	base       string
 	scope      int64
 	attributes []string
@@ -160,6 +161,7 @@ func (s *fakeLDAPServer) serveConn(conn net.Conn, id int) {
 		_ = conn.Close()
 	}()
 
+	boundAs := ""
 	for {
 		packet, err := ber.ReadPacket(conn)
 		if err != nil {
@@ -181,11 +183,14 @@ func (s *fakeLDAPServer) serveConn(conn net.Conn, id int) {
 				dn, _ := op.Children[1].Value.(string)
 				code = handle(dn, op.Children[2].Data.String())
 			}
+			if code == ldap.LDAPResultSuccess {
+				boundAs, _ = op.Children[1].Value.(string)
+			}
 			s.write(conn, messageID, ldap.ApplicationBindResponse, nil, code)
 		case ldap.ApplicationUnbindRequest:
 			return
 		case ldap.ApplicationSearchRequest:
-			req := fakeSearch{conn: id}
+			req := fakeSearch{conn: id, boundAs: boundAs}
 			req.base, _ = op.Children[0].Value.(string)
 			req.scope, _ = op.Children[1].Value.(int64)
 			req.filter, _ = ldap.DecompileFilter(op.Children[6])
