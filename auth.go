@@ -46,12 +46,14 @@ type passwordWrite struct {
 // "Undefined Attribute Type"; they implement RFC 3062 Password Modify, which
 // additionally lets the server apply its configured hashing scheme instead of
 // storing whatever the client sends.
-func (l *LDAP) writePassword(c *ldap.Conn, w passwordWrite) error {
+func (l *LDAP) writePassword(ctx context.Context, c *ldap.Conn, w passwordWrite) error {
 	if !l.config.IsActiveDirectory {
-		_, err := c.PasswordModify(ldap.NewPasswordModifyRequest(w.userDN, w.oldPassword, w.newPassword))
-		return err
+		return writeWithContext(ctx, func() error {
+			_, err := c.PasswordModify(ldap.NewPasswordModifyRequest(w.userDN, w.oldPassword, w.newPassword))
+			return err
+		})
 	}
-	return c.Modify(buildADPasswordModify(w))
+	return modifyWithContext(ctx, c, buildADPasswordModify(w))
 }
 
 // buildADPasswordModify constructs the unicodePwd modify request for Active
@@ -239,7 +241,7 @@ func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 		return nil, connectionError("SAM account", "authentication", err)
 	}
 	defer func() {
-		if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
 			l.logger.Debug("connection_close_error",
 				slog.String("operation", "CheckPasswordForSAMAccountName"),
 				slog.String("error", releaseErr.Error()))
@@ -412,7 +414,7 @@ func (l *LDAP) CheckPasswordForDNContext(ctx context.Context, dn, password strin
 		return nil, connectionError("DN", "authentication", err)
 	}
 	defer func() {
-		if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
 			l.logger.Debug("connection_close_error",
 				slog.String("operation", "CheckPasswordForDN"),
 				slog.String("error", releaseErr.Error()))
@@ -669,7 +671,7 @@ func (l *LDAP) ChangePasswordForSAMAccountNameContext(ctx context.Context, sAMAc
 		return connectionError("SAM account", "password change", err)
 	}
 	defer func() {
-		if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
 			l.logger.Debug("connection_close_error",
 				slog.String("operation", "ChangePasswordForSAMAccountName"),
 				slog.String("error", releaseErr.Error()))
@@ -712,7 +714,7 @@ func (l *LDAP) ChangePasswordForSAMAccountNameContext(ctx context.Context, sAMAc
 		writeConn = userConn
 	}
 
-	err = l.writePassword(writeConn, passwordWrite{
+	err = l.writePassword(ctx, writeConn, passwordWrite{
 		userDN:      userDN,
 		oldEncoded:  oldEncoded,
 		newEncoded:  newEncoded,
@@ -847,12 +849,12 @@ func (l *LDAP) ResetPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 	if err != nil {
 		return connectionError("SAM account", "password reset", err)
 	}
-	defer func() { _ = l.ReleaseConnection(c) }()
+	defer func() { _ = l.releaseConnectionContext(ctx, c) }()
 
 	// Empty old password marks this as an administrative reset: authorised by the
 	// rights of the bound service account, not by knowledge of the current secret.
 	userDN := user.DN()
-	err = l.writePassword(c, passwordWrite{
+	err = l.writePassword(ctx, c, passwordWrite{
 		userDN:      userDN,
 		newEncoded:  newEncoded,
 		newPassword: newPassword,

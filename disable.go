@@ -124,7 +124,7 @@ func (l *LDAP) updateUACBit(ctx context.Context, dn string, bit uint32, set bool
 		return connectionError("modify", "uac", err)
 	}
 	defer func() {
-		l.logConnectionReleaseError("updateUACBit", l.ReleaseConnection(conn))
+		l.logConnectionReleaseError("updateUACBit", l.releaseConnectionContext(ctx, conn))
 	}()
 
 	searchReq := ldap.NewSearchRequest(
@@ -140,7 +140,7 @@ func (l *LDAP) updateUACBit(ctx context.Context, dn string, bit uint32, set bool
 	// Single base-object lookup — Search rather than SearchWithPaging
 	// because there is at most one entry by definition (ScopeBaseObject
 	// + SizeLimit=1) and paging adds an unnecessary control round-trip.
-	sr, searchErr := conn.Search(searchReq)
+	sr, searchErr := boundedSearch(ctx, conn)(searchReq)
 	entry, mapErr := classifyUACSearchResult(sr, searchErr, dn, notFoundErr, l.config.Server)
 	if mapErr != nil {
 		return mapErr

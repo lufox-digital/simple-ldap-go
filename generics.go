@@ -68,6 +68,10 @@ type Modifiable[T LDAPObject] interface {
 // Search performs a generic search operation that returns typed results.
 // This function provides type safety for LDAP searches while reducing code duplication.
 //
+// It reads every page (see Config.SearchPageSize), completes member and
+// memberOf where Active Directory returned them in ranges, and ends when ctx
+// ends, as FindUsersContext does.
+//
 // Type parameter T must implement LDAPObject and Searchable constraints.
 //
 // Parameters:
@@ -140,9 +144,9 @@ func Search[T LDAPObject](ctx context.Context, l *LDAP, filter string, baseDN st
 	if err != nil {
 		return nil, fmt.Errorf("failed to get connection: %w", err)
 	}
-	defer func() { _ = l.ReleaseConnection(conn) }()
+	defer func() { _ = l.releaseConnectionContext(ctx, conn) }()
 
-	result, err := conn.SearchWithPaging(searchReq, 1000)
+	result, err := l.searchPagedWithRanges(ctx, "Search", conn, boundedSearch(ctx, conn), searchReq, "member", "memberOf")
 	if err != nil {
 		return nil, fmt.Errorf("search failed: %w", WrapLDAPError("Search", l.config.Server, err))
 	}
@@ -215,9 +219,9 @@ func Create[T LDAPObject](ctx context.Context, l *LDAP, obj T) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to get connection: %w", err)
 	}
-	defer func() { _ = l.ReleaseConnection(conn) }()
+	defer func() { _ = l.releaseConnectionContext(ctx, conn) }()
 
-	if err := conn.Add(addReq); err != nil {
+	if err := addWithContext(ctx, conn, addReq); err != nil {
 		return "", fmt.Errorf("add operation failed: %w", WrapLDAPError("Add", l.config.Server, err))
 	}
 
@@ -282,9 +286,9 @@ func Modify[T LDAPObject](ctx context.Context, l *LDAP, obj T, changes map[strin
 	if err != nil {
 		return fmt.Errorf("failed to get connection: %w", err)
 	}
-	defer func() { _ = l.ReleaseConnection(conn) }()
+	defer func() { _ = l.releaseConnectionContext(ctx, conn) }()
 
-	if err := conn.Modify(modReq); err != nil {
+	if err := modifyWithContext(ctx, conn, modReq); err != nil {
 		return fmt.Errorf("modify operation failed: %w", WrapLDAPError("Modify", l.config.Server, err))
 	}
 
@@ -331,9 +335,9 @@ func DeleteByDN(ctx context.Context, l *LDAP, dn string) error {
 	if err != nil {
 		return fmt.Errorf("failed to get connection: %w", err)
 	}
-	defer func() { _ = l.ReleaseConnection(conn) }()
+	defer func() { _ = l.releaseConnectionContext(ctx, conn) }()
 
-	if err := conn.Del(delReq); err != nil {
+	if err := deleteWithContext(ctx, conn, delReq); err != nil {
 		return fmt.Errorf("delete operation failed: %w", WrapLDAPError("Del", l.config.Server, err))
 	}
 
@@ -398,9 +402,9 @@ func FindByDN[T LDAPObject](ctx context.Context, l *LDAP, dn string) (T, error) 
 	if err != nil {
 		return zero, fmt.Errorf("failed to get connection: %w", err)
 	}
-	defer func() { _ = l.ReleaseConnection(conn) }()
+	defer func() { _ = l.releaseConnectionContext(ctx, conn) }()
 
-	result, err := conn.Search(searchReq)
+	result, err := l.searchWithRanges(ctx, "FindByDN", boundedSearch(ctx, conn), searchReq, "member", "memberOf")
 	if err != nil {
 		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
 			return zero, ErrObjectNotFound

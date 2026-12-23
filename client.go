@@ -506,6 +506,20 @@ func (l *LDAP) ReleaseConnection(conn *ldap.Conn) error {
 	return nil
 }
 
+// releaseConnectionContext is ReleaseConnection for an operation that was
+// limited by ctx. When ctx has ended, a request the server has not answered may
+// still be on the wire, and the pool's health check would wait up to its own
+// five seconds on the same server. The connection is closed first: that ends a
+// goroutine that still waits for the answer, and Put drops a closed
+// connection. While ctx is live the connection goes back as usual.
+func (l *LDAP) releaseConnectionContext(ctx context.Context, conn *ldap.Conn) error {
+	if conn != nil && ctx.Err() != nil {
+		conn.SetTimeout(closeWait) // a blocked write must not hold Close
+		_ = conn.Close()
+	}
+	return l.ReleaseConnection(conn)
+}
+
 // cacheEnabled returns true if caching is active for this client.
 // Cache is enabled via either EnableCache or EnableOptimizations config flags.
 func (l *LDAP) cacheEnabled() bool {

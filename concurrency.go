@@ -101,11 +101,17 @@ func DefaultWorkerPoolConfig() *WorkerPoolConfig {
 //	    }
 //	}
 func NewWorkerPool[T any](client *LDAP, config *WorkerPoolConfig) *WorkerPool[T] {
+	return newWorkerPoolContext[T](context.Background(), client, config)
+}
+
+// newWorkerPoolContext is NewWorkerPool with a parent for the context the work
+// items get: they end with parent or after config.Timeout.
+func newWorkerPoolContext[T any](parent context.Context, client *LDAP, config *WorkerPoolConfig) *WorkerPool[T] {
 	if config == nil {
 		config = DefaultWorkerPoolConfig()
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), config.Timeout) // #nosec G118 -- cancel is stored in WorkerPool.cancel and invoked by (*WorkerPool[T]).Close.
+	ctx, cancel := context.WithTimeout(parent, config.Timeout) // #nosec G118 -- cancel is stored in WorkerPool.cancel and invoked by (*WorkerPool[T]).Close.
 
 	pool := &WorkerPool[T]{
 		workerCount: config.WorkerCount,
