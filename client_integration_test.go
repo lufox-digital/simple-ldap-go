@@ -82,8 +82,7 @@ func TestIntegrationConnectionPool(t *testing.T) {
 				}
 				// Simulate some work
 				time.Sleep(10 * time.Millisecond)
-				conn.Close()
-				errChan <- nil
+				errChan <- client.ReleaseConnection(conn)
 			}()
 		}
 
