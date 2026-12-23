@@ -165,6 +165,10 @@ func TestPasswordExpiryFor_PolicyNameList(t *testing.T) {
 			}
 			check()
 			before := len(server.recorded())
+			// One policy read, then a probe per user until the list, which is
+			// requested once; without it every user needs a probe.
+			want := map[string]int{"listed": 1 + policyNameProbeLimit + 2, "list refused": 1 + len(d.users) + 1}[name]
+			assert.Equal(t, want, before)
 			check()
 			assert.Len(t, server.recorded(), before, "the answers are remembered")
 
