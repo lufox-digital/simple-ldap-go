@@ -35,6 +35,12 @@ type LDAPObjectPtr[T LDAPObject] interface {
 
 // Searchable defines the constraint for LDAP objects that can be searched.
 // This extends LDAPObject with search-specific methods.
+//
+// User, Group and Computer do not have these methods, nor those of Creatable
+// and Modifiable: the generic functions that need them are for types of the
+// application, see the package example GenericFunctions. For the library's
+// types use FindUsersContext, CreateUserContext, ModifyUserContext and their
+// siblings.
 type Searchable[T LDAPObject] interface {
 	LDAPObject
 	// FromEntry creates an object from an LDAP entry
@@ -72,7 +78,8 @@ type Modifiable[T LDAPObject] interface {
 // memberOf where Active Directory returned them in ranges, and ends when ctx
 // ends, as FindUsersContext does.
 //
-// Type parameter T must implement LDAPObject and Searchable constraints.
+// Type parameter T must implement LDAPObject and Searchable constraints; with
+// another type, such as *User, Search returns an error.
 //
 // Parameters:
 //   - ctx: Context for controlling the search timeout and cancellation
@@ -86,22 +93,13 @@ type Modifiable[T LDAPObject] interface {
 //
 // Example:
 //
-//	// Search for users
-//	users, err := Search[*User](ctx, client, "(objectClass=user)", "")
+//	// Device is a type of the application that implements Searchable
+//	devices, err := Search[*Device](ctx, client, "(objectClass=device)", "")
 //	if err != nil {
 //	    return err
 //	}
-//	for _, user := range users {
-//	    fmt.Printf("Found user: %s\n", user.CN())
-//	}
-//
-//	// Search for groups
-//	groups, err := Search[*Group](ctx, client, "(objectClass=group)", "")
-//	if err != nil {
-//	    return err
-//	}
-//	for _, group := range groups {
-//	    fmt.Printf("Found group: %s\n", group.CN())
+//	for _, device := range devices {
+//	    fmt.Printf("Found device: %s\n", device.CN())
 //	}
 func Search[T LDAPObject](ctx context.Context, l *LDAP, filter string, baseDN string) (objects []T, err error) {
 	defer func() { err = matchContextErrors(err) }()
@@ -171,7 +169,8 @@ func Search[T LDAPObject](ctx context.Context, l *LDAP, filter string, baseDN st
 // Create performs a generic create operation for LDAP objects.
 // This function provides type safety for LDAP object creation.
 //
-// Type parameter T must implement LDAPObject and Creatable constraints.
+// Type parameter T must implement LDAPObject and Creatable constraints; with
+// another type, such as *User, Create returns an error.
 //
 // Parameters:
 //   - ctx: Context for controlling the create timeout and cancellation
@@ -184,17 +183,12 @@ func Search[T LDAPObject](ctx context.Context, l *LDAP, filter string, baseDN st
 //
 // Example:
 //
-//	user := &FullUser{
-//	    CN: "John Doe",
-//	    SAMAccountName: "jdoe",
-//	    Mail: stringPtr("john.doe@example.com"),
-//	}
-//
-//	dn, err := Create[*FullUser](ctx, client, user)
+//	// Device is a type of the application that implements Creatable
+//	dn, err := Create(ctx, client, device)
 //	if err != nil {
 //	    return err
 //	}
-//	fmt.Printf("Created user with DN: %s\n", dn)
+//	fmt.Printf("Created device with DN: %s\n", dn)
 func Create[T LDAPObject](ctx context.Context, l *LDAP, obj T) (dn string, err error) {
 	defer func() { err = matchContextErrors(err) }()
 	creatable, ok := any(obj).(interface {
@@ -233,7 +227,8 @@ func Create[T LDAPObject](ctx context.Context, l *LDAP, obj T) (dn string, err e
 // Modify performs a generic modify operation for LDAP objects.
 // This function provides type safety for LDAP object modifications.
 //
-// Type parameter T must implement LDAPObject and Modifiable constraints.
+// Type parameter T must implement LDAPObject and Modifiable constraints; with
+// another type, such as *User, Modify returns an error.
 //
 // Parameters:
 //   - ctx: Context for controlling the modify timeout and cancellation
@@ -248,10 +243,10 @@ func Create[T LDAPObject](ctx context.Context, l *LDAP, obj T) (dn string, err e
 //
 //	changes := map[string][]string{
 //	    "description": {"Updated description"},
-//	    "mail": {"new.email@example.com"},
 //	}
 //
-//	err := Modify[*User](ctx, client, user, changes)
+//	// Device is a type of the application that implements Modifiable
+//	err := Modify(ctx, client, device, changes)
 //	if err != nil {
 //	    return err
 //	}
@@ -355,7 +350,8 @@ func DeleteByDN(ctx context.Context, l *LDAP, dn string) (err error) {
 // FindByDN performs a generic search by distinguished name.
 // This function provides type safety for DN-based lookups.
 //
-// Type parameter T must implement LDAPObject constraint.
+// Type parameter T must implement LDAPObject and Searchable constraints; with
+// another type, such as *User, FindByDN returns an error.
 //
 // Parameters:
 //   - ctx: Context for controlling the search timeout and cancellation
@@ -368,11 +364,12 @@ func DeleteByDN(ctx context.Context, l *LDAP, dn string) (err error) {
 //
 // Example:
 //
-//	user, err := FindByDN[*User](ctx, client, "CN=John Doe,OU=Users,DC=example,DC=com")
+//	// Device is a type of the application that implements Searchable
+//	device, err := FindByDN[*Device](ctx, client, "CN=printer,OU=Devices,DC=example,DC=com")
 //	if err != nil {
 //	    return err
 //	}
-//	fmt.Printf("Found user: %s\n", user.CN())
+//	fmt.Printf("Found device: %s\n", device.CN())
 func FindByDN[T LDAPObject](ctx context.Context, l *LDAP, dn string) (found T, err error) {
 	defer func() { err = matchContextErrors(err) }()
 	var zero T
@@ -455,7 +452,8 @@ type BatchResult[T LDAPObject] struct {
 // BatchProcess performs batch operations on multiple objects with type safety.
 // This function provides efficient processing of multiple LDAP operations.
 //
-// Type parameter T must implement LDAPObject constraint.
+// Type parameter T must implement LDAPObject constraint, Creatable for create
+// operations and Modifiable for modify operations.
 //
 // Parameters:
 //   - ctx: Context for controlling the batch timeout and cancellation
@@ -468,13 +466,14 @@ type BatchResult[T LDAPObject] struct {
 //
 // Example:
 //
-//	operations := []BatchOperation[*User]{
-//	    {Operation: "create", Object: newUser1},
-//	    {Operation: "modify", Object: existingUser, Changes: changes},
-//	    {Operation: "delete", Object: oldUser},
+//	// Device is a type of the application
+//	operations := []BatchOperation[*Device]{
+//	    {Operation: "create", Object: newDevice},
+//	    {Operation: "modify", Object: existingDevice, Changes: changes},
+//	    {Operation: "delete", Object: oldDevice},
 //	}
 //
-//	results, err := BatchProcess[*User](ctx, client, operations)
+//	results, err := BatchProcess(ctx, client, operations)
 //	if err != nil {
 //	    return err
 //	}
