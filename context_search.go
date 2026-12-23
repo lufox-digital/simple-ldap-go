@@ -102,8 +102,9 @@ func boundedSearch(ctx context.Context, c *ldap.Conn) searchFunc {
 // sees the same result Conn.Search would have returned.
 //
 // The DN finders and the Active Directory lookup in FindUserBySAMAccountName
-// wrap the error as ErrContextDeadlineExceeded through WrapLDAPError; the other
-// finders return the context error unwrapped. Callers should check for both.
+// wrap the error through WrapLDAPError, which makes it match the context's error
+// and ErrContextDeadlineExceeded; the other finders return the context's error
+// unwrapped. errors.Is with context.DeadlineExceeded finds both.
 //
 // It is used by the DN searches (FindUserByDN, FindGroupByDN), the object
 // searches (FindComputerByDN, FindUserBySAMAccountName,
