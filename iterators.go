@@ -20,15 +20,15 @@ import (
 // returned in ranges ("member;range=0-1499") is completed on the same
 // connection before its entry is yielded, so an entry carries the whole value
 // list under the plain attribute name. A failed follow-up is yielded as an
-// error, which names the entry, instead of that entry, and the iteration goes
-// on with the next entry: a group deleted between the search and its
-// follow-up, or a busy or time-limited answer, costs that one entry, and the
-// caller decides whether to stop. The iteration ends after the error when ctx
-// has ended or the connection is lost, since every later follow-up would fail
-// the same way. Attributes the request itself names with a range option are
-// passed through unchanged, and so is every entry of a request that carries a
-// control the follow-ups do not repeat (see followUpControls), such as ASQ or
-// DirSync.
+// *AttributeRangeError, which names the entry, instead of that entry, and the
+// iteration goes on with the next entry: a group deleted between the search
+// and its follow-up, or a busy or time-limited answer, costs that one entry,
+// and the caller decides whether to stop. When ctx has ended or the connection
+// is lost, every later follow-up would fail the same way, so the iteration
+// ends after an error that is not an *AttributeRangeError. Attributes the
+// request itself names with a range option are passed through unchanged, and so
+// is every entry of a request that carries a control the follow-ups do not
+// repeat (see followUpControls), such as ASQ or DirSync.
 //
 // When the search runs into a time, size or administrative limit, the server
 // sends the entries it found so far before that result. The iterator yields
@@ -69,8 +69,8 @@ func limitReached(result *ldap.SearchResult, err error) bool {
 		ldap.LDAPResultTimeLimitExceeded, ldap.LDAPResultSizeLimitExceeded, ldap.LDAPResultAdminLimitExceeded))
 }
 
-// yieldEntries completes the ranges of each entry and yields it, or yields the
-// follow-up's error, which names the entry, in its place. goOn is false when the iteration has to
+// yieldEntries completes the ranges of each entry and yields it, or yields an
+// *AttributeRangeError in its place. goOn is false when the iteration has to
 // end: with a nil err the caller stopped, otherwise err is the error the
 // iterator still has to yield, because ctx or the connection is gone.
 func (l *LDAP) yieldEntries(ctx context.Context, operation string, conn *ldap.Conn, search searchFunc,
@@ -85,7 +85,7 @@ func (l *LDAP) yieldEntries(ctx context.Context, operation string, conn *ldap.Co
 		case rangeErr == nil:
 			goOn = yield(entry, nil)
 		case rangeErrorEndsSearch(ctx, conn):
-			return false, rangeErr
+			return false, rangeErr.Err
 		default:
 			goOn = yield(nil, rangeErr)
 		}
