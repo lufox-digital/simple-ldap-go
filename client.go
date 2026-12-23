@@ -59,9 +59,25 @@ type Config struct {
 	// reported as unknown rather than guessed.
 	PasswordPolicyDN string
 	TLSConfig        *tls.Config
-	DialTimeout      time.Duration
-	ReadTimeout      time.Duration
-	WriteTimeout     time.Duration
+
+	// DialTimeout ends the dial, with the TLS handshake for ldaps://. Zero means
+	// 60 seconds. WithTimeout, WithConnectionOptions and a net.Dialer in
+	// DialOptions set their own limit, which comes before this one. The bind is
+	// limited by the operation timeout of WithTimeout and by PoolConfig's
+	// ConnectionTimeout.
+	DialTimeout time.Duration
+
+	// ReadTimeout is not read; setting it has no effect.
+	//
+	// Deprecated: pass a context with a deadline to the Context variant of an
+	// operation.
+	ReadTimeout time.Duration
+
+	// WriteTimeout is not read; setting it has no effect.
+	//
+	// Deprecated: pass a context with a deadline to the Context variant of an
+	// operation.
+	WriteTimeout time.Duration
 
 	// Additional configuration options
 	Pool        *PoolConfig

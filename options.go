@@ -167,7 +167,8 @@ func WithDialOptions(dialOpts ...ldap.DialOpt) Option {
 // operationTimeout; pass a context with a deadline to their Context variants.
 //
 // A value of zero sets no timeout. Without a connectionTimeout the dial ends
-// after 60 seconds, and without an operationTimeout a bind does.
+// after Config.DialTimeout, or 60 seconds, and without an operationTimeout a
+// bind ends after 60 seconds.
 //
 // Example:
 //
