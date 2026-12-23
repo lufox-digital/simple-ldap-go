@@ -915,7 +915,7 @@ type ValidationConfig struct {
     MaxValueLength     int
 
     AllowedAttributes    []string // empty allows all
-    AllowedObjectClasses []string // not read
+    AllowedObjectClasses []string // Deprecated: not read
 
     CustomDNPattern        *regexp.Regexp
     CustomAttributePattern *regexp.Regexp
@@ -926,7 +926,7 @@ type ValidationConfig struct {
 }
 ```
 
-`StrictMode` has no effect, and `NewValidator` logs a warning when it is set. Use the other fields to refuse more input.
+`StrictMode` and `AllowedObjectClasses` have no effect, and `NewValidator` logs a warning for each that is set. Use the other fields to refuse more input, and check object classes in your application.
 
 No configuration sets a rate limiter for the client. To limit password checks, create one with `NewRateLimiter` and call it from your application, as the example in [SECURITY.md](../SECURITY.md#rate-limiting-and-dos-prevention) does.
 

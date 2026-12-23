@@ -70,7 +70,12 @@ type ValidationConfig struct {
 	MaxValueLength     int `json:"max_value_length"`
 
 	// Allow lists for various inputs
-	AllowedAttributes    []string `json:"allowed_attributes"`
+	AllowedAttributes []string `json:"allowed_attributes"`
+
+	// AllowedObjectClasses is not read; setting it has no effect. NewValidator
+	// logs a warning when it is set.
+	//
+	// Deprecated: check the object classes in your application.
 	AllowedObjectClasses []string `json:"allowed_object_classes"`
 
 	// Custom validation patterns
@@ -130,22 +135,32 @@ func DefaultValidationConfig() *ValidationConfig {
 		MaxAttributeLength:      256,
 		MaxValueLength:          MaxValueLength,
 		AllowedAttributes:       []string{}, // Empty means allow all
-		AllowedObjectClasses:    []string{}, // Empty means allow all
+		AllowedObjectClasses:    []string{},
 		BlockSuspiciousPatterns: true,
 		ValidateUTF8:            true,
 		NormalizeInput:          true,
 	}
 }
 
+// warnUnreadSetting logs that a field of ValidationConfig is set in vain.
+func warnUnreadSetting(name string) {
+	slog.Default().Warn("validation_setting_has_no_effect",
+		slog.String("setting", name),
+		slog.String("hint", "this field of ValidationConfig is deprecated and not read"))
+}
+
 // NewValidator creates a new validator with the given configuration. It logs a
-// warning to slog.Default when StrictMode is set, which has no effect.
+// warning to slog.Default for StrictMode and for AllowedObjectClasses when they
+// are set, because they have no effect.
 func NewValidator(config *ValidationConfig) *Validator {
 	if config == nil {
 		config = DefaultValidationConfig()
 	}
 	if config.StrictMode {
-		slog.Default().Warn("validation_strict_mode_has_no_effect",
-			slog.String("hint", "ValidationConfig.StrictMode is deprecated and not read; use its other fields"))
+		warnUnreadSetting("StrictMode")
+	}
+	if len(config.AllowedObjectClasses) > 0 {
+		warnUnreadSetting("AllowedObjectClasses")
 	}
 	return &Validator{config: config}
 }
