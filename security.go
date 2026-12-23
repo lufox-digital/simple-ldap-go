@@ -600,15 +600,19 @@ type TLSConfig struct {
 	RootCAs []string
 }
 
-// SecurityConfig contains security-related configuration options
+// SecurityConfig describes a set of security settings for an application's own
+// use. The library does not read it: Config has no field for it, and none of
+// its values is enforced. Set the TLS configuration in Config.TLSConfig, the
+// limit of a dial in Config.DialTimeout, and use an ldaps:// server for
+// encrypted connections.
 type SecurityConfig struct {
 	// TLSConfig specifies custom TLS configuration for LDAPS connections
 	TLSConfig *tls.Config
 
-	// RequireSecureConnection forces the use of LDAPS (TLS encryption)
+	// RequireSecureConnection states that only ldaps:// is acceptable
 	RequireSecureConnection bool
 
-	// DisableTLSVerification disables TLS certificate verification (INSECURE - use only for testing)
+	// DisableTLSVerification states that certificates are not verified (INSECURE - only for testing)
 	DisableTLSVerification bool
 
 	// ConnectionTimeout specifies the timeout for establishing connections
@@ -620,20 +624,21 @@ type SecurityConfig struct {
 	// WriteTimeout specifies the timeout for write operations
 	WriteTimeout time.Duration
 
-	// MaxPasswordLength limits the maximum password length for security
+	// MaxPasswordLength states the maximum password length
 	MaxPasswordLength int
 
-	// RequireStrongPasswords enforces strong password requirements
+	// RequireStrongPasswords states that weak passwords are not acceptable
 	RequireStrongPasswords bool
 
-	// EnableAuditLogging enables detailed security audit logging
+	// EnableAuditLogging states that security events are logged in detail
 	EnableAuditLogging bool
 
 	// AuditLogLevel specifies the minimum log level for audit events
 	AuditLogLevel slog.Level
 }
 
-// DefaultSecurityConfig returns a SecurityConfig with secure defaults
+// DefaultSecurityConfig returns a SecurityConfig with secure values. It
+// configures no client, see SecurityConfig.
 func DefaultSecurityConfig() *SecurityConfig {
 	return &SecurityConfig{
 		RequireSecureConnection: true,
