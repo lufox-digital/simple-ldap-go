@@ -281,7 +281,7 @@ const (
 // overlay reads, which differs from the calendar before 1970 and after
 // February 2100. Lock windows are compared with the client's clock, while
 // slapd uses its own: near a lock's start or end the result depends on the
-// two clocks agreeing.
+// two clocks agreeing. The time is taken after the last read.
 //
 // Every case the library cannot decide gives AccountLockUnknown with a
 // Reason, not an error: an entry or attribute the bound account may not
@@ -328,7 +328,7 @@ func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockS
 		return activeDirectoryLockState(entry), nil
 	}
 
-	return l.ppolicyAccountLockState(search, dn, time.Now())
+	return l.ppolicyAccountLockState(search, dn)
 }
 
 // unknownLock is the state AccountLockUnknown with reason.
@@ -343,8 +343,10 @@ type lockAttribute struct {
 	reason AccountLockUnknownReason // AccountLockReasonNone: value set or provably absent
 }
 
-// ppolicyAccountLockState is the OpenLDAP branch of AccountLockStateFor.
-func (l *LDAP) ppolicyAccountLockState(search searchFunc, dn string, now time.Time) (AccountLockState, error) {
+// ppolicyAccountLockState is the OpenLDAP branch of AccountLockStateFor. It
+// decides with the time after the last read, so that a lock that ends while
+// the server answers is not reported as in effect.
+func (l *LDAP) ppolicyAccountLockState(search searchFunc, dn string) (AccountLockState, error) {
 	entry, err := l.readLockEntry(search, dn, anyObject, ppolicyLockedTime, ppolicyTmpLockoutEnd, ppolicySubentry)
 	if err != nil {
 		return AccountLockState{}, err
@@ -375,7 +377,7 @@ func (l *LDAP) ppolicyAccountLockState(search searchFunc, dn string, now time.Ti
 	if policy == nil {
 		return unknownPolicyLock(reason, locked), nil
 	}
-	return ppolicyLockState(locked, tmp, policy, now), nil
+	return ppolicyLockState(locked, tmp, policy, time.Now()), nil
 }
 
 // noLockRecorded is the state when neither lock attribute shows a value: the

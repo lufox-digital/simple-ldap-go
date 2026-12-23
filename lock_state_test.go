@@ -371,6 +371,34 @@ func TestAccountLockStateFor_OpenLDAP(t *testing.T) {
 	}
 }
 
+// TestAccountLockStateFor_TimeIsTakenAfterTheReads: a temporary lock that
+// ends while the policy is read is not in effect when the call returns.
+func TestAccountLockStateFor_TimeIsTakenAfterTheReads(t *testing.T) {
+	t.Parallel()
+
+	end := time.Now().UTC().Truncate(time.Second).Add(2 * time.Second)
+	dir := lockDirectory{
+		user: []fakeAttr{{name: "pwdAccountTmpLockoutEnd", values: []string{end.Format("20060102150405Z")}}},
+		policy: []fakeAttr{
+			{name: "pwdAttribute", values: []string{"2.5.4.35"}},
+			{name: "pwdLockout", values: []string{"TRUE"}},
+			{name: "pwdLockoutDuration", values: []string{"3600"}},
+		},
+		schema: ppolicyTypes,
+	}
+	client := newFakeOpenLDAPClient(t, newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+		if req.base == lockPolicyDN {
+			time.Sleep(time.Until(end) + 50*time.Millisecond)
+		}
+		return dir.handle(req)
+	}))
+	client.config.PasswordPolicyDN = lockPolicyDN
+
+	got, err := client.AccountLockStateFor(context.Background(), lockUserDN)
+	require.NoError(t, err)
+	assert.Equal(t, AccountLockState{Status: AccountNotLocked}, got)
+}
+
 // withoutAttr returns attrs without the attribute name.
 func withoutAttr(attrs []fakeAttr, name string) []fakeAttr {
 	out := make([]fakeAttr, 0, len(attrs))
