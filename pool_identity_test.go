@@ -118,3 +118,26 @@ func TestPoolIdentity_WaitingGetReplacesAReturnedConnection(t *testing.T) {
 	assert.Equal(t, setupUser, boundAs(t, conn))
 	assert.Equal(t, poolCounts{tracked: 1, checkedOut: 1, total: 1, active: 1}, countPool(pool))
 }
+
+// Without a DN or a password there is no identity to bind as: the call fails
+// before it takes or opens a connection, with the error of the password checks.
+func TestPoolIdentity_RefusesEmptyCredentials(t *testing.T) {
+	t.Parallel()
+
+	server := newIdentityServer(t)
+	pool := growingPool(t, server, 1, 2, time.Second)
+	want := countPool(pool)
+	for name, credentials := range map[string][2]string{
+		"no DN": {"", "pw"}, "no password": {poolUserA, ""}, "neither": {"", ""},
+	} {
+		_, checkErr := NewSecureCredentialSimple(credentials[0], credentials[1])
+		require.Error(t, checkErr, name)
+
+		conn, err := pool.GetWithCredentials(context.Background(), credentials[0], credentials[1])
+		assert.Nil(t, conn, name)
+		require.EqualError(t, err, checkErr.Error(), name)
+	}
+	assert.Equal(t, 1, server.dials())
+	assert.Equal(t, want, countPool(pool))
+	assert.Zero(t, pool.Stats().PoolHits)
+}

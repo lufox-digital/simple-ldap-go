@@ -542,7 +542,13 @@ func (p *ConnectionPool) offer(conn *pooledConnection) (bool, error) {
 //	    return err
 //	}
 //	defer pool.Put(connB)
+//
+// An empty dn or password is an error: a bind without a password is an
+// anonymous one, which many servers accept.
 func (p *ConnectionPool) GetWithCredentials(ctx context.Context, dn, password string) (*ldap.Conn, error) {
+	if err := (&DefaultCredentialProvider{username: dn, password: password}).ValidateCredentials(); err != nil {
+		return nil, fmt.Errorf("credential validation failed: %w", err)
+	}
 	creds := &ConnectionCredentials{
 		DN:       dn,
 		Password: password,
@@ -751,7 +757,7 @@ func (p *ConnectionPool) openReserved(ctx context.Context, creds *ConnectionCred
 // credentials of the pool when creds is nil, within ConnectionTimeout.
 func (p *ConnectionPool) dialAndBind(ctx context.Context, creds *ConnectionCredentials) (*ldap.Conn, error) {
 	bindDN, bindPassword := p.user, p.password
-	if creds != nil && creds.DN != "" {
+	if creds != nil {
 		bindDN, bindPassword = creds.DN, creds.Password
 	}
 
