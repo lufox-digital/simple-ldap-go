@@ -35,7 +35,7 @@ func (l *LDAP) findByDNContext(ctx context.Context, dn string, params dnSearchPa
 		return nil, fmt.Errorf("failed to get connection for %s search: %w", params.logPrefix[:len(params.logPrefix)-1], err)
 	}
 	defer func() {
-		if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
 			l.logger.Debug("connection_release_error",
 				slog.String("operation", params.logPrefix),
 				slog.String("error", releaseErr.Error()))

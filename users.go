@@ -472,7 +472,7 @@ func (l *LDAP) FindUserBySAMAccountNameContext(ctx context.Context, sAMAccountNa
 		return nil, connectionError("SAM account", "search", err)
 	}
 	defer func() {
-		if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
 			l.logger.Debug("connection_close_error",
 				slog.String("operation", "FindUserBySAMAccountName"),
 				slog.String("sam_account_name", sAMAccountName),
@@ -766,7 +766,7 @@ func (l *LDAP) FindUserByMailContext(ctx context.Context, mail string) (user *Us
 		return nil, err
 	}
 	defer func() {
-		if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
 			l.logger.Debug("connection_close_error",
 				slog.String("operation", "FindUserByMail"),
 				slog.String("error", releaseErr.Error()))
@@ -898,7 +898,7 @@ func (l *LDAP) FindUsersContext(ctx context.Context) (users []User, err error) {
 		return nil, err
 	}
 	defer func() {
-		if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
 			l.logger.Debug("connection_close_error",
 				slog.String("operation", "FindUserByMail"),
 				slog.String("error", releaseErr.Error()))
@@ -1009,7 +1009,7 @@ func (l *LDAP) AddUserToGroupContext(ctx context.Context, dn, groupDN string) er
 		return err
 	}
 	defer func() {
-		if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
 			l.logger.Debug("connection_close_error",
 				slog.String("operation", "FindUserByMail"),
 				slog.String("error", releaseErr.Error()))
@@ -1030,7 +1030,7 @@ func (l *LDAP) AddUserToGroupContext(ctx context.Context, dn, groupDN string) er
 	req := ldap.NewModifyRequest(groupDN, nil)
 	req.Add("member", []string{dn})
 
-	err = c.Modify(req)
+	err = modifyWithContext(ctx, c, req)
 	if err != nil {
 		l.logger.Error("user_group_add_failed",
 			slog.String("operation", "AddUserToGroup"),
@@ -1088,7 +1088,7 @@ func (l *LDAP) RemoveUserFromGroupContext(ctx context.Context, dn, groupDN strin
 		return err
 	}
 	defer func() {
-		if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
 			l.logger.Debug("connection_close_error",
 				slog.String("operation", "FindUserByMail"),
 				slog.String("error", releaseErr.Error()))
@@ -1109,7 +1109,7 @@ func (l *LDAP) RemoveUserFromGroupContext(ctx context.Context, dn, groupDN strin
 	req := ldap.NewModifyRequest(groupDN, nil)
 	req.Delete("member", []string{dn})
 
-	err = c.Modify(req)
+	err = modifyWithContext(ctx, c, req)
 	if err != nil {
 		l.logger.Error("user_group_remove_failed",
 			slog.String("operation", "RemoveUserFromGroup"),
@@ -1254,7 +1254,7 @@ func (l *LDAP) CreateUserContext(ctx context.Context, user FullUser, password st
 		return "", err
 	}
 	defer func() {
-		if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
 			l.logger.Debug("connection_close_error",
 				slog.String("operation", "FindUserByMail"),
 				slog.String("error", releaseErr.Error()))
@@ -1328,7 +1328,7 @@ func (l *LDAP) CreateUserContext(ctx context.Context, user FullUser, password st
 		req.Attribute("mail", []string{*user.Email})
 	}
 
-	err = c.Add(req)
+	err = addWithContext(ctx, c, req)
 	if err != nil {
 		l.logger.Error("user_create_failed",
 			slog.String("operation", "CreateUser"),
@@ -1413,7 +1413,7 @@ func (l *LDAP) ModifyUserContext(ctx context.Context, dn string, attributes map[
 		return connectionError("modify", "user", err)
 	}
 	defer func() {
-		if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
 			l.logger.Debug("connection_close_error",
 				slog.String("operation", "ModifyUser"),
 				slog.String("dn", dn),
@@ -1438,7 +1438,7 @@ func (l *LDAP) ModifyUserContext(ctx context.Context, dn string, attributes map[
 	}
 
 	// Execute modification
-	err = c.Modify(modReq)
+	err = modifyWithContext(ctx, c, modReq)
 	if err != nil {
 		l.logger.Error("user_modify_failed",
 			slog.String("operation", "ModifyUser"),
@@ -1515,7 +1515,7 @@ func (l *LDAP) DeleteUserContext(ctx context.Context, dn string) (err error) {
 		return err
 	}
 	defer func() {
-		if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
 			l.logger.Debug("connection_close_error",
 				slog.String("operation", "FindUserByMail"),
 				slog.String("error", releaseErr.Error()))
@@ -1532,7 +1532,7 @@ func (l *LDAP) DeleteUserContext(ctx context.Context, dn string) (err error) {
 	default:
 	}
 
-	err = c.Del(&ldap.DelRequest{DN: dn})
+	err = deleteWithContext(ctx, c, &ldap.DelRequest{DN: dn})
 	if err != nil {
 		l.logger.Error("user_delete_failed",
 			slog.String("operation", "DeleteUser"),
@@ -1584,7 +1584,8 @@ func (l *LDAP) BulkCreateUsers(users []FullUser, password string) ([]WorkResult[
 //
 // Returns:
 //   - []WorkResult[FullUser]: Results for each user creation attempt
-//   - error: Critical error that prevented the operation from starting
+//   - error: Critical error that prevented the operation from starting, or the context's error when
+//     the context ended before every item had a result
 func (l *LDAP) BulkCreateUsersContext(ctx context.Context, users []FullUser, password string, config *WorkerPoolConfig) ([]WorkResult[FullUser], error) {
 	if !l.config.EnableBulkOps {
 		return nil, fmt.Errorf("bulk operations are not enabled")
@@ -1604,7 +1605,7 @@ func (l *LDAP) BulkCreateUsersContext(ctx context.Context, users []FullUser, pas
 	}
 
 	// Create worker pool
-	pool := NewWorkerPool[FullUser](l, config)
+	pool := newWorkerPoolContext[FullUser](ctx, l, config)
 
 	// Submit work items - continue on submission failures
 	submissionFailures := 0
@@ -1650,7 +1651,16 @@ func (l *LDAP) BulkCreateUsersContext(ctx context.Context, users []FullUser, pas
 			slog.Int("results_collected", len(results)))
 	}
 
-	return results, nil
+	return results, unprocessedError(ctx, len(users)-len(results))
+}
+
+// unprocessedError returns the error of a bulk call that has no result for
+// missing of its items because ctx ended, and nil otherwise.
+func unprocessedError(ctx context.Context, missing int) error {
+	if missing > 0 && ctx.Err() != nil {
+		return fmt.Errorf("%d items without a result: %w", missing, ctx.Err())
+	}
+	return nil
 }
 
 // UserModification represents a modification to apply to a user.
@@ -1680,7 +1690,8 @@ func (l *LDAP) BulkModifyUsers(modifications []UserModification) ([]WorkResult[U
 //
 // Returns:
 //   - []WorkResult[UserModification]: Results for each modification attempt
-//   - error: Critical error that prevented the operation from starting
+//   - error: Critical error that prevented the operation from starting, or the context's error when
+//     the context ended before every item had a result
 func (l *LDAP) BulkModifyUsersContext(ctx context.Context, modifications []UserModification, config *WorkerPoolConfig) ([]WorkResult[UserModification], error) {
 	if !l.config.EnableBulkOps {
 		return nil, fmt.Errorf("bulk operations are not enabled")
@@ -1700,7 +1711,7 @@ func (l *LDAP) BulkModifyUsersContext(ctx context.Context, modifications []UserM
 	}
 
 	// Create worker pool
-	pool := NewWorkerPool[UserModification](l, config)
+	pool := newWorkerPoolContext[UserModification](ctx, l, config)
 
 	// Submit work items
 	for i, mod := range modifications {
@@ -1729,18 +1740,18 @@ func (l *LDAP) BulkModifyUsersContext(ctx context.Context, modifications []UserM
 		results = append(results, result)
 	}
 
-	return results, nil
+	return results, unprocessedError(ctx, len(modifications)-len(results))
 }
 
 // bulkModifyUser is the work function of BulkModifyUsersContext: it replaces
 // the attributes of one user and drops the user's cache entries on success.
-func bulkModifyUser(_ context.Context, client *LDAP, data UserModification) error {
-	conn, err := client.GetConnection()
+func bulkModifyUser(ctx context.Context, client *LDAP, data UserModification) error {
+	conn, err := client.GetConnectionContext(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() {
-		if releaseErr := client.ReleaseConnection(conn); releaseErr != nil {
+		if releaseErr := client.releaseConnectionContext(ctx, conn); releaseErr != nil {
 			client.logger.Debug("connection_close_error",
 				slog.String("operation", "BulkModifyUsers"),
 				slog.String("dn", data.DN),
@@ -1753,7 +1764,7 @@ func bulkModifyUser(_ context.Context, client *LDAP, data UserModification) erro
 		modReq.Replace(attr, values)
 	}
 
-	err = conn.Modify(modReq)
+	err = modifyWithContext(ctx, conn, modReq)
 
 	// Clear cache for modified user using DN as primary key
 	if err == nil && client.cacheEnabled() {
@@ -1789,7 +1800,8 @@ func (l *LDAP) BulkDeleteUsers(dns []string) ([]WorkResult[string], error) {
 //
 // Returns:
 //   - []WorkResult[string]: Results for each deletion attempt
-//   - error: Critical error that prevented the operation from starting
+//   - error: Critical error that prevented the operation from starting, or the context's error when
+//     the context ended before every item had a result
 func (l *LDAP) BulkDeleteUsersContext(ctx context.Context, dns []string, config *WorkerPoolConfig) ([]WorkResult[string], error) {
 	if !l.config.EnableBulkOps {
 		return nil, fmt.Errorf("bulk operations are not enabled")
@@ -1809,7 +1821,7 @@ func (l *LDAP) BulkDeleteUsersContext(ctx context.Context, dns []string, config 
 	}
 
 	// Create worker pool
-	pool := NewWorkerPool[string](l, config)
+	pool := newWorkerPoolContext[string](ctx, l, config)
 
 	// Submit work items
 	for i, dn := range dns {
@@ -1840,5 +1852,5 @@ func (l *LDAP) BulkDeleteUsersContext(ctx context.Context, dns []string, config 
 		results = append(results, result)
 	}
 
-	return results, nil
+	return results, unprocessedError(ctx, len(dns)-len(results))
 }

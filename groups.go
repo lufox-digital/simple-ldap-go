@@ -345,7 +345,7 @@ func (l *LDAP) FindGroupsContext(ctx context.Context) (groups []Group, err error
 		return nil, err
 	}
 	defer func() {
-		if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
 			l.logger.Debug("connection_close_error",
 				slog.String("operation", "FindGroups"),
 				slog.String("error", releaseErr.Error()))
