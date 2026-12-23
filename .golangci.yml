@@ -18,8 +18,24 @@ output:
 linters:
   # Use standard set of linters
   default: standard
+  enable:
+    - forbidigo
   disable:
     - funlen # Some functions require more lines for LDAP operations
+  settings:
+    forbidigo:
+      # Matches the type of the receiver, not only the name of the method.
+      analyze-types: true
+      forbid:
+        - pattern: ^ldap\.Entry\.(Get(Raw)?AttributeValues?|Unmarshal(Func)?)$
+          pkg: ^github\.com/go-ldap/ldap/v3$
+          msg: matches attribute names by case, but LDAP names ignore case (RFC 4512, section 2.5); use GetEqualFoldAttributeValue and its variants
+  exclusions:
+    rules:
+      # Tests may look at the exact name an entry carries.
+      - path: _test\.go$
+        linters:
+          - forbidigo
 
 # gofmt is not part of `linters.default: standard`, so nothing enforced it and
 # four files had drifted out of format. Enabling it here makes `golangci-lint

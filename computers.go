@@ -71,35 +71,35 @@ func computerFromEntry(entry *ldap.Entry) (Computer, error) {
 		samAccountName string
 	)
 
-	if uac := entry.GetAttributeValue("userAccountControl"); uac != "" {
+	if uac := entry.GetEqualFoldAttributeValue("userAccountControl"); uac != "" {
 		var err error
 		enabled, err = parseObjectEnabled(uac)
 		if err != nil {
 			return Computer{}, err
 		}
 
-		samAccountName = entry.GetAttributeValue("sAMAccountName")
+		samAccountName = entry.GetEqualFoldAttributeValue("sAMAccountName")
 	} else {
 		// OpenLDAP / RFC-4524 device entries: no userAccountControl —
 		// default to enabled and use cn as the account name.
 		enabled = true
-		samAccountName = entry.GetAttributeValue("cn")
+		samAccountName = entry.GetEqualFoldAttributeValue("cn")
 	}
 
 	return Computer{
 		Object:         objectFromEntry(entry),
 		SAMAccountName: samAccountName,
 		Enabled:        enabled,
-		Description:    entry.GetAttributeValue("description"),
-		DNSHostName:    entry.GetAttributeValue("dNSHostName"),
-		OS:             entry.GetAttributeValue("operatingSystem"),
-		OSVersion:      entry.GetAttributeValue("operatingSystemVersion"),
-		ServicePack:    entry.GetAttributeValue("operatingSystemServicePack"),
-		LastLogon:      parseLastLogonTimestamp(entry.GetAttributeValue("lastLogonTimestamp")),
-		ManagedByDN:    entry.GetAttributeValue("managedBy"),
-		WhenCreated:    parseGeneralizedTime(entry.GetAttributeValue("whenCreated")),
-		WhenChanged:    parseGeneralizedTime(entry.GetAttributeValue("whenChanged")),
-		Groups:         entry.GetAttributeValues("memberOf"),
+		Description:    entry.GetEqualFoldAttributeValue("description"),
+		DNSHostName:    entry.GetEqualFoldAttributeValue("dNSHostName"),
+		OS:             entry.GetEqualFoldAttributeValue("operatingSystem"),
+		OSVersion:      entry.GetEqualFoldAttributeValue("operatingSystemVersion"),
+		ServicePack:    entry.GetEqualFoldAttributeValue("operatingSystemServicePack"),
+		LastLogon:      parseLastLogonTimestamp(entry.GetEqualFoldAttributeValue("lastLogonTimestamp")),
+		ManagedByDN:    entry.GetEqualFoldAttributeValue("managedBy"),
+		WhenCreated:    parseGeneralizedTime(entry.GetEqualFoldAttributeValue("whenCreated")),
+		WhenChanged:    parseGeneralizedTime(entry.GetEqualFoldAttributeValue("whenChanged")),
+		Groups:         entry.GetEqualFoldAttributeValues("memberOf"),
 	}, nil
 }
 
@@ -231,7 +231,7 @@ func (l *LDAP) FindComputerByDNContext(ctx context.Context, dn string) (computer
 	if err != nil {
 		l.logger.Error("computer_uac_parsing_failed",
 			slog.String("dn", dn),
-			slog.String("uac", r.Entries[0].GetAttributeValue("userAccountControl")),
+			slog.String("uac", r.Entries[0].GetEqualFoldAttributeValue("userAccountControl")),
 			slog.String("error", err.Error()))
 
 		return nil, err
@@ -356,7 +356,7 @@ func (l *LDAP) FindComputerBySAMAccountNameContext(ctx context.Context, sAMAccou
 	if err != nil {
 		l.logger.Error("computer_uac_parsing_failed",
 			slog.String("sam_account_name", sAMAccountName),
-			slog.String("uac", r.Entries[0].GetAttributeValue("userAccountControl")),
+			slog.String("uac", r.Entries[0].GetEqualFoldAttributeValue("userAccountControl")),
 			slog.String("error", err.Error()))
 
 		return nil, err
@@ -467,7 +467,7 @@ func (l *LDAP) FindComputersContext(ctx context.Context) (computers []Computer, 
 		if cerr != nil {
 			l.logger.Debug("computer_entry_skipped_uac_parsing",
 				slog.String("dn", entry.DN),
-				slog.String("uac", entry.GetAttributeValue("userAccountControl")),
+				slog.String("uac", entry.GetEqualFoldAttributeValue("userAccountControl")),
 				slog.String("error", cerr.Error()))
 
 			skipped++

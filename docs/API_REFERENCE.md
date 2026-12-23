@@ -326,11 +326,49 @@ func (l *LDAP) PasswordExpiryFor(ctx context.Context, user *User) (PasswordExpir
 ```
 Reports when a user's password expires. Active Directory answers per user; other directories need `Config.PasswordPolicyDN` or a `pwdPolicySubentry` on the entry, and report unknown rather than guessing.
 
+```go
+type PasswordExpiry struct {
+    Status PasswordExpiryStatus        // PasswordExpiryUnknown (zero value), PasswordNeverExpires, PasswordExpires, PasswordMustChange
+    Reason PasswordExpiryUnknownReason // set when Status is PasswordExpiryUnknown
+    At     time.Time                   // set when Status is PasswordExpires
+}
+```
+
+`Reason` is one of:
+
+- `PasswordExpiryNotReported`: the entry shows no `msDS-UserPasswordExpiryTimeComputed` (Active Directory) or no `pwdChangedTime` (OpenLDAP).
+- `PasswordExpiryNoPolicy`: the entry provably holds no `pwdPolicySubentry` and `Config.PasswordPolicyDN` is empty. Set `Config.PasswordPolicyDN` to the default policy of the overlay (`olcPPolicyDefault`).
+- `PasswordExpiryPolicyNotReadable`: the bound account may not read the policy entry (`noSuchObject` without a matched DN, `insufficientAccessRights`, or no entry returned), or `pwdMaxAge` shows no value and is not provably absent. Give the bound account read access to the policy entry with `pwdMaxAge`.
+- `PasswordExpiryPolicySubentryNotReadable`: the user entry shows no `pwdPolicySubentry` and does not provably hold none, so another policy than the default one may govern the user. Give the bound account read access to `pwdPolicySubentry` on the user entries.
+
+On OpenLDAP `PasswordNeverExpires` needs a `pwdMaxAge` of 0, one outside the 32-bit integer range (the overlay then applies no policy), or one that is provably absent: a base search with the filter `(!(pwdMaxAge=*))` matches the policy entry, which needs a bound account that may search the attribute. A policy entry that does not exist (`noSuchObject` with a matched DN) gives `PasswordNeverExpires` when the user's `pwdPolicySubentry` names it, since the overlay then applies no policy, and `ErrPasswordPolicyNotFound` when `Config.PasswordPolicyDN` does. The policy read ends when the context ends, and the error then matches the standard context error and the library's `ErrContextDeadlineExceeded` or `ErrContextCancelled`.
+
+The client keeps a readable `pwdMaxAge` for its lifetime, and an unreadable or missing policy for one minute, so access granted or a policy created later is noticed after up to one minute. The proof that a user entry holds no `pwdPolicySubentry` is one request per call and is not kept. For many users call `PasswordExpiriesFor` instead of this function in a loop.
+
+#### `PasswordExpiriesFor`
+```go
+func (l *LDAP) PasswordExpiriesFor(ctx context.Context, users []User) ([]PasswordExpiry, error)
+```
+Reports when the passwords of many users expire, in the order of `users`, with the results of `PasswordExpiryFor`. On OpenLDAP one paged search proves for all users below `Config.BaseDN` which entries hold no `pwdPolicySubentry`, and each policy is read once; a user outside `Config.BaseDN` needs a request of its own. A user whose expiry cannot be decided has `PasswordExpiryUnknown` with a `Reason` and is no error.
+
+An error comes with a nil slice. That includes a search the server refuses, for example because of a size limit: the call does not fall back to a request per user. The caller can do that with `PasswordExpiryFor`.
+
 #### `UsersWithExpiringPasswords`
 ```go
 func (l *LDAP) UsersWithExpiringPasswords(ctx context.Context, within time.Duration) ([]ExpiringUser, error)
 ```
 Returns every user whose password expires inside the given window.
+
+When the bound account may not read the password policy or the `pwdPolicySubentry` of some enabled users, the call returns the list for all other users together with an `*UnresolvedExpiryError`, whose `Users` names the ones left out. It matches `ErrPasswordPolicyNotReadable`:
+
+```go
+expiring, err := client.UsersWithExpiringPasswords(ctx, 14*24*time.Hour)
+var unresolved *ldap.UnresolvedExpiryError
+if err != nil && !errors.As(err, &unresolved) {
+    return err
+}
+// expiring is complete except for unresolved.Users
+```
 
 #### `ResetPasswordForSAMAccountName` / `ResetPasswordForSAMAccountNameContext`
 ```go

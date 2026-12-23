@@ -154,17 +154,17 @@ func bitsReinterpretInt32(v int32) uint32 {
 // An Active Directory group above MaxValRange carries member or memberOf as
 // ranges; the callers complete the entry with searchWithRanges first.
 func groupFromEntry(entry *ldap.Entry) Group {
-	gt := parseGroupType(entry.GetAttributeValue("groupType"))
+	gt := parseGroupType(entry.GetEqualFoldAttributeValue("groupType"))
 
 	return Group{
 		Object:      objectFromEntry(entry),
-		Description: entry.GetAttributeValue("description"),
-		Members:     entry.GetAttributeValues("member"),
-		MemberOf:    entry.GetAttributeValues("memberOf"),
+		Description: entry.GetEqualFoldAttributeValue("description"),
+		Members:     entry.GetEqualFoldAttributeValues("member"),
+		MemberOf:    entry.GetEqualFoldAttributeValues("memberOf"),
 		GroupType:   gt,
-		ManagedByDN: entry.GetAttributeValue("managedBy"),
-		WhenCreated: parseGeneralizedTime(entry.GetAttributeValue("whenCreated")),
-		WhenChanged: parseGeneralizedTime(entry.GetAttributeValue("whenChanged")),
+		ManagedByDN: entry.GetEqualFoldAttributeValue("managedBy"),
+		WhenCreated: parseGeneralizedTime(entry.GetEqualFoldAttributeValue("whenCreated")),
+		WhenChanged: parseGeneralizedTime(entry.GetEqualFoldAttributeValue("whenChanged")),
 	}
 }
 

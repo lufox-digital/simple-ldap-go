@@ -154,57 +154,57 @@ func userFromEntry(entry *ldap.Entry) (*User, error) {
 	var samAccountName string
 
 	// Try to get userAccountControl for Active Directory
-	if uac := entry.GetAttributeValue("userAccountControl"); uac != "" {
+	if uac := entry.GetEqualFoldAttributeValue("userAccountControl"); uac != "" {
 		enabled, err = parseObjectEnabled(uac)
 		if err != nil {
 			return nil, err
 		}
-		samAccountName = entry.GetAttributeValue("sAMAccountName")
+		samAccountName = entry.GetEqualFoldAttributeValue("sAMAccountName")
 	} else {
 		// For OpenLDAP compatibility, assume users are enabled by default
 		// OpenLDAP doesn't have userAccountControl
 		enabled = true
 		// Use uid as sAMAccountName equivalent for OpenLDAP
-		samAccountName = entry.GetAttributeValue("uid")
+		samAccountName = entry.GetEqualFoldAttributeValue("uid")
 		if samAccountName == "" {
 			// Fall back to cn if uid is not available
-			samAccountName = entry.GetAttributeValue("cn")
+			samAccountName = entry.GetEqualFoldAttributeValue("cn")
 		}
 	}
 
 	mail := getFirstNonEmptyAttribute(entry, "mail")
 
-	pwdLastSet := parseFileTimeSeconds(entry.GetAttributeValue("pwdLastSet"))
-	mustChange := entry.GetAttributeValue("pwdLastSet") == "0"
+	pwdLastSet := parseFileTimeSeconds(entry.GetEqualFoldAttributeValue("pwdLastSet"))
+	mustChange := entry.GetEqualFoldAttributeValue("pwdLastSet") == "0"
 
 	return &User{
 		Object:             objectFromEntry(entry),
 		Enabled:            enabled,
 		SAMAccountName:     samAccountName,
-		Description:        entry.GetAttributeValue("description"),
+		Description:        entry.GetEqualFoldAttributeValue("description"),
 		Mail:               mail,
-		LastLogon:          parseLastLogonTimestamp(entry.GetAttributeValue("lastLogonTimestamp")),
-		GivenName:          entry.GetAttributeValue("givenName"),
-		Surname:            entry.GetAttributeValue("sn"),
-		DisplayName:        entry.GetAttributeValue("displayName"),
-		Title:              entry.GetAttributeValue("title"),
-		Department:         entry.GetAttributeValue("department"),
-		Company:            entry.GetAttributeValue("company"),
-		ManagerDN:          entry.GetAttributeValue("manager"),
-		TelephoneNumber:    entry.GetAttributeValue("telephoneNumber"),
-		Mobile:             entry.GetAttributeValue("mobile"),
-		Office:             entry.GetAttributeValue("physicalDeliveryOfficeName"),
-		AccountExpires:     parseAccountExpires(entry.GetAttributeValue("accountExpires")),
-		PasswordExpiresAt:  parseAccountExpires(entry.GetAttributeValue("msDS-UserPasswordExpiryTimeComputed")),
-		PwdChangedAt:       parseGeneralizedTime(entry.GetAttributeValue("pwdChangedTime")),
-		PasswordPolicyDN:   entry.GetAttributeValue("pwdPolicySubentry"),
+		LastLogon:          parseLastLogonTimestamp(entry.GetEqualFoldAttributeValue("lastLogonTimestamp")),
+		GivenName:          entry.GetEqualFoldAttributeValue("givenName"),
+		Surname:            entry.GetEqualFoldAttributeValue("sn"),
+		DisplayName:        entry.GetEqualFoldAttributeValue("displayName"),
+		Title:              entry.GetEqualFoldAttributeValue("title"),
+		Department:         entry.GetEqualFoldAttributeValue("department"),
+		Company:            entry.GetEqualFoldAttributeValue("company"),
+		ManagerDN:          entry.GetEqualFoldAttributeValue("manager"),
+		TelephoneNumber:    entry.GetEqualFoldAttributeValue("telephoneNumber"),
+		Mobile:             entry.GetEqualFoldAttributeValue("mobile"),
+		Office:             entry.GetEqualFoldAttributeValue("physicalDeliveryOfficeName"),
+		AccountExpires:     parseAccountExpires(entry.GetEqualFoldAttributeValue("accountExpires")),
+		PasswordExpiresAt:  parseAccountExpires(entry.GetEqualFoldAttributeValue("msDS-UserPasswordExpiryTimeComputed")),
+		PwdChangedAt:       parseGeneralizedTime(entry.GetEqualFoldAttributeValue("pwdChangedTime")),
+		PasswordPolicyDN:   entry.GetEqualFoldAttributeValue("pwdPolicySubentry"),
 		PwdLastSet:         pwdLastSet,
 		MustChangePassword: mustChange,
-		LockoutTime:        parseFileTimeSeconds(entry.GetAttributeValue("lockoutTime")),
-		AdminCount:         entry.GetAttributeValue("adminCount") == "1",
-		WhenCreated:        parseGeneralizedTime(entry.GetAttributeValue("whenCreated")),
-		WhenChanged:        parseGeneralizedTime(entry.GetAttributeValue("whenChanged")),
-		Groups:             entry.GetAttributeValues("memberOf"),
+		LockoutTime:        parseFileTimeSeconds(entry.GetEqualFoldAttributeValue("lockoutTime")),
+		AdminCount:         entry.GetEqualFoldAttributeValue("adminCount") == "1",
+		WhenCreated:        parseGeneralizedTime(entry.GetEqualFoldAttributeValue("whenCreated")),
+		WhenChanged:        parseGeneralizedTime(entry.GetEqualFoldAttributeValue("whenChanged")),
+		Groups:             entry.GetEqualFoldAttributeValues("memberOf"),
 	}, nil
 }
 
@@ -218,7 +218,7 @@ func (l *LDAP) getCacheTTL() time.Duration {
 
 // getFirstNonEmptyAttribute returns the first non-empty value from an LDAP attribute
 func getFirstNonEmptyAttribute(entry *ldap.Entry, attribute string) *string {
-	values := entry.GetAttributeValues(attribute)
+	values := entry.GetEqualFoldAttributeValues(attribute)
 	if len(values) > 0 && strings.TrimSpace(values[0]) != "" {
 		value := values[0]
 		return &value
