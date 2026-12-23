@@ -106,10 +106,13 @@ const (
 	// AccountLockUnknown.
 	AccountLockReasonNone AccountLockUnknownReason = iota
 
-	// AccountLockEntryNotReadable: the entry exists, but the bound account
-	// may not read it: its base search returns no entry, or the server
-	// answers insufficientAccessRights, as OpenLDAP does for an account with
-	// disclose but no read access.
+	// AccountLockEntryNotReadable: the bound account may not read the entry:
+	// its base search returns no entry, or the server answers
+	// insufficientAccessRights, as OpenLDAP does for an account with
+	// disclose but no read access, or it answers noSuchObject without a
+	// matched DN, as OpenLDAP does for an entry it does not disclose. The
+	// last answer does not prove that the entry exists: OpenLDAP gives it
+	// too for a missing entry when it discloses no ancestor of it.
 	AccountLockEntryNotReadable
 
 	// AccountLockAttributeNotReadable: an attribute that decides the lock
@@ -226,8 +229,10 @@ type AccountLockState struct {
 
 	// LockoutNotEnforced is set with AccountNotLocked when a lock attribute
 	// holds a value that the overlay ignores: the governing policy does not
-	// have pwdLockout TRUE, or the entry's pwdPolicySubentry names a policy
-	// entry that does not exist, for which the overlay applies no policy.
+	// have pwdLockout TRUE, or the overlay applies no policy, because the
+	// entry's pwdPolicySubentry names a policy entry that does not exist or
+	// an integer attribute of the policy holds a value outside the range of
+	// a C int.
 	// When neither lock attribute holds a value the policy is not read and
 	// this stays false.
 	LockoutNotEnforced bool
@@ -240,6 +245,16 @@ const (
 	adComputedAccountControl = "msDS-User-Account-Control-Computed"
 	adLockoutFlag            = 0x10 // UF_LOCKOUT
 )
+
+// ppolicyIntegers are the attributes of a policy that ppolicy_get reads into a
+// C int. When one of them holds a value outside that range, which slapd
+// stores, the overlay applies no policy at all.
+var ppolicyIntegers = []string{
+	"pwdMinAge", "pwdMaxAge", "pwdMaxIdle", "pwdInHistory", "pwdCheckQuality",
+	"pwdMinLength", "pwdMaxLength", "pwdMaxFailure", "pwdMaxRecordedFailure",
+	"pwdGraceExpiry", "pwdGraceAuthNLimit", "pwdExpireWarning",
+	"pwdFailureCountInterval", "pwdLockoutDuration", "pwdMinDelay", "pwdMaxDelay",
+}
 
 // OpenLDAP ppolicy attributes read for the lock state.
 const (
@@ -281,24 +296,28 @@ const (
 // overlay reads, which differs from the calendar before 1970 and after
 // February 2100. Lock windows are compared with the client's clock, while
 // slapd uses its own: near a lock's start or end the result depends on the
-// two clocks agreeing.
+// two clocks agreeing. The time is taken after the last read.
 //
 // Every case the library cannot decide gives AccountLockUnknown with a
 // Reason, not an error: an entry or attribute the bound account may not
 // read, a subschema the server refuses, a policy that cannot be resolved or
-// read, and a value that cannot be read. OpenLDAP answers a policy entry the
-// bound account has no disclose access to with noSuchObject and no matched
-// DN, which gives AccountLockPolicyNotReadable; a noSuchObject that names a
-// matched DN proves the policy entry does not exist (see below). A failed read of the root DSE, the
-// subschema or the policy with any other result (a busy server, a lost
-// connection) is returned, as is the error of a context that ends during a
-// read. A dn that does not exist gives an error that matches
-// ErrUserNotFound, and an empty or malformed dn (as ValidateDN judges it)
-// gives ErrInvalidDN before any request. A pwdPolicySubentry that names a
+// read, and a value that cannot be read. OpenLDAP answers an entry the bound
+// account has no disclose access to with noSuchObject and no matched DN,
+// which gives AccountLockEntryNotReadable for the entry of dn and
+// AccountLockPolicyNotReadable for the policy; a noSuchObject that names a
+// matched DN proves that the entry does not exist (see below). A failed read
+// of the root DSE, the subschema or the policy with any other result (a busy
+// server, a lost connection) is returned, as is the error of a context that
+// ends during a read. A dn that does not exist gives an error that matches
+// ErrUserNotFound (on Active Directory every noSuchObject for dn does), and
+// an empty or malformed dn (as ValidateDN judges it) gives ErrInvalidDN
+// before any request. A pwdPolicySubentry that names a
 // policy entry that does not exist is no error: the overlay then applies no
 // policy and accepts the bind, so the state is AccountNotLocked with
-// LockoutNotEnforced. Only a missing Config.PasswordPolicyDN gives
-// ErrPasswordPolicyNotFound.
+// LockoutNotEnforced. The same holds for a policy with an integer attribute
+// outside the range of a C int, as far as the bound account can read it: such
+// an attribute that is hidden is not detected. Only a missing
+// Config.PasswordPolicyDN gives ErrPasswordPolicyNotFound.
 func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockState, error) {
 	if _, err := ValidateDN(dn); err != nil {
 		return AccountLockState{}, fmt.Errorf("%w: %w", ErrInvalidDN, err)
@@ -328,7 +347,7 @@ func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockS
 		return activeDirectoryLockState(entry), nil
 	}
 
-	return l.ppolicyAccountLockState(search, dn, time.Now())
+	return l.ppolicyAccountLockState(search, dn)
 }
 
 // unknownLock is the state AccountLockUnknown with reason.
@@ -343,15 +362,15 @@ type lockAttribute struct {
 	reason AccountLockUnknownReason // AccountLockReasonNone: value set or provably absent
 }
 
-// ppolicyAccountLockState is the OpenLDAP branch of AccountLockStateFor.
-func (l *LDAP) ppolicyAccountLockState(search searchFunc, dn string, now time.Time) (AccountLockState, error) {
+// ppolicyAccountLockState is the OpenLDAP branch of AccountLockStateFor. It
+// decides with the time after the last read, so that a lock that ends while
+// the server answers is not reported as in effect.
+func (l *LDAP) ppolicyAccountLockState(search searchFunc, dn string) (AccountLockState, error) {
 	entry, err := l.readLockEntry(search, dn, anyObject, ppolicyLockedTime, ppolicyTmpLockoutEnd, ppolicySubentry)
 	if err != nil {
 		return AccountLockState{}, err
 	}
 	if entry == nil {
-		// The entry exists but did not match (objectClass=*): the bound
-		// account may not read it.
 		return unknownLock(AccountLockEntryNotReadable), nil
 	}
 
@@ -375,7 +394,7 @@ func (l *LDAP) ppolicyAccountLockState(search searchFunc, dn string, now time.Ti
 	if policy == nil {
 		return unknownPolicyLock(reason, locked), nil
 	}
-	return ppolicyLockState(locked, tmp, policy, now), nil
+	return ppolicyLockState(locked, tmp, policy, time.Now()), nil
 }
 
 // noLockRecorded is the state when neither lock attribute shows a value: the
@@ -480,9 +499,11 @@ func (l *LDAP) governingLockoutPolicy(search searchFunc, probe *attributeProbe, 
 }
 
 // readLockEntry reads the entry dn with a base search. It returns nil when
-// the entry does not match filter or the server answers
-// insufficientAccessRights (an OpenLDAP account with disclose but no read
-// access), and an error matching ErrUserNotFound when dn does not exist.
+// the bound account may not read it: the entry does not match filter, or the
+// server answers insufficientAccessRights (an OpenLDAP account with disclose
+// but no read access) or, other than on Active Directory, noSuchObject
+// without a matched DN (no disclose access). It returns an error matching
+// ErrUserNotFound when dn does not exist.
 func (l *LDAP) readLockEntry(search searchFunc, dn, filter string, attributes ...string) (*ldap.Entry, error) {
 	res, err := search(ldap.NewSearchRequest(
 		dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
@@ -490,9 +511,9 @@ func (l *LDAP) readLockEntry(search searchFunc, dn, filter string, attributes ..
 	))
 	if err != nil {
 		switch {
-		case ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject):
+		case provesMissing(err), l.config.IsActiveDirectory && ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject):
 			return nil, fmt.Errorf("lock state of %q: %w", dn, ErrUserNotFound)
-		case ldap.IsErrorWithCode(err, ldap.LDAPResultInsufficientAccessRights):
+		case refusesRead(err):
 			return nil, nil
 		}
 		return nil, WrapLDAPError("AccountLockStateFor", l.config.Server, err)
@@ -501,6 +522,22 @@ func (l *LDAP) readLockEntry(search searchFunc, dn, filter string, attributes ..
 		return nil, nil
 	}
 	return res.Entries[0], nil
+}
+
+// provesMissing reports whether err, the answer to a base search, proves that
+// the entry does not exist: a noSuchObject that names a matched DN, the
+// entry's nearest existing ancestor. OpenLDAP leaves the matched DN empty for
+// an entry the bound account has no disclose access to.
+func provesMissing(err error) bool {
+	var ldapErr *ldap.Error
+	return errors.As(err, &ldapErr) && ldapErr.ResultCode == ldap.LDAPResultNoSuchObject && ldapErr.MatchedDN != ""
+}
+
+// refusesRead reports whether err, the answer to a base search that
+// provesMissing does not match, says that the bound account may not read the
+// entry.
+func refusesRead(err error) bool {
+	return ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) || ldap.IsErrorWithCode(err, ldap.LDAPResultInsufficientAccessRights)
 }
 
 // activeDirectoryLockState reads the UF_LOCKOUT bit. An entry the bound
@@ -546,10 +583,12 @@ type lockoutPolicy struct {
 // ErrPasswordPolicyNotFound. An empty pwdLockout or pwdLockoutDuration takes its
 // default (FALSE, 0) only when the probe proves the policy does not hold it.
 // A pwdLockoutDuration that is no integer gives AccountLockValueNotReadable.
+// A policy that shows an integer attribute outside the range of a C int gives
+// a policy without lockout, as ppolicy_get applies none.
 func readLockoutPolicy(search searchFunc, probe *attributeProbe, policyDN string) (*lockoutPolicy, AccountLockUnknownReason, error) {
 	res, err := search(ldap.NewSearchRequest(
 		policyDN, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
-		anyObject, []string{"pwdAttribute", "pwdLockout", "pwdLockoutDuration"}, nil,
+		anyObject, append([]string{"pwdAttribute", "pwdLockout"}, ppolicyIntegers...), nil,
 	))
 	if err != nil {
 		reason, err := policyReadError(policyDN, err)
@@ -560,6 +599,9 @@ func readLockoutPolicy(search searchFunc, probe *attributeProbe, policyDN string
 	}
 
 	entry := res.Entries[0]
+	if integerOutsideInt(entry) {
+		return &lockoutPolicy{}, AccountLockReasonNone, nil
+	}
 	if reason, err := lockoutSettingsReadable(probe, policyDN, entry); err != nil || reason != AccountLockReasonNone {
 		return nil, reason, err
 	}
@@ -574,17 +616,27 @@ func readLockoutPolicy(search searchFunc, probe *attributeProbe, policyDN string
 	return policy, AccountLockReasonNone, nil
 }
 
+// integerOutsideInt reports whether an integer attribute of the policy entry
+// shows a value outside the range of a C int.
+func integerOutsideInt(entry *ldap.Entry) bool {
+	for _, name := range ppolicyIntegers {
+		if _, err := strconv.ParseInt(entry.GetEqualFoldAttributeValue(name), 10, 32); errors.Is(err, strconv.ErrRange) {
+			return true
+		}
+	}
+	return false
+}
+
 // policyReadError classifies a failed read of the policy entry: a
 // noSuchObject with a matched DN proves policyDN does not exist and gives an
 // error matching ErrPasswordPolicyNotFound; a noSuchObject without one and
 // insufficientAccessRights give AccountLockPolicyNotReadable; any other
 // failure is returned.
 func policyReadError(policyDN string, err error) (AccountLockUnknownReason, error) {
-	var ldapErr *ldap.Error
 	switch {
-	case errors.As(err, &ldapErr) && ldapErr.ResultCode == ldap.LDAPResultNoSuchObject && ldapErr.MatchedDN != "":
+	case provesMissing(err):
 		return AccountLockReasonNone, fmt.Errorf("read password policy %q: %w", policyDN, ErrPasswordPolicyNotFound)
-	case ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject), ldap.IsErrorWithCode(err, ldap.LDAPResultInsufficientAccessRights):
+	case refusesRead(err):
 		return AccountLockPolicyNotReadable, nil
 	}
 	return AccountLockReasonNone, fmt.Errorf("read password policy %q: %w", policyDN, err)
