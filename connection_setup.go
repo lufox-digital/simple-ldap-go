@@ -16,9 +16,16 @@ import (
 // which bounds a dial when neither Config.DialTimeout nor a dialer is set.
 var defaultBindTimeout = 60 * time.Second
 
-// closeWait is how long closing a connection with an unanswered bind waits for
-// go-ldap to finish a write.
+// closeWait is how long closeBounded waits for go-ldap to finish a write.
 const closeWait = 100 * time.Millisecond
+
+// closeBounded closes conn. Conn.Close waits for go-ldap's writer before it
+// closes the socket, and the writer may be blocked on a peer that does not
+// read. The request timeout bounds that wait.
+func closeBounded(conn *ldap.Conn) {
+	conn.SetTimeout(closeWait)
+	_ = conn.Close()
+}
 
 // setDialTimeout makes config dial with a net.Dialer that gives up after
 // timeout. A dial option added later can replace that dialer.
@@ -33,7 +40,9 @@ func (config *Config) setDialTimeout(timeout time.Duration) {
 // ldap.DialURL takes no context, so it runs in its own goroutine. When ctx
 // ends first, that goroutine closes a connection that is still established.
 // It ends with ctx's deadline for a dialer of this package (see dialOptions),
-// otherwise with the timeout of the dialer.
+// otherwise with the timeout of the dialer. A cancelled ctx without a deadline
+// therefore ends the wait of the caller only: the goroutine and its socket stay
+// until the dialer's timeout.
 func dialContext(ctx context.Context, config *Config) (*ldap.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -57,10 +66,14 @@ func dialContext(ctx context.Context, config *Config) (*ldap.Conn, error) {
 
 	select {
 	case out := <-done:
-		return out.conn, out.err
+		// The dialer has the same deadline and can notice it before ctx does.
+		if deadline, ok := ctx.Deadline(); out.err == nil || !ok || time.Now().Before(deadline) {
+			return out.conn, out.err
+		}
+		<-ctx.Done()
 	case <-ctx.Done():
-		return nil, fmt.Errorf("connecting to the server: %w", ctx.Err())
 	}
+	return nil, fmt.Errorf("connecting to the server: %w", ctx.Err())
 }
 
 // dialOptions returns config's dial options, with ctx's deadline on the dialer
@@ -108,11 +121,7 @@ func bindContext(ctx context.Context, conn *ldap.Conn, bindDN, bindPassword stri
 	closed := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(closed)
-		// Close waits for go-ldap's writer before it closes the socket, and
-		// the writer may be blocked on a peer that does not read. The request
-		// timeout bounds that wait.
-		conn.SetTimeout(closeWait)
-		_ = conn.Close()
+		closeBounded(conn)
 	})
 	err := conn.Bind(bindDN, bindPassword)
 	if stop() {
