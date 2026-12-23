@@ -59,6 +59,7 @@
 //   - ErrDNDuplicated: Distinguished name is not unique
 //   - ErrSAMAccountNameDuplicated: SAM account name already exists
 //   - ErrMailDuplicated: Email address already exists
+//   - ErrInvalidAccountName: Account name refused before the directory is asked
 //   - ErrActiveDirectoryMustBeLDAPS: LDAPS required for AD password operations
 //
 // Always check for these specific errors when appropriate to provide

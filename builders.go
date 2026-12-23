@@ -138,7 +138,7 @@ func (b *UserBuilder) WithLastName(lastName string) *UserBuilder {
 func (b *UserBuilder) Build() (*FullUser, error) {
 	// Check for any errors accumulated during building
 	if len(b.errors) > 0 {
-		return nil, fmt.Errorf("user builder validation failed: %v", b.errors)
+		return nil, &builderError{kind: "user", errs: b.errors}
 	}
 
 	// Validate required fields
@@ -243,7 +243,7 @@ func (b *GroupBuilder) WithMembers(memberDNs []string) *GroupBuilder {
 // Build creates the FullGroup object and validates all required fields.
 func (b *GroupBuilder) Build() (*FullGroup, error) {
 	if len(b.errors) > 0 {
-		return nil, fmt.Errorf("group builder validation failed: %v", b.errors)
+		return nil, &builderError{kind: "group", errs: b.errors}
 	}
 
 	if b.group.CN == "" {
@@ -361,7 +361,7 @@ func (b *ComputerBuilder) WithOperatingSystem(os string) *ComputerBuilder {
 // Build creates the FullComputer object and validates all required fields.
 func (b *ComputerBuilder) Build() (*FullComputer, error) {
 	if len(b.errors) > 0 {
-		return nil, fmt.Errorf("computer builder validation failed: %v", b.errors)
+		return nil, &builderError{kind: "computer", errs: b.errors}
 	}
 
 	if b.computer.CN == "" {

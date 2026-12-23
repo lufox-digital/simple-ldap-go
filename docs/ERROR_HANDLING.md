@@ -58,8 +58,9 @@ var (
     ErrConnectionUnhealthy = errors.New("connection is unhealthy")
 
     // Validation
-    ErrInvalidDN     = errors.New("invalid distinguished name")
-    ErrInvalidFilter = errors.New("invalid LDAP filter")
+    ErrInvalidDN          = errors.New("invalid distinguished name")
+    ErrInvalidFilter      = errors.New("invalid LDAP filter")
+    ErrInvalidAccountName = errors.New("invalid account name") // by ValidateUID or ValidateSAMAccountName
 
     // Context
     ErrContextCancelled        = errors.New("context cancelled")

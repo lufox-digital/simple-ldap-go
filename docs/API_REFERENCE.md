@@ -1047,6 +1047,7 @@ var (
     ErrInvalidDN        = errors.New("invalid DN syntax")
     ErrInvalidFilter    = errors.New("invalid LDAP filter")
 
+    ErrInvalidAccountName = errors.New("invalid account name")
     ErrClientBindRejected = errors.New("bind of the client rejected")
 )
 ```

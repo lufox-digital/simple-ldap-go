@@ -276,7 +276,13 @@ func EscapeFilterValue(value string) string {
 }
 
 // ValidateSAMAccountName validates sAMAccountName format
+//
+// The error matches ErrInvalidAccountName.
 func ValidateSAMAccountName(sam string) error {
+	return invalidAccountName(checkSAMAccountName(sam))
+}
+
+func checkSAMAccountName(sam string) error {
 	if sam == "" {
 		return fmt.Errorf("sAMAccountName cannot be empty")
 	}
@@ -323,7 +329,13 @@ func ValidateSAMAccountName(sam string) error {
 // restrictions — no 20-character limit, digits may lead, "@" and "." are
 // legal — so only injection- and DoS-relevant properties are checked here.
 // Filter and DN values are additionally escaped at query time.
+//
+// The error matches ErrInvalidAccountName.
 func ValidateUID(uid string) error {
+	return invalidAccountName(checkUID(uid))
+}
+
+func checkUID(uid string) error {
 	if uid == "" {
 		return fmt.Errorf("uid cannot be empty")
 	}
@@ -354,6 +366,21 @@ func ValidateUID(uid string) error {
 	}
 
 	return nil
+}
+
+// accountNameError makes the refusal of an account name match
+// ErrInvalidAccountName and keeps its message.
+type accountNameError struct{ error }
+
+func (e accountNameError) Unwrap() []error {
+	return []error{ErrInvalidAccountName, e.error}
+}
+
+func invalidAccountName(err error) error {
+	if err == nil {
+		return nil
+	}
+	return accountNameError{err}
 }
 
 // validateAccountIdentifier validates a user account identifier according to

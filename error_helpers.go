@@ -16,6 +16,19 @@ func connectionError(operation, context string, err error) error {
 	return fmt.Errorf("failed to get connection for %s %s: %w", operation, context, err)
 }
 
+// builderError is the error of a builder's Build: the errors that its methods
+// collected, which errors.Is and errors.As find in it.
+type builderError struct {
+	kind string
+	errs []error
+}
+
+func (e *builderError) Error() string {
+	return fmt.Sprintf("%s builder validation failed: %v", e.kind, e.errs)
+}
+
+func (e *builderError) Unwrap() []error { return e.errs }
+
 // authenticationError creates a standardized authentication error
 func authenticationError(operation, identifier string, err error) error {
 	ldapErr, ok := err.(*LDAPError)

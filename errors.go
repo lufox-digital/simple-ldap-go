@@ -264,10 +264,13 @@ func IsNotFoundError(err error) bool {
 		isLDAPCodeMatch(err, uint16(ldap.LDAPResultNoSuchObject))
 }
 
-// IsValidationError checks if an error is related to input validation.
+// IsValidationError checks if an error is related to input validation, such as a
+// malformed DN or filter, or an account name that is refused
+// (ErrInvalidAccountName).
 func IsValidationError(err error) bool {
 	return errors.Is(err, ErrInvalidDN) ||
 		errors.Is(err, ErrInvalidFilter) ||
+		errors.Is(err, ErrInvalidAccountName) ||
 		isLDAPCodeMatch(err, uint16(ldap.LDAPResultInvalidDNSyntax), uint16(ldap.LDAPResultFilterError))
 }
 
@@ -573,6 +576,12 @@ var (
 	// Validation errors
 	ErrInvalidDN     = errors.New("invalid distinguished name")
 	ErrInvalidFilter = errors.New("invalid LDAP filter")
+
+	// ErrInvalidAccountName matches when ValidateUID or ValidateSAMAccountName
+	// refuses a name, also inside the functions that take one. The name is
+	// checked before the directory is asked, so the error does not say whether
+	// the account exists.
+	ErrInvalidAccountName = errors.New("invalid account name")
 
 	// Context errors
 	ErrContextCancelled        = errors.New("context cancelled")

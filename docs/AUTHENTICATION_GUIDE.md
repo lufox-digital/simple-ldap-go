@@ -71,6 +71,8 @@ defer cancel()
 user, err := client.CheckPasswordForSAMAccountNameContext(ctx, "username", "password")
 if err != nil {
     switch {
+    case errors.Is(err, ldap.ErrInvalidAccountName):
+        // The name is refused; the directory was not asked
     case errors.Is(err, ldap.ErrUserNotFound):
         // User doesn't exist
     case errors.Is(err, context.DeadlineExceeded):
