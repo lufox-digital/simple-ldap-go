@@ -1020,8 +1020,7 @@ func (p *ConnectionPool) performHealthChecks() {
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), p.config.ConnectionTimeout)
 				defer cancel()
-				_, err := p.createConnection(ctx)
-				if err != nil {
+				if err := p.addIdleConnection(ctx); err != nil {
 					p.logger.Debug("health_check_replacement_failed",
 						slog.String("error", err.Error()))
 				}
@@ -1034,6 +1033,17 @@ func (p *ConnectionPool) performHealthChecks() {
 			slog.Int("unhealthy_removed", len(unhealthyConnections)),
 			slog.Int("total_connections", int(atomic.LoadInt32(&p.stats.TotalConnections))))
 	}
+}
+
+// addIdleConnection opens a connection and makes it available to the next
+// caller. createConnection hands out a connection that is checked out, as Get
+// needs it; Put checks it in.
+func (p *ConnectionPool) addIdleConnection(ctx context.Context) error {
+	conn, err := p.createConnection(ctx)
+	if err != nil {
+		return err
+	}
+	return p.Put(conn)
 }
 
 // cleanupIdleConnections removes connections that have been idle too long
@@ -1143,6 +1153,8 @@ func (p *ConnectionPool) recoverFromLeak(conn *pooledConnection) error {
 	atomic.AddInt64(&p.stats.LeakedConnections, 1)
 	atomic.AddInt64(&p.stats.SelfHealingEvents, 1)
 	atomic.AddInt32(&p.stats.ActiveConnections, -1)
+	atomic.AddInt32(&p.stats.TotalConnections, -1)
+	atomic.AddInt64(&p.stats.ConnectionsClosed, 1)
 
 	// Remove from connections slice
 	p.mu.Lock()
@@ -1160,38 +1172,12 @@ func (p *ConnectionPool) recoverFromLeak(conn *pooledConnection) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
-		newConn, err := p.createConnection(ctx)
-		if err != nil {
+		if err := p.addIdleConnection(ctx); err != nil {
 			p.logger.Error("self_healing_replacement_failed",
 				slog.String("error", err.Error()))
 			return err
 		}
-
-		newPooledConn := &pooledConnection{
-			conn:      newConn,
-			createdAt: time.Now(),
-			lastUsed:  time.Now(),
-			isHealthy: true,
-			inUse:     false,
-		}
-
-		p.mu.Lock()
-		p.connections = append(p.connections, newPooledConn)
-		p.mu.Unlock()
-
-		// Return the new connection to the available pool
-		select {
-		case p.available <- newPooledConn:
-			atomic.AddInt32(&p.stats.IdleConnections, 1)
-			p.logger.Info("self_healing_replacement_created",
-				slog.String("new_connection_id", fmt.Sprintf("%p", newConn)))
-		default:
-			// Pool is full, close the new connection
-			if err := newConn.Close(); err != nil {
-				p.logger.Debug("replacement_connection_close_error",
-					slog.String("error", err.Error()))
-			}
-		}
+		p.logger.Info("self_healing_replacement_created")
 	}
 
 	p.logger.Info("leak_recovery_completed",
