@@ -374,6 +374,56 @@ func TestAccountLockStateFor_OpenLDAP(t *testing.T) {
 	}
 }
 
+// TestAccountLockStateFor_PolicyIntegerOutsideInt: slapd stores any INTEGER
+// but reads a policy's integers into a C int, and applies no policy when one
+// does not fit.
+func TestAccountLockStateFor_PolicyIntegerOutsideInt(t *testing.T) {
+	t.Parallel()
+
+	lockedAt := time.Now().UTC().Add(-10 * time.Minute).Truncate(time.Second)
+	notEnforced := AccountLockState{Status: AccountNotLocked, LockedAt: lockedAt, LockoutNotEnforced: true}
+	untilUnlocked := AccountLockState{Status: AccountLocked, Kind: AccountLockUntilUnlocked, LockedAt: lockedAt}
+
+	state := func(t *testing.T, name, value string, unreadable ...string) AccountLockState {
+		t.Helper()
+		dir := lockDirectory{
+			user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{lockedAt.Format("20060102150405Z")}}},
+			policy: []fakeAttr{
+				{name: "pwdAttribute", values: []string{"2.5.4.35"}},
+				{name: name, values: []string{value}},
+			},
+			unreadable: unreadable,
+		}
+		if name != "pwdLockout" && len(unreadable) == 0 {
+			dir.policy = append(dir.policy, fakeAttr{name: "pwdLockout", values: []string{"TRUE"}})
+		}
+		client := newFakeOpenLDAPClient(t, newFakeLDAPServer(t, dir.handle))
+		client.config.PasswordPolicyDN = lockPolicyDN
+		got, err := client.AccountLockStateFor(context.Background(), lockUserDN)
+		require.NoError(t, err)
+		return got
+	}
+
+	// The attributes ppolicy_get of OpenLDAP 2.6.15 reads with lutil_atoi.
+	integers := []string{
+		"pwdMinAge", "pwdMaxAge", "pwdMaxIdle", "pwdInHistory", "pwdCheckQuality", "pwdMinLength", "pwdMaxLength", "pwdMaxFailure",
+		"pwdMaxRecordedFailure", "pwdGraceExpiry", "pwdGraceAuthNLimit", "pwdExpireWarning", "pwdFailureCountInterval",
+		"pwdLockoutDuration", "pwdMinDelay", "pwdMaxDelay",
+	}
+	for _, name := range integers {
+		for _, value := range []string{"2147483648", "-2147483649", "99999999999999999999"} {
+			assert.Equal(t, notEnforced, state(t, name, value), "%s: %s", name, value)
+		}
+		if name != "pwdLockoutDuration" {
+			assert.Equal(t, untilUnlocked, state(t, name, "2147483647"), "%s: the largest C int", name)
+			assert.Equal(t, untilUnlocked, state(t, name, "-2147483648"), "%s: the smallest C int", name)
+		}
+	}
+	assert.Equal(t, notEnforced, state(t, "PWDMAXFAILURE", "2147483648"), "attribute names ignore case")
+	assert.Equal(t, notEnforced, state(t, "pwdMaxFailure", "2147483648", "pwdLockout"),
+		"the value decides although pwdLockout is hidden")
+}
+
 // TestAccountLockStateFor_TimeIsTakenAfterTheReads: a temporary lock that
 // ends while the policy is read is not in effect when the call returns.
 func TestAccountLockStateFor_TimeIsTakenAfterTheReads(t *testing.T) {

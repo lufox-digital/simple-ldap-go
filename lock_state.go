@@ -229,8 +229,10 @@ type AccountLockState struct {
 
 	// LockoutNotEnforced is set with AccountNotLocked when a lock attribute
 	// holds a value that the overlay ignores: the governing policy does not
-	// have pwdLockout TRUE, or the entry's pwdPolicySubentry names a policy
-	// entry that does not exist, for which the overlay applies no policy.
+	// have pwdLockout TRUE, or the overlay applies no policy, because the
+	// entry's pwdPolicySubentry names a policy entry that does not exist or
+	// an integer attribute of the policy holds a value outside the range of
+	// a C int.
 	// When neither lock attribute holds a value the policy is not read and
 	// this stays false.
 	LockoutNotEnforced bool
@@ -243,6 +245,16 @@ const (
 	adComputedAccountControl = "msDS-User-Account-Control-Computed"
 	adLockoutFlag            = 0x10 // UF_LOCKOUT
 )
+
+// ppolicyIntegers are the attributes of a policy that ppolicy_get reads into a
+// C int. When one of them holds a value outside that range, which slapd
+// stores, the overlay applies no policy at all.
+var ppolicyIntegers = []string{
+	"pwdMinAge", "pwdMaxAge", "pwdMaxIdle", "pwdInHistory", "pwdCheckQuality",
+	"pwdMinLength", "pwdMaxLength", "pwdMaxFailure", "pwdMaxRecordedFailure",
+	"pwdGraceExpiry", "pwdGraceAuthNLimit", "pwdExpireWarning",
+	"pwdFailureCountInterval", "pwdLockoutDuration", "pwdMinDelay", "pwdMaxDelay",
+}
 
 // OpenLDAP ppolicy attributes read for the lock state.
 const (
@@ -302,8 +314,10 @@ const (
 // before any request. A pwdPolicySubentry that names a
 // policy entry that does not exist is no error: the overlay then applies no
 // policy and accepts the bind, so the state is AccountNotLocked with
-// LockoutNotEnforced. Only a missing Config.PasswordPolicyDN gives
-// ErrPasswordPolicyNotFound.
+// LockoutNotEnforced. The same holds for a policy with an integer attribute
+// outside the range of a C int, as far as the bound account can read it: such
+// an attribute that is hidden is not detected. Only a missing
+// Config.PasswordPolicyDN gives ErrPasswordPolicyNotFound.
 func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockState, error) {
 	if _, err := ValidateDN(dn); err != nil {
 		return AccountLockState{}, fmt.Errorf("%w: %w", ErrInvalidDN, err)
@@ -569,10 +583,12 @@ type lockoutPolicy struct {
 // ErrPasswordPolicyNotFound. An empty pwdLockout or pwdLockoutDuration takes its
 // default (FALSE, 0) only when the probe proves the policy does not hold it.
 // A pwdLockoutDuration that is no integer gives AccountLockValueNotReadable.
+// A policy that shows an integer attribute outside the range of a C int gives
+// a policy without lockout, as ppolicy_get applies none.
 func readLockoutPolicy(search searchFunc, probe *attributeProbe, policyDN string) (*lockoutPolicy, AccountLockUnknownReason, error) {
 	res, err := search(ldap.NewSearchRequest(
 		policyDN, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 0, false,
-		anyObject, []string{"pwdAttribute", "pwdLockout", "pwdLockoutDuration"}, nil,
+		anyObject, append([]string{"pwdAttribute", "pwdLockout"}, ppolicyIntegers...), nil,
 	))
 	if err != nil {
 		reason, err := policyReadError(policyDN, err)
@@ -583,6 +599,9 @@ func readLockoutPolicy(search searchFunc, probe *attributeProbe, policyDN string
 	}
 
 	entry := res.Entries[0]
+	if integerOutsideInt(entry) {
+		return &lockoutPolicy{}, AccountLockReasonNone, nil
+	}
 	if reason, err := lockoutSettingsReadable(probe, policyDN, entry); err != nil || reason != AccountLockReasonNone {
 		return nil, reason, err
 	}
@@ -595,6 +614,17 @@ func readLockoutPolicy(search searchFunc, probe *attributeProbe, policyDN string
 		policy.duration = time.Duration(seconds) * time.Second
 	}
 	return policy, AccountLockReasonNone, nil
+}
+
+// integerOutsideInt reports whether an integer attribute of the policy entry
+// shows a value outside the range of a C int.
+func integerOutsideInt(entry *ldap.Entry) bool {
+	for _, name := range ppolicyIntegers {
+		if _, err := strconv.ParseInt(entry.GetEqualFoldAttributeValue(name), 10, 32); errors.Is(err, strconv.ErrRange) {
+			return true
+		}
+	}
+	return false
 }
 
 // policyReadError classifies a failed read of the policy entry: a
