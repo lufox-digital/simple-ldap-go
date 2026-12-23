@@ -182,13 +182,12 @@ func (p *WorkerPool[T]) worker(id int, failFast bool) {
 			case p.resultChan <- result:
 				// Result sent successfully
 			default:
-				// If can't send immediately, try one more time with context check and timeout
+				// The item may have been applied, so its result is not dropped
+				// when the pool has stopped. The timeout ends the wait for a
+				// caller that reads no results.
 				select {
 				case p.resultChan <- result:
 					// Result sent successfully
-				case <-p.ctx.Done():
-					// Context cancelled and couldn't send result
-					return
 				case <-time.After(workerResultTimeout):
 					// Timeout: couldn't send result, avoid goroutine leak
 					p.logger.Warn("worker_result_send_timeout",
