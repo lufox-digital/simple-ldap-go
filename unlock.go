@@ -187,7 +187,9 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, operation, dn string, includeA
 
 	req := ldap.NewModifyRequest(dn, nil)
 	req.Delete(ppolicyLockedTime, []string{lockedTime})
-	if err := modifyWithContext(ctx, c, req); err != nil {
+	err = modifyWithContext(ctx, c, req)
+	l.dropCached(operation, dn)
+	if err != nil {
 		switch {
 		case ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchAttribute) && lockRemoved(search, dn):
 			outcome.removedMeanwhile = true
@@ -200,10 +202,6 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, operation, dn string, includeA
 	} else {
 		outcome.removed = true
 		outcome.administrative = lockErr != nil
-	}
-
-	if l.cacheEnabled() {
-		l.cache.InvalidateByPrimaryKey(dn)
 	}
 
 	return nil

@@ -721,6 +721,7 @@ func (l *LDAP) ChangePasswordForSAMAccountNameContext(ctx context.Context, sAMAc
 		oldPassword: oldPlain,
 		newPassword: newPlain,
 	})
+	l.dropCached("ChangePasswordForSAMAccountName", userDN)
 	if err != nil {
 		l.logger.Error("password_change_failed",
 			slog.String("operation", "ChangePasswordForSAMAccountName"),
@@ -859,6 +860,7 @@ func (l *LDAP) ResetPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 		newEncoded:  newEncoded,
 		newPassword: newPassword,
 	})
+	l.dropCached("ResetPasswordForSAMAccountName", userDN)
 	if err != nil {
 		l.logger.Error("password_reset_modify_failed",
 			slog.String("operation", "ResetPasswordForSAMAccountName"),

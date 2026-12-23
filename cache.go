@@ -880,9 +880,12 @@ func GenerateCacheKey(operation string, components ...string) string {
 	return fmt.Sprintf("%s:%s", prefix, hash[:16])
 }
 
-// RegisterCacheKey registers a cache key with its primary identifier
+// RegisterCacheKey registers a cache key with its primary identifier. The
+// primary keys are DNs, so they are compared as DNs: without regard to case and
+// insignificant spaces.
 // This allows efficient invalidation without needing to fetch the cached object
 func (c *LRUCache) RegisterCacheKey(primaryKey string, cacheKey string) {
+	primaryKey = normalizeDNKey(primaryKey)
 	if !c.config.Enabled || primaryKey == "" || cacheKey == "" {
 		return
 	}
@@ -911,6 +914,7 @@ func (c *LRUCache) RegisterCacheKey(primaryKey string, cacheKey string) {
 // InvalidateByPrimaryKey invalidates all cache entries related to a primary key
 // This is efficient as it doesn't require fetching the cached object
 func (c *LRUCache) InvalidateByPrimaryKey(primaryKey string) int {
+	primaryKey = normalizeDNKey(primaryKey)
 	if !c.config.Enabled || primaryKey == "" {
 		return 0
 	}
@@ -965,6 +969,7 @@ func (c *LRUCache) SetWithPrimaryKey(cacheKey string, value any, ttl time.Durati
 
 // GetRelatedKeys returns all cache keys associated with a primary key
 func (c *LRUCache) GetRelatedKeys(primaryKey string) []string {
+	primaryKey = normalizeDNKey(primaryKey)
 	if !c.config.Enabled || primaryKey == "" {
 		return nil
 	}
