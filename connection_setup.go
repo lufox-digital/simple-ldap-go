@@ -13,7 +13,7 @@ import (
 
 // defaultBindTimeout ends a bind whose context has no deadline: neither the
 // caller nor WithTimeout set a limit. It is as long as ldap.DefaultTimeout,
-// which bounds a dial without a dialer of its own.
+// which bounds a dial when neither Config.DialTimeout nor a dialer is set.
 var defaultBindTimeout = 60 * time.Second
 
 // closeWait is how long closing a connection with an unanswered bind waits for
@@ -70,6 +70,9 @@ func dialOptions(ctx context.Context, config *Config) []ldap.DialOpt {
 	deadline, _ := ctx.Deadline() // the zero time is no deadline
 
 	fallback := &net.Dialer{Timeout: ldap.DefaultTimeout, Deadline: deadline}
+	if config.DialTimeout > 0 {
+		fallback.Timeout = config.DialTimeout
+	}
 	opts := slices.Concat([]ldap.DialOpt{ldap.DialWithDialer(fallback)}, config.DialOptions)
 	if config.dialer != nil && usesDialer(opts, config.dialer) {
 		dialer := *config.dialer

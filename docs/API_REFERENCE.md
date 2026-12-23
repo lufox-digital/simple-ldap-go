@@ -738,8 +738,11 @@ type Config struct {
     GroupsOU          string
     ComputersOU       string
     SearchPageSize    uint32
+    DialTimeout       time.Duration
 }
 ```
+
+`DialTimeout` ends the dial, with the TLS handshake for `ldaps://`; zero means 60 seconds. `WithTimeout`, `WithConnectionOptions` and a `net.Dialer` in `DialOptions` come before it. `ReadTimeout` and `WriteTimeout` have no effect and are deprecated: pass a context with a deadline to the `Context` variant of an operation.
 
 `SearchPageSize` is the page size of the paged searches (RFC 2696) behind `FindUsers`, `FindGroups` and `FindComputers` and their `Context` variants. Zero means 1000, Active Directory's default `MaxPageSize`. These calls follow the server's cookie until the last page and return every entry, so a directory with more than 1000 users no longer fails with `sizeLimitExceeded`. An Active Directory attribute range (`member;range=…`, `memberOf;range=…`) of an entry is completed on the connection that returned the page, before the next page is requested. When the context ends between two pages, or a range follow-up fails, the paged search is abandoned with a page request for zero entries and the cookie.
 
@@ -867,7 +870,7 @@ type PoolConfig struct {
 }
 ```
 
-`ConnectionTimeout` (default 30 seconds) ends the setup of a pooled connection: the dial, the TLS handshake and the bind together. An operation timeout set with `WithTimeout(connectionTimeout, operationTimeout)` or `WithConnectionOptions` ends the setup of every connection, pooled or not, when it is shorter. It also ends each bind that verifies a password, and `New` as a whole, including the minimum connections of the pool and the direct connection `New` tries when the pool cannot be opened. A context with an earlier deadline ends them earlier. The error satisfies `errors.Is(err, context.DeadlineExceeded)`. Without an operation timeout and without a deadline on the context, an unpooled dial and a bind end after 60 seconds each. The operation timeout does not limit searches and writes; pass a context with a deadline to their `Context` variants.
+`ConnectionTimeout` (default 30 seconds) ends the setup of a pooled connection: the dial, the TLS handshake and the bind together. An operation timeout set with `WithTimeout(connectionTimeout, operationTimeout)` or `WithConnectionOptions` ends the setup of every connection, pooled or not, when it is shorter. It also ends each bind that verifies a password, and `New` as a whole, including the minimum connections of the pool and the direct connection `New` tries when the pool cannot be opened. A context with an earlier deadline ends them earlier. The error satisfies `errors.Is(err, context.DeadlineExceeded)`. Without an operation timeout and without a deadline on the context, an unpooled dial ends after `Config.DialTimeout` and a bind after 60 seconds. The operation timeout does not limit searches and writes; pass a context with a deadline to their `Context` variants. A write whose context ends returns the context's error, and the server may still apply it.
 
 #### CacheConfig
 ```go
