@@ -243,3 +243,27 @@ func TestUsersWithExpiringPasswords_ReportsUnreadablePolicies(t *testing.T) {
 	}
 	assert.Equal(t, 1, reads, "one read for the unreadable policy, not one per user")
 }
+
+// TestUsersWithExpiringPasswords_ActiveDirectory: on Active Directory the
+// entry alone decides, also when it names a ppolicy policy.
+func TestUsersWithExpiringPasswords_ActiveDirectory(t *testing.T) {
+	t.Parallel()
+
+	server := newFakeLDAPServer(t, func(fakeSearch) fakeResult {
+		return fakeResult{entries: []fakeEntry{{dn: "CN=anna,DC=example,DC=com", attrs: []fakeAttr{
+			{name: "cn", values: []string{"anna"}},
+			{name: "sAMAccountName", values: []string{"anna"}},
+			{name: "userAccountControl", values: []string{"512"}},
+			{name: "pwdLastSet", values: []string{"0"}},
+			{name: "pwdChangedTime", values: []string{"20260101000000Z"}},
+			{name: "pwdPolicySubentry", values: []string{lockPolicyDN}},
+		}}}}
+	})
+	client := newFakeClient(t, server, nil)
+
+	got, err := client.UsersWithExpiringPasswords(context.Background(), time.Hour)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, PasswordExpiry{Status: PasswordMustChange}, got[0].Expiry)
+	assert.Len(t, server.recorded(), 1, "no policy read")
+}
