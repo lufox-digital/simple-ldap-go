@@ -21,6 +21,7 @@ type lockDirectory struct {
 	policy     []fakeAttr // nil: the policy does not exist
 	policyCode int64
 	matchedDN  string // the matched DN of the noSuchObject for a missing policy
+	userParent string // the matched DN of the noSuchObject for a missing user
 	userCode   int64  // the answer to the user entry's read when not 0
 	probeCode  int64  // the answer to every probe when not 0
 	rootCode   int64  // the answer to the root DSE search when not 0
@@ -45,7 +46,7 @@ func (d lockDirectory) handle(req fakeSearch) fakeResult {
 	case req.base == lockUserDN && d.userCode != 0 && req.filter == anyObject:
 		return fakeResult{resultCode: d.userCode}
 	case req.base == lockUserDN && d.user == nil:
-		return fakeResult{resultCode: ldap.LDAPResultNoSuchObject}
+		return fakeResult{resultCode: ldap.LDAPResultNoSuchObject, matchedDN: d.userParent}
 	case req.base == lockUserDN && d.hidden:
 		return fakeResult{}
 	case len(req.attributes) == 1 && req.attributes[0] == "1.1" && d.probeCode != 0:

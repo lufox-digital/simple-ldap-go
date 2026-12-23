@@ -345,9 +345,12 @@ func TestAccountLockStateFor_OpenLDAP(t *testing.T) {
 			dir:      lockDirectory{user: []fakeAttr{{name: "pwdAccountLockedTime", values: []string{stamp}}}, policy: withoutAttr(readablePolicy, "pwdLockoutDuration")},
 			policyDN: lockPolicyDN,
 			want:     AccountLockState{Status: AccountLocked, Kind: AccountLockUntilUnlocked, LockedAt: lockedAt}},
-		{name: "user missing",
-			dir:     lockDirectory{},
+		{name: "user missing below a matched DN",
+			dir:     lockDirectory{userParent: "ou=people,dc=example,dc=com"},
 			wantErr: ErrUserNotFound},
+		{name: "user answers noSuchObject without a matched DN",
+			dir:  lockDirectory{},
+			want: AccountLockState{Status: AccountLockUnknown, Reason: AccountLockEntryNotReadable}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
