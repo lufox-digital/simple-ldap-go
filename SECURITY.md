@@ -360,13 +360,15 @@ func limitedLogin(ctx context.Context, logger *slog.Logger, limiter *ldap.RateLi
 
     _, err = client.CheckPasswordForSAMAccountNameContext(ctx, username, password)
     answer := loginAnswer(logger, err)
-    switch answer {
-    case nil:
+    switch {
+    case answer == nil:
         limiter.RecordSuccess(key)
-    case errInvalidLogin:
+    case answer == errInvalidLogin:
         limiter.RecordFailure(key)
-    default:
-        limiter.RecordAborted(key) // the attempt does not count
+    case ctx.Err() == nil:
+        // The directory did not answer, so the attempt does not count. One that
+        // the client cancelled does: the directory may have checked it.
+        limiter.RecordAborted(key)
     }
     return answer
 }
