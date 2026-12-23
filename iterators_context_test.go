@@ -541,9 +541,13 @@ func TestSearchIter_TypesOnlyIsLeftAlone(t *testing.T) {
 }
 
 // Cancelling between two pages tells the server to drop the search, as the
-// list finders do.
+// list finders do. Not parallel, because it sets searchResponseGrace: the
+// abandon request goes out on an ended context, and a loaded machine may need
+// longer than 50ms to deliver it.
 func TestSearchPagedIter_CancelSendsAbandon(t *testing.T) {
-	t.Parallel()
+	old := searchResponseGrace
+	searchResponseGrace = 2 * time.Second
+	t.Cleanup(func() { searchResponseGrace = old })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

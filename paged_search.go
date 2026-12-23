@@ -2,6 +2,7 @@ package ldap
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
 
@@ -15,9 +16,10 @@ import (
 const defaultSearchPageSize uint32 = 1000
 
 // abandonTimeout bounds the wait for the answer to the request that abandons a
-// paged search. go-ldap has no default request timeout, so without a bound a
-// server that never answers it would keep the finder from returning the error
-// it is already returning.
+// paged search, for a caller whose context lasts longer or has no deadline.
+// go-ldap has no default request timeout, so without a bound a server that
+// never answers would keep the finder from returning the error it is already
+// returning.
 var abandonTimeout = 5 * time.Second
 
 func (l *LDAP) searchPageSize() uint32 {
@@ -40,25 +42,34 @@ func (l *LDAP) searchPageSize() uint32 {
 //
 // When ctx ends between two pages, or completing an entry's ranges fails, the
 // paged search is abandoned with a request for zero entries that carries the
-// last cookie, so the server can release it. The call waits at most
-// abandonTimeout for that request's answer.
+// last cookie, so the server can release it. searchAbandon bounds the wait for
+// that request's answer.
 func (l *LDAP) searchPagedWithRanges(ctx context.Context, operation string, c *ldap.Conn, search searchFunc, req *ldap.SearchRequest, ranged ...string) (*ldap.SearchResult, error) {
 	paging := ldap.NewControlPaging(l.searchPageSize())
 	req.Controls = append(req.Controls, paging)
 	abandon := func(req *ldap.SearchRequest) (*ldap.SearchResult, error) {
-		return searchBounded(c, req, abandonTimeout)
+		return searchAbandon(ctx, c, req)
 	}
 	return l.searchPages(ctx, operation, search, abandon, req, paging, ranged)
 }
 
-// searchBounded runs req on c and gives up after timeout, returning the
-// context's error; the connection stays usable, and a late answer is
-// discarded. It is searchWithContext with a timeout, so it keeps entries,
-// referrals and controls, and reports a closing connection as an error.
-func searchBounded(c *ldap.Conn, req *ldap.SearchRequest, timeout time.Duration) (*ldap.SearchResult, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+// searchAbandon sends req, the request that abandons a paged search, on c and
+// waits for its answer until ctx ends, but at most abandonTimeout. When ctx has
+// already ended the request still goes out, and its answer gets
+// searchResponseGrace. It is searchWithContext with a timeout, so it reports a
+// closing connection as an error.
+//
+// A server that lets abandonTimeout pass gets its connection closed: that
+// releases the paged search as well, and the pool's health check would wait
+// for the same silent server when the connection is handed back.
+func searchAbandon(ctx context.Context, c *ldap.Conn, req *ldap.SearchRequest) (*ldap.SearchResult, error) {
+	bounded, cancel := context.WithTimeout(ctx, abandonTimeout)
 	defer cancel()
-	return searchWithContext(ctx, c, req)
+	result, err := searchWithContext(bounded, c, req)
+	if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		_ = c.Close()
+	}
+	return result, err
 }
 
 // searchPages runs the paged search req, whose controls hold paging, through

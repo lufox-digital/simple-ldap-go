@@ -85,7 +85,8 @@ func (l *LDAP) yieldCompletedEntry(ctx context.Context, conn *ldap.Conn, search 
 // yielded. When ctx ends between two pages, or a follow-up fails because ctx
 // ended or the connection was lost, the paged search is abandoned on the
 // server with a request for zero entries that carries the last cookie, as the
-// list finders do; the call waits at most 5 seconds for that request's answer.
+// list finders do; the call waits for that request's answer until ctx ends,
+// but at most 5 seconds.
 // A caller that stops the loop before the last page, at an entry or at an
 // error, gets the same: the paged search is abandoned before the iterator
 // returns. The pages carry the request's controls followed by the
@@ -112,7 +113,7 @@ func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRe
 		}), pagingControl)
 		search := boundedSearch(ctx, conn)
 		abandon := func(req *ldap.SearchRequest) (*ldap.SearchResult, error) {
-			return searchBounded(conn, req, abandonTimeout)
+			return searchAbandon(ctx, conn, req)
 		}
 		// quit abandons the paged search at cookie; a caller that stops
 		// before the last page leaves no search open on the pooled

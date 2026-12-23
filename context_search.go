@@ -111,12 +111,11 @@ func boundedSearch(ctx context.Context, c *ldap.Conn) searchFunc {
 // (FindGroups, FindUsers, FindComputers), and by the iterators SearchIter,
 // SearchPagedIter and GroupMembersIter. searchWithRanges and
 // searchPagedWithRanges take it too, so the Active Directory range follow-ups
-// are bounded by the caller's context. The paged-search abandon request keeps
-// its own abandonTimeout bound: searchBounded shares searchWithContext so it
-// keeps referrals and reports a closing connection, but its wait is not the
-// caller's deadline. A cancellation while a page is in flight sends an abandon
-// only when the page arrives within searchResponseGrace. The other operations
-// that take a ctx still call Conn.Search; issue #286 tracks them.
+// are bounded by the caller's context. searchAbandon uses it for the request
+// that abandons a paged search, with abandonTimeout as a second bound. A
+// cancellation while a page is in flight sends an abandon only when the page
+// arrives within searchResponseGrace. The other operations that take a ctx
+// still call Conn.Search; issue #286 tracks them.
 func searchWithContext(ctx context.Context, c asyncSearcher, req *ldap.SearchRequest) (*ldap.SearchResult, error) {
 	// A closing connection answers nothing: SearchAsync's goroutine returns
 	// without a message, so Next is false and Err is nil, which a caller would
