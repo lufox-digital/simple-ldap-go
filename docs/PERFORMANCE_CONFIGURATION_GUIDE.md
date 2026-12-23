@@ -432,7 +432,7 @@ type PoolConfig struct {
     MinConnections      int           // Minimum idle connections
     MaxIdleTime         time.Duration // Maximum idle time before cleanup
     HealthCheckInterval time.Duration // Health check frequency
-    ConnectionTimeout   time.Duration // Timeout for new connections
+    ConnectionTimeout   time.Duration // Timeout for a new connection: dial, TLS handshake and bind
     GetTimeout          time.Duration // Timeout for acquiring connections
 }
 

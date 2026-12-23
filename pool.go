@@ -21,6 +21,9 @@ var (
 	ErrConnectionUnhealthy = errors.New("connection is unhealthy")
 )
 
+// defaultPoolConnectionTimeout is the default of PoolConfig.ConnectionTimeout.
+const defaultPoolConnectionTimeout = 30 * time.Second
+
 // PoolConfig holds configuration options for the connection pool
 type PoolConfig struct {
 	// MaxConnections is the maximum number of concurrent connections (default: 10)
@@ -31,7 +34,8 @@ type PoolConfig struct {
 	MaxIdleTime time.Duration
 	// HealthCheckInterval is how frequently to check connection health (default: 30s)
 	HealthCheckInterval time.Duration
-	// ConnectionTimeout is the timeout for establishing new connections (default: 30s)
+	// ConnectionTimeout is the timeout for establishing new connections: the
+	// dial, the TLS handshake and the bind together (default: 30s)
 	ConnectionTimeout time.Duration
 	// GetTimeout is the timeout for getting a connection from the pool (default: 10s)
 	GetTimeout time.Duration
@@ -52,7 +56,7 @@ func DefaultPoolConfig() *PoolConfig {
 		MinConnections:         2,
 		MaxIdleTime:            5 * time.Minute,
 		HealthCheckInterval:    30 * time.Second,
-		ConnectionTimeout:      30 * time.Second,
+		ConnectionTimeout:      defaultPoolConnectionTimeout,
 		GetTimeout:             10 * time.Second,
 		EnableSelfHealing:      true,
 		LeakDetectionThreshold: 5 * time.Minute,
@@ -136,6 +140,12 @@ type ConnectionPool struct {
 
 // NewConnectionPool creates a new connection pool with the specified configuration
 func NewConnectionPool(config *PoolConfig, ldapConfig Config, user, password string, logger *slog.Logger) (*ConnectionPool, error) {
+	return newConnectionPoolContext(context.Background(), config, ldapConfig, user, password, logger)
+}
+
+// newConnectionPoolContext is NewConnectionPool with a limit for the opening
+// of the minimum connections: it fails when ctx ends before that is done.
+func newConnectionPoolContext(ctx context.Context, config *PoolConfig, ldapConfig Config, user, password string, logger *slog.Logger) (*ConnectionPool, error) {
 	if config == nil {
 		config = DefaultPoolConfig()
 	}
@@ -161,7 +171,7 @@ func NewConnectionPool(config *PoolConfig, ldapConfig Config, user, password str
 		config.HealthCheckInterval = 30 * time.Second
 	}
 	if config.ConnectionTimeout <= 0 {
-		config.ConnectionTimeout = 30 * time.Second
+		config.ConnectionTimeout = defaultPoolConnectionTimeout
 	}
 	if config.GetTimeout <= 0 {
 		config.GetTimeout = 10 * time.Second
@@ -181,8 +191,9 @@ func NewConnectionPool(config *PoolConfig, ldapConfig Config, user, password str
 	}
 
 	// Pre-warm the pool with minimum connections
-	if err := pool.warmPool(context.Background()); err != nil {
+	if err := pool.warmPool(ctx); err != nil {
 		logger.Error("pool_warm_failed", slog.String("error", err.Error()))
+		_ = pool.Close() // the connections opened before the one that failed
 		return nil, err
 	}
 
@@ -207,6 +218,11 @@ func (p *ConnectionPool) Get(ctx context.Context) (*ldap.Conn, error) {
 	}
 	p.mu.RUnlock()
 
+	// An ended context would fail the check of a healthy connection.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	// Try to get connection with timeout
 	timeoutCtx, cancel := context.WithTimeout(ctx, p.config.GetTimeout)
 	defer cancel()
@@ -217,7 +233,7 @@ func (p *ConnectionPool) Get(ctx context.Context) (*ldap.Conn, error) {
 			// Close closed the channel while this call waited.
 			return nil, ErrPoolClosed
 		}
-		if conn != nil && p.isConnectionHealthy(conn) {
+		if conn != nil && p.isConnectionHealthyContext(ctx, conn) {
 			now := time.Now()
 			conn.inUse = true
 			conn.lastUsed = now
@@ -241,6 +257,7 @@ func (p *ConnectionPool) Get(ctx context.Context) (*ldap.Conn, error) {
 		// Connection was unhealthy, create a new one
 		if conn != nil {
 			p.closeConnection(conn)
+			atomic.AddInt32(&p.stats.IdleConnections, -1)
 		}
 		// Try to create a new connection
 		return p.createConnection(ctx)
@@ -256,6 +273,12 @@ func (p *ConnectionPool) Get(ctx context.Context) (*ldap.Conn, error) {
 
 // Put returns a connection to the pool
 func (p *ConnectionPool) Put(conn *ldap.Conn) error {
+	return p.putContext(context.Background(), conn)
+}
+
+// putContext is Put for a caller that waits for the health check until ctx
+// ends. A connection whose check has not ended by then is closed.
+func (p *ConnectionPool) putContext(ctx context.Context, conn *ldap.Conn) error {
 	if conn == nil {
 		return nil
 	}
@@ -295,7 +318,7 @@ func (p *ConnectionPool) Put(conn *ldap.Conn) error {
 	pooledConn.lastUsed = lastUsed
 
 	// Check if connection is still healthy before returning to pool
-	if p.isConnectionHealthy(pooledConn) {
+	if p.isConnectionHealthyContext(ctx, pooledConn) {
 		// Read what the log needs before the send. Once pooledConn is on
 		// p.available another goroutine's Get may own it and write lastUsed
 		// and usageCount, so touching it after the send is a data race.
@@ -532,37 +555,13 @@ func (p *ConnectionPool) createConnectionWithCredentials(ctx context.Context, cr
 		slog.String("server", p.ldapConfig.Server),
 		slog.String("dn", creds.DN))
 
-	dialOpts := make([]ldap.DialOpt, 0)
-	if p.ldapConfig.DialOptions != nil {
-		dialOpts = p.ldapConfig.DialOptions
-	}
-
-	// Check for context cancellation before dialing
-	select {
-	case <-connCtx.Done():
-		return nil, connCtx.Err()
-	default:
-	}
-
-	conn, err := ldap.DialURL(p.ldapConfig.Server, dialOpts...)
+	conn, err := dialContext(connCtx, &p.ldapConfig)
 	if err != nil {
 		p.logger.Error("connection_dial_failed",
 			slog.String("server", p.ldapConfig.Server),
 			slog.String("error", err.Error()),
 			slog.Duration("duration", time.Since(start)))
 		return nil, err
-	}
-
-	// Check for context cancellation before binding
-	select {
-	case <-connCtx.Done():
-		if closeErr := conn.Close(); closeErr != nil {
-			p.logger.Debug("connection_close_error",
-				slog.String("operation", "createConnectionWithCredentials"),
-				slog.String("error", closeErr.Error()))
-		}
-		return nil, connCtx.Err()
-	default:
 	}
 
 	// Bind with provided credentials (or pool credentials if nil)
@@ -573,7 +572,7 @@ func (p *ConnectionPool) createConnectionWithCredentials(ctx context.Context, cr
 		bindPassword = creds.Password
 	}
 
-	if err = conn.Bind(bindDN, bindPassword); err != nil {
+	if err = bindContext(connCtx, conn, bindDN, bindPassword); err != nil {
 		if closeErr := conn.Close(); closeErr != nil {
 			p.logger.Debug("connection_close_error",
 				slog.String("operation", "createConnectionWithCredentials"),
@@ -698,11 +697,15 @@ func (p *ConnectionPool) warmPool(ctx context.Context) error {
 		// Return the connection to the pool to make it available for use.
 		// Without this, warmed connections remain marked as inUse=true and are never
 		// added to the available channel, causing all Get() calls to timeout.
-		if err := p.Put(conn); err != nil {
+		if err := p.putContext(ctx, conn); err != nil {
 			p.logger.Error("pool_warm_put_failed",
 				slog.Int("attempt", i+1),
 				slog.String("error", err.Error()))
 			// Continue warming pool even if Put fails
+		}
+		// The health check closes a connection it could not finish in time.
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
 
@@ -737,19 +740,7 @@ func (p *ConnectionPool) createConnection(ctx context.Context) (*ldap.Conn, erro
 	p.logger.Debug("creating_new_connection",
 		slog.String("server", p.ldapConfig.Server))
 
-	dialOpts := make([]ldap.DialOpt, 0)
-	if p.ldapConfig.DialOptions != nil {
-		dialOpts = p.ldapConfig.DialOptions
-	}
-
-	// Check for context cancellation before dialing
-	select {
-	case <-connCtx.Done():
-		return nil, connCtx.Err()
-	default:
-	}
-
-	conn, err := ldap.DialURL(p.ldapConfig.Server, dialOpts...)
+	conn, err := dialContext(connCtx, &p.ldapConfig)
 	if err != nil {
 		p.logger.Error("connection_dial_failed",
 			slog.String("server", p.ldapConfig.Server),
@@ -758,19 +749,7 @@ func (p *ConnectionPool) createConnection(ctx context.Context) (*ldap.Conn, erro
 		return nil, err
 	}
 
-	// Check for context cancellation before binding
-	select {
-	case <-connCtx.Done():
-		if err := conn.Close(); err != nil {
-			p.logger.Debug("connection_close_error",
-				slog.String("operation", "createConnection"),
-				slog.String("error", err.Error()))
-		}
-		return nil, connCtx.Err()
-	default:
-	}
-
-	if err = conn.Bind(p.user, p.password); err != nil {
+	if err = bindContext(connCtx, conn, p.user, p.password); err != nil {
 		if closeErr := conn.Close(); closeErr != nil {
 			p.logger.Debug("connection_close_error",
 				slog.String("operation", "createConnection"),
@@ -819,6 +798,13 @@ func (p *ConnectionPool) createConnection(ctx context.Context) (*ldap.Conn, erro
 
 // isConnectionHealthy checks if a connection is still usable
 func (p *ConnectionPool) isConnectionHealthy(conn *pooledConnection) bool {
+	return p.isConnectionHealthyContext(context.Background(), conn)
+}
+
+// isConnectionHealthyContext is isConnectionHealthy for a caller that waits
+// until ctx ends. A connection that has not answered by then counts as
+// unhealthy, and the caller has to close it.
+func (p *ConnectionPool) isConnectionHealthyContext(ctx context.Context, conn *pooledConnection) bool {
 	if conn == nil || conn.conn == nil {
 		return false
 	}
@@ -833,7 +819,7 @@ func (p *ConnectionPool) isConnectionHealthy(conn *pooledConnection) bool {
 
 	// Perform a simple bind operation to test connection health
 	// We'll use a no-op search as it's less intrusive than re-binding
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	// Create a minimal search request to test connection

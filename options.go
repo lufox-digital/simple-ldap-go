@@ -4,7 +4,6 @@ package ldap
 import (
 	"crypto/tls"
 	"log/slog"
-	"net"
 	"time"
 
 	"github.com/go-ldap/ldap/v3"
@@ -106,10 +105,10 @@ func WithConnectionOptions(connOptions *ConnectionOptions) Option {
 		if connOptions != nil {
 			// Apply connection configuration
 			if connOptions.ConnectionTimeout > 0 {
-				l.config.DialOptions = append(l.config.DialOptions,
-					ldap.DialWithDialer(&net.Dialer{
-						Timeout: connOptions.ConnectionTimeout,
-					}))
+				l.config.setDialTimeout(connOptions.ConnectionTimeout)
+			}
+			if connOptions.OperationTimeout > 0 {
+				l.operationTimeout = connOptions.OperationTimeout
 			}
 		}
 	}
@@ -137,6 +136,11 @@ func WithPerformanceMonitoring(perfConfig *PerformanceConfig) Option {
 // WithDialOptions adds custom dial options for LDAP connections.
 // This allows fine-grained control over connection establishment.
 //
+// Give a net.Dialer a Timeout. The caller stops waiting when its context or the
+// operation timeout ends (see WithTimeout), but go-ldap offers no way to
+// interrupt a dial with a dialer that was passed here: it goes on in the
+// background until the dialer's own Timeout.
+//
 // Example:
 //
 //	dialOpts := []ldap.DialOpt{
@@ -151,12 +155,19 @@ func WithDialOptions(dialOpts ...ldap.DialOpt) Option {
 	}
 }
 
-// WithTimeout sets operation timeouts for LDAP operations.
+// WithTimeout sets the timeouts for connecting to the server.
 // This is a convenience option for common timeout scenarios.
 //
-// The connectionTimeout is used for establishing LDAP connections.
-// The operationTimeout is stored in the LDAP client and can be used
-// to create contexts with timeouts for individual LDAP operations.
+// The connectionTimeout ends the dial, with the TLS handshake for ldaps://.
+// The operationTimeout ends the whole setup of a connection, that is the dial
+// and the bind together, New as a whole with the minimum connections of its
+// pool, and each bind that verifies a password. The error then satisfies
+// errors.Is(err, context.DeadlineExceeded). A context with an earlier deadline
+// ends them earlier. Searches and writes are not limited by the
+// operationTimeout; pass a context with a deadline to their Context variants.
+//
+// A value of zero sets no timeout. Without a connectionTimeout the dial ends
+// after 60 seconds, and without an operationTimeout a bind does.
 //
 // Example:
 //
@@ -165,12 +176,8 @@ func WithDialOptions(dialOpts ...ldap.DialOpt) Option {
 func WithTimeout(connectionTimeout, operationTimeout time.Duration) Option {
 	return func(l *LDAP) {
 		if connectionTimeout > 0 {
-			l.config.DialOptions = append(l.config.DialOptions,
-				ldap.DialWithDialer(&net.Dialer{
-					Timeout: connectionTimeout,
-				}))
+			l.config.setDialTimeout(connectionTimeout)
 		}
-		// Store operation timeout for use in contexts
 		if operationTimeout > 0 {
 			l.operationTimeout = operationTimeout
 		}
@@ -181,7 +188,8 @@ func WithTimeout(connectionTimeout, operationTimeout time.Duration) Option {
 type ConnectionOptions struct {
 	// ConnectionTimeout is the timeout for establishing LDAP connections
 	ConnectionTimeout time.Duration
-	// OperationTimeout is the timeout for LDAP operations
+	// OperationTimeout is the timeout for setting up a connection, including
+	// the bind, and for a bind that verifies a password (see WithTimeout)
 	OperationTimeout time.Duration
 	// MaxRetries is the maximum number of retry attempts for failed operations
 	MaxRetries int

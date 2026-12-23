@@ -3,6 +3,7 @@
 package ldap
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -49,7 +50,7 @@ func TestIntegration_OpenLDAP_RebindPooledConnToService(t *testing.T) {
 		"setup: connection should now be bound as the user")
 
 	// The fix under test: restore the service-account identity.
-	client.rebindPooledConnToService(conn, "test")
+	client.rebindPooledConnToService(context.Background(), conn, "test")
 
 	who, err = conn.WhoAmI(nil)
 	require.NoError(t, err)
