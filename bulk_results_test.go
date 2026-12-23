@@ -2,6 +2,8 @@ package ldap
 
 import (
 	"context"
+	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -55,4 +57,37 @@ func TestBulkOperations_MoreItemsThanBuffers(t *testing.T) {
 	results, err := server.client(t, false, nil).BulkModifyUsersContext(context.Background(), bulkModifications(20), config)
 	require.NoError(t, err)
 	assert.Len(t, results, 20)
+}
+
+// The result of an item that was processed is delivered, also when the pool
+// has stopped and its result buffer is full.
+func TestWorkerPool_DeliversAResultAfterTheStop(t *testing.T) {
+	t.Parallel()
+
+	for name, buffer := range map[string]int{"no buffer": 0, "full buffer": 1} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			pool := NewWorkerPool[int](&LDAP{config: &Config{}, logger: slog.Default()},
+				&WorkerPoolConfig{WorkerCount: buffer + 1, BufferSize: buffer, Timeout: time.Minute})
+			var started sync.WaitGroup
+			started.Add(buffer + 1)
+			for i := range buffer + 1 {
+				require.NoError(t, pool.Submit(WorkItem[int]{ID: "write", Data: i, Fn: func(ctx context.Context, _ *LDAP, _ int) error {
+					started.Done()
+					<-ctx.Done() // the server applied the write all the same
+					return nil
+				}}))
+			}
+			started.Wait()
+			pool.cancel()
+			go pool.Close()
+
+			time.Sleep(100 * time.Millisecond) // the caller is busy with another result
+			delivered := 0
+			for range pool.Results() {
+				delivered++
+			}
+			assert.Equal(t, buffer+1, delivered)
+		})
+	}
 }
