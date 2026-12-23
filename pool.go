@@ -588,13 +588,14 @@ func (p *ConnectionPool) createConnectionWithCredentials(ctx context.Context, cr
 
 	// Create pooled connection wrapper
 	pooledConn := &pooledConnection{
-		conn:        conn,
-		credentials: creds,
-		createdAt:   time.Now(),
-		lastUsed:    time.Now(),
-		isHealthy:   true,
-		inUse:       true,
-		usageCount:  1,
+		conn:         conn,
+		credentials:  creds,
+		createdAt:    time.Now(),
+		lastUsed:     time.Now(),
+		checkedOutAt: time.Now(),
+		isHealthy:    true,
+		inUse:        true,
+		usageCount:   1,
 	}
 
 	// Track connection
@@ -764,12 +765,13 @@ func (p *ConnectionPool) createConnection(ctx context.Context) (*ldap.Conn, erro
 
 	// Wrap connection for pool management
 	pooledConn := &pooledConnection{
-		conn:       conn,
-		createdAt:  time.Now(),
-		lastUsed:   time.Now(),
-		usageCount: 1,
-		isHealthy:  true,
-		inUse:      true,
+		conn:         conn,
+		createdAt:    time.Now(),
+		lastUsed:     time.Now(),
+		checkedOutAt: time.Now(),
+		usageCount:   1,
+		isHealthy:    true,
+		inUse:        true,
 	}
 
 	// Add to pool
