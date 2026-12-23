@@ -102,14 +102,12 @@ The library does not read `SecurityConfig`. `DefaultSecurityConfig` returns a se
 ### Production Configuration
 
 ```go
-func newProductionClient(username, password string, caPEM []byte) (*ldap.LDAP, error) {
-    roots := x509.NewCertPool()
-    if !roots.AppendCertsFromPEM(caPEM) {
-        return nil, errors.New("no CA certificate found")
-    }
-
-    tlsConfig := ldap.CreateSecureTLSConfig(&ldap.TLSConfig{MinVersion: tls.VersionTLS12})
-    tlsConfig.RootCAs = roots // the CA of your directory; leave it out for a public one
+func newProductionClient(username, password, caPEM string) (*ldap.LDAP, error) {
+    tlsConfig := ldap.CreateSecureTLSConfig(&ldap.TLSConfig{
+        MinVersion: tls.VersionTLS12,
+        // The CA of your directory, in PEM form; leave it out for a public one
+        RootCAs: []string{caPEM},
+    })
     if err := ldap.ValidateTLSConfig(tlsConfig); err != nil {
         return nil, err
     }
