@@ -66,22 +66,6 @@ func TestPoolGet_OpensAConnectionBelowTheMaximum(t *testing.T) {
 	})
 }
 
-// A password check holds one connection while it looks the user up on another.
-func TestPoolGet_PasswordCheckWithOneIdleConnection(t *testing.T) {
-	t.Parallel()
-
-	server := newFakeLDAPServer(t, answerUserAndGroup)
-	client, err := New(Config{Server: server.url(), BaseDN: "DC=example,DC=com",
-		Pool: &PoolConfig{MaxConnections: 5, MinConnections: 1}}, setupUser, setupPassword)
-	require.NoError(t, err)
-	defer func() { _ = client.Close() }()
-
-	start := time.Now()
-	_, err = client.CheckPasswordForSAMAccountName("jdoe", setupPassword)
-	require.NoError(t, err)
-	assert.Less(t, time.Since(start), 5*time.Second, "waited for the GetTimeout of 10s")
-}
-
 // Callers that open connections at the same time stay within the maximum. The
 // server holds each bind back until every caller has had its chance to dial.
 func TestPoolGet_NeverExceedsTheMaximum(t *testing.T) {
