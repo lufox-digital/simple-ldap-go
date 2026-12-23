@@ -32,7 +32,8 @@ import (
 //
 // When the search runs into a time, size or administrative limit, the server
 // sends the entries it found so far before that result. The iterator yields
-// those entries first and the limit's error last.
+// those entries first and the limit's error last. When ctx has ended by then,
+// the iterator yields ctx.Err() alone.
 func (l *LDAP) SearchIter(ctx context.Context, searchRequest *ldap.SearchRequest) iter.Seq2[*ldap.Entry, error] {
 	return func(yield func(*ldap.Entry, error) bool) {
 		// Get connection with circuit breaker protection
@@ -46,6 +47,7 @@ func (l *LDAP) SearchIter(ctx context.Context, searchRequest *ldap.SearchRequest
 		// Perform the search
 		search := boundedSearch(ctx, conn)
 		result, err := search(searchRequest)
+		err = contextErrorFirst(ctx, err)
 		if err != nil && !limitReached(result, err) {
 			yield(nil, err)
 			return
@@ -59,6 +61,16 @@ func (l *LDAP) SearchIter(ctx context.Context, searchRequest *ldap.SearchRequest
 			yield(nil, endErr)
 		}
 	}
+}
+
+// contextErrorFirst returns ctx.Err() in place of err, the error of a search,
+// when ctx has ended: the iterators promise the context's error, also when an
+// error answer arrives within searchResponseGrace.
+func contextErrorFirst(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 // limitReached reports whether a search ended at a limit with result holding
@@ -157,6 +169,7 @@ func (l *LDAP) SearchPagedIter(ctx context.Context, searchRequest *ldap.SearchRe
 			}
 
 			response, err := search(&pagedRequest)
+			err = contextErrorFirst(ctx, err)
 			if err != nil && !limitReached(response, err) {
 				// A page that arrived as the context ended still carries
 				// the cookie the server needs to drop the search.
@@ -221,7 +234,7 @@ func (l *LDAP) GroupMembersIter(ctx context.Context, groupDN string) iter.Seq2[s
 			[]string{"member", "memberUid", "uniqueMember"},
 			nil,
 		))
-		if err != nil {
+		if err := contextErrorFirst(ctx, err); err != nil {
 			yield("", err)
 			return
 		}

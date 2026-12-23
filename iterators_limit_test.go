@@ -3,6 +3,7 @@ package ldap
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/go-ldap/ldap/v3"
 	"github.com/stretchr/testify/assert"
@@ -166,6 +167,73 @@ func TestSearchIters_EnforcedSizeLimitYieldsTheEntries(t *testing.T) {
 			assert.Equal(t, []string{groupADN, "error"}, steps)
 			require.Len(t, errs, 1)
 			assert.ErrorIs(t, errs[0], ldap.ErrSizeLimitExceeded)
+		})
+	}
+}
+
+// An error answer that arrives within the grace period after the context has
+// ended does not replace the context's error, and no entry follows it. Not
+// parallel, because it sets searchResponseGrace.
+func TestSearchIters_ErrorAnswerAfterTheContextEnded(t *testing.T) {
+	old := searchResponseGrace
+	searchResponseGrace = 2 * time.Second
+	t.Cleanup(func() { searchResponseGrace = old })
+
+	iterators := entryIterators()
+	iterators["GroupMembersIter"] = func(ctx context.Context, l *LDAP, _ *ldap.SearchRequest) func(func(*ldap.Entry, error) bool) {
+		return func(yield func(*ldap.Entry, error) bool) {
+			for member, err := range l.GroupMembersIter(ctx, bigGroupDN) {
+				if !yield(&ldap.Entry{DN: member}, err) {
+					return
+				}
+			}
+		}
+	}
+	entries := []fakeEntry{rangedEntries().entry(groupADN, []string{"cn"})}
+	answers := map[string]fakeResult{
+		"limit with entries":    {entries: entries, resultCode: ldap.LDAPResultTimeLimitExceeded},
+		"limit without entries": {resultCode: ldap.LDAPResultSizeLimitExceeded},
+		"other result code":     {entries: entries, resultCode: ldap.LDAPResultBusy},
+	}
+	for name, iterate := range iterators {
+		for answerName, answer := range answers {
+			t.Run(name+"/"+answerName, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				server := newFakeLDAPServer(t, func(fakeSearch) fakeResult {
+					cancel()
+					time.Sleep(100 * time.Millisecond) // the client notices the end first
+					return answer
+				})
+				client := newFakeClient(t, server, nil)
+
+				steps, errs := drainSteps(iterate(ctx, client, subtreeRequest("cn")))
+				assert.Equal(t, []string{"error"}, steps)
+				require.Len(t, errs, 1)
+				assert.ErrorIs(t, errs[0], context.Canceled)
+			})
+		}
+	}
+}
+
+// An error that arrives after the context has ended keeps the entries that
+// came before it, on both ways out of the grace period.
+func TestFinishAfterContext_ErrorKeepsTheResult(t *testing.T) {
+	t.Parallel()
+
+	for name, delay := range map[string]time.Duration{"within the grace period": 0, "after it": 2 * searchResponseGrace} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			page := &ldap.SearchResult{Entries: []*ldap.Entry{{DN: groupADN}}}
+			limit := ldap.NewError(ldap.LDAPResultTimeLimitExceeded, context.DeadlineExceeded)
+			done := make(chan searchOutcome, 1)
+			time.AfterFunc(delay, func() { done <- searchOutcome{result: page, err: limit} })
+
+			got, err := finishAfterContext(ctx, done, func() {})
+			assert.Same(t, page, got)
+			assert.Equal(t, limit, err)
 		})
 	}
 }

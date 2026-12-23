@@ -52,7 +52,9 @@ func collectSearchResponse(response ldap.Response, req *ldap.SearchRequest) sear
 
 // finishAfterContext waits up to searchResponseGrace for an answer already on
 // its way when ctx ended. A complete answer is returned with ctx.Err() so a
-// paged search can abandon with its cookie; an error wins over ctx.Err().
+// paged search can abandon with its cookie. An error answer wins over ctx.Err()
+// and comes with the entries before it, as from a search ctx did not end; the
+// iterators report ctx.Err() instead (see contextErrorFirst).
 func finishAfterContext(ctx context.Context, done <-chan searchOutcome, stop context.CancelFunc) (*ldap.SearchResult, error) {
 	timer := time.NewTimer(searchResponseGrace)
 	defer timer.Stop()
@@ -60,14 +62,14 @@ func finishAfterContext(ctx context.Context, done <-chan searchOutcome, stop con
 	select {
 	case out := <-done:
 		if out.err != nil {
-			return nil, out.err
+			return out.result, out.err
 		}
 		return out.result, ctx.Err()
 	case <-timer.C:
 		stop()
 		out := <-done
 		if out.err != nil {
-			return nil, out.err
+			return out.result, out.err
 		}
 		return out.result, ctx.Err()
 	}
