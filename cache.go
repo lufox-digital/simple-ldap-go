@@ -155,7 +155,8 @@ type LRUCache struct {
 
 	// Cache key tracking for efficient invalidation
 	keyIndex   map[string][]string // Primary key -> related cache keys
-	keyIndexMu sync.RWMutex        // Separate mutex for key index
+	keyIndexMu sync.RWMutex        // Separate mutex for key index, locked before mu
+	indexed    int                 // Number of cache keys in keyIndex, guarded by keyIndexMu
 
 	// Statistics (atomic for thread safety)
 	stats CacheStats
@@ -893,22 +894,39 @@ func (c *LRUCache) RegisterCacheKey(primaryKey string, cacheKey string) {
 	c.keyIndexMu.Lock()
 	defer c.keyIndexMu.Unlock()
 
-	// Add to the index
-	keys, exists := c.keyIndex[primaryKey]
-	if !exists {
-		c.keyIndex[primaryKey] = []string{cacheKey}
-	} else {
-		// Check if key already exists to avoid duplicates
-		found := slices.Contains(keys, cacheKey)
-		if !found {
-			c.keyIndex[primaryKey] = append(keys, cacheKey)
-		}
+	if c.indexed >= 2*c.config.MaxSize {
+		c.pruneKeyIndexLocked()
+	}
+
+	// Add to the index, without duplicates
+	if keys := c.keyIndex[primaryKey]; !slices.Contains(keys, cacheKey) {
+		c.keyIndex[primaryKey] = append(keys, cacheKey)
+		c.indexed++
 	}
 
 	c.logger.Debug("cache_key_registered",
 		slog.String("primary_key", primaryKey),
 		slog.String("cache_key", cacheKey),
 		slog.Int("total_keys", len(c.keyIndex[primaryKey])))
+}
+
+// pruneKeyIndexLocked drops the cache keys whose entries are gone, because they
+// were evicted, have expired or were deleted. At most MaxSize keys remain, so it
+// runs at most once per MaxSize new keys. The caller holds keyIndexMu.
+func (c *LRUCache) pruneKeyIndexLocked() {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	c.indexed = 0
+	for primaryKey, keys := range c.keyIndex {
+		keys = slices.DeleteFunc(keys, func(key string) bool { return c.items[key] == nil })
+		if len(keys) == 0 {
+			delete(c.keyIndex, primaryKey)
+			continue
+		}
+		c.keyIndex[primaryKey] = keys
+		c.indexed += len(keys)
+	}
 }
 
 // InvalidateByPrimaryKey invalidates all cache entries related to a primary key
@@ -926,6 +944,7 @@ func (c *LRUCache) InvalidateByPrimaryKey(primaryKey string) int {
 	defer c.keyIndexMu.Unlock()
 	cacheKeys := c.keyIndex[primaryKey]
 	delete(c.keyIndex, primaryKey)
+	c.indexed -= len(cacheKeys)
 
 	if len(cacheKeys) == 0 {
 		c.logger.Debug("no_cache_keys_for_primary",

@@ -1,6 +1,7 @@
 package ldap
 
 import (
+	"fmt"
 	"runtime"
 	"strings"
 	"sync"
@@ -27,6 +28,8 @@ func TestCache_EntryStoredDuringInvalidationStaysIndexed(t *testing.T) {
 	require.NoError(t, cache.SetWithPrimaryKey("user", "old", time.Minute, stalledUserDN))
 
 	cache.mu.Lock() // holds the invalidation back in its delete
+	release := sync.OnceFunc(cache.mu.Unlock)
+	defer release()
 	var both sync.WaitGroup
 	both.Go(func() { cache.InvalidateByPrimaryKey(stalledUserDN) })
 	require.Eventually(t, func() bool {
@@ -35,7 +38,7 @@ func TestCache_EntryStoredDuringInvalidationStaysIndexed(t *testing.T) {
 	}, 5*time.Second, time.Millisecond)
 	both.Go(func() { cache.RegisterCacheKey(stalledUserDN, "user") }) // the second half of a store
 	time.Sleep(20 * time.Millisecond)
-	cache.mu.Unlock()
+	release()
 	both.Wait()
 
 	assert.Equal(t, []string{"user"}, cache.GetRelatedKeys(stalledUserDN))
@@ -64,4 +67,30 @@ func TestCache_InvalidationWaitsForARunningOne(t *testing.T) {
 	<-done
 	_, found := cache.Get("user")
 	assert.False(t, found)
+}
+
+// The index does not keep the records of entries that were evicted or have
+// expired: it stays within twice the size of the cache.
+func TestCache_IndexStaysBounded(t *testing.T) {
+	t.Parallel()
+
+	for name, dn := range map[string]func(i int) string{
+		"many objects":          func(i int) string { return fmt.Sprintf("CN=g%d,DC=example,DC=com", i) },
+		"many keys of one user": func(int) string { return stalledUserDN },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cache := newIndexedCache(t) // 10 entries
+			for i := range 200 {
+				require.NoError(t, cache.SetWithPrimaryKey(fmt.Sprintf("key%d", i), i, time.Minute, dn(i)))
+			}
+			records := 0
+			for _, keys := range cache.keyIndex {
+				records += len(keys)
+			}
+			assert.LessOrEqual(t, records, 21)
+			for i := 190; i < 200; i++ { // the entries that are left can still be found
+				assert.Contains(t, cache.GetRelatedKeys(dn(i)), fmt.Sprintf("key%d", i))
+			}
+		})
+	}
 }
