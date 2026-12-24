@@ -132,8 +132,10 @@ type ConnectionPool struct {
 	available   chan *pooledConnection
 	mu          sync.RWMutex
 	closed      bool
-	// opening counts the connections that are being dialled. With connections
-	// it never exceeds MaxConnections.
+	// opening counts the places reserved for connections that are being
+	// dialled. With connections it never exceeds MaxConnections. A dial whose
+	// caller has given up has no place any more; it can go on in the background
+	// beside a new one until ConnectionTimeout, and its connection is closed.
 	opening int
 	// freed is closed, and replaced, when a place below MaxConnections becomes
 	// free, so that every caller that waits at the maximum tries again.
@@ -712,8 +714,9 @@ func (p *ConnectionPool) Close() error {
 	}
 
 closeDirect:
-	// Close any remaining connections
-	for _, conn := range p.connections {
+	// Close any remaining connections. closeConnectionLocked removes each from
+	// p.connections, so the loop goes over a copy.
+	for _, conn := range slices.Clone(p.connections) {
 		if conn != nil && conn.conn != nil {
 			p.closeConnectionLocked(conn)
 		}
@@ -767,7 +770,7 @@ func (p *ConnectionPool) createConnection(ctx context.Context) (*ldap.Conn, erro
 }
 
 // openReserved opens a connection in the place that next reserved, and gives
-// the place back when that fails. The connection is bound with creds, or with
+// the place back at once when that fails or ctx ends. The connection is bound with creds, or with
 // the credentials of the pool when creds is nil, and is checked out.
 func (p *ConnectionPool) openReserved(ctx context.Context, creds *ConnectionCredentials) (*ldap.Conn, error) {
 	start := time.Now()
