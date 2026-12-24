@@ -552,7 +552,7 @@ func (l *LDAP) releaseConnectionContext(ctx context.Context, conn *ldap.Conn) er
 	}
 
 	if ctx.Err() != nil {
-		closeBounded(conn)
+		_ = closeBounded(conn)
 	}
 
 	// If connection pool exists, return connection to pool

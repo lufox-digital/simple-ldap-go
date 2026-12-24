@@ -707,7 +707,7 @@ func (l *LDAP) ChangePasswordForSAMAccountNameContext(ctx context.Context, sAMAc
 
 			return fmt.Errorf("failed to authenticate user %s for password change: %w", sAMAccountName, ldapErr)
 		}
-		defer closeBounded(userConn)
+		defer func() { _ = closeBounded(userConn) }()
 		writeConn = userConn
 	}
 

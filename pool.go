@@ -970,7 +970,9 @@ func (p *ConnectionPool) closeConnectionLocked(conn *pooledConnection) {
 	delete(p.connMap, conn.conn)
 	p.connMapMu.Unlock()
 
-	if err := conn.conn.Close(); err != nil {
+	// Every caller of the pool waits for p.mu, so the close must not wait for a
+	// server that does not read.
+	if err := closeBounded(conn.conn); err != nil {
 		p.logger.Debug("connection_close_error",
 			slog.String("error", err.Error()))
 	}
@@ -1206,7 +1208,7 @@ func (p *ConnectionPool) recoverFromLeak(conn *pooledConnection) error {
 
 	// Force close the leaked connection
 	if conn.conn != nil {
-		if err := conn.conn.Close(); err != nil {
+		if err := closeBounded(conn.conn); err != nil {
 			p.logger.Debug("leaked_connection_close_error",
 				slog.String("connection_id", fmt.Sprintf("%p", conn.conn)),
 				slog.String("error", err.Error()))
