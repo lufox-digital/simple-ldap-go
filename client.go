@@ -298,12 +298,7 @@ func New(config Config, username, password string, opts ...Option) (*LDAP, error
 				slog.String("server", config.Server),
 				slog.String("error", err.Error()),
 				slog.Duration("duration", time.Since(start)))
-			// The caller gets no client, so the background goroutines of the
-			// cache, the pool and the performance monitor end here.
-			if closeErr := client.Close(); closeErr != nil {
-				logger.Debug("ldap_client_close_error",
-					slog.String("error", closeErr.Error()))
-			}
+			client.closeAfterFailedNew()
 			return nil, fmt.Errorf("failed to initialize LDAP client: %w", err)
 		}
 	}
@@ -313,6 +308,15 @@ func New(config Config, username, password string, opts ...Option) (*LDAP, error
 		slog.Duration("duration", time.Since(start)))
 
 	return client, nil
+}
+
+// closeAfterFailedNew ends the background goroutines of the cache, the pool and
+// the performance monitor of a client that New does not return.
+func (l *LDAP) closeAfterFailedNew() {
+	if err := l.Close(); err != nil {
+		l.logger.Debug("ldap_client_close_error",
+			slog.String("error", err.Error()))
+	}
 }
 
 // cacheConfigFor resolves the cache configuration the client builds its cache
