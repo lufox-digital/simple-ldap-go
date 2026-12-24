@@ -161,14 +161,40 @@ func TestRateLimiter_RecordAborted(t *testing.T) {
 
 	limiter := NewRateLimiter(&RateLimiterConfig{MaxAttempts: 2, Window: time.Hour, LockoutDuration: time.Hour, CleanupInterval: time.Hour, MaxEntries: 10}, nil)
 	defer limiter.Close()
-	limiter.RecordAborted("jdoe") // nothing was counted
+	limiter.RecordAborted("jdoe", time.Now()) // nothing was counted
 	require.True(t, limiter.CheckLimit("jdoe"))
 	for range 5 {
 		require.True(t, limiter.CheckLimit("jdoe"))
-		limiter.RecordAborted("jdoe")
+		limiter.RecordAborted("jdoe", time.Now())
 	}
 	require.True(t, limiter.CheckLimit("jdoe"), "the second attempt that counts")
 	require.False(t, limiter.CheckLimit("jdoe"), "the first attempt was forgotten")
-	limiter.RecordAborted("jdoe")
+	limiter.RecordAborted("jdoe", time.Now())
 	assert.False(t, limiter.CheckLimit("jdoe"), "an aborted attempt ends the lockout")
+}
+
+// An attempt is taken back only from the count that it is part of, not from one
+// that began after it.
+func TestRateLimiter_RecordAbortedKeepsALaterCount(t *testing.T) {
+	t.Parallel()
+
+	for name, startAnew := range map[string]func(*RateLimiter){
+		"window expired": func(rl *RateLimiter) { rl.entries["jdoe"].FirstAttempt = time.Now().Add(-2 * time.Hour) },
+		"success":        func(rl *RateLimiter) { rl.RecordSuccess("jdoe") },
+		"reset":          func(rl *RateLimiter) { rl.Reset() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			limiter := NewRateLimiter(&RateLimiterConfig{MaxAttempts: 2, Window: time.Hour, LockoutDuration: time.Hour, CleanupInterval: time.Hour, MaxEntries: 10}, nil)
+			defer limiter.Close()
+			require.True(t, limiter.CheckLimit("jdoe"))
+			admitted := time.Now()
+			time.Sleep(time.Millisecond)
+			startAnew(limiter)
+			require.True(t, limiter.CheckLimit("jdoe"))
+			require.True(t, limiter.CheckLimit("jdoe"))
+			limiter.RecordAborted("jdoe", admitted)
+			assert.False(t, limiter.CheckLimit("jdoe"), "a third attempt was allowed")
+		})
+	}
 }

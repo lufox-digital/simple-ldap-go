@@ -355,6 +355,7 @@ func limitedLogin(ctx context.Context, logger *slog.Logger, limiter *ldap.RateLi
     if !limiter.CheckLimit(key) {
         return errors.New("too many attempts")
     }
+    admitted := time.Now()
 
     _, err := client.CheckPasswordForSAMAccountNameContext(ctx, username, password)
     answer := loginAnswer(logger, err)
@@ -367,7 +368,7 @@ func limitedLogin(ctx context.Context, logger *slog.Logger, limiter *ldap.RateLi
         // The directory did not answer, also not until the deadline of the
         // request, so the attempt does not count. One that the client cancelled
         // does: the directory may have checked the password.
-        limiter.RecordAborted(key)
+        limiter.RecordAborted(key, admitted)
     }
     return answer
 }

@@ -717,6 +717,8 @@ type RateLimiterEntry struct {
 	FirstAttempt time.Time
 	LastAttempt  time.Time
 	LockedUntil  time.Time
+
+	countedSince time.Time // when Attempts last began anew
 }
 
 // RateLimiterMetrics provides statistics about rate limiting
@@ -794,6 +796,7 @@ func (rl *RateLimiter) CheckLimit(identifier string) bool {
 			Attempts:     1,
 			FirstAttempt: now,
 			LastAttempt:  now,
+			countedSince: now,
 		}
 		rl.metrics.TotalAttempts++
 		return true
@@ -814,6 +817,7 @@ func (rl *RateLimiter) CheckLimit(identifier string) bool {
 		entry.FirstAttempt = now
 		entry.LastAttempt = now
 		entry.LockedUntil = time.Time{}
+		entry.countedSince = now
 		rl.metrics.TotalAttempts++
 		return true
 	}
@@ -851,6 +855,7 @@ func (rl *RateLimiter) RecordSuccess(identifier string) {
 	if entry, exists := rl.entries[identifier]; exists {
 		entry.Attempts = 0
 		entry.LockedUntil = time.Time{}
+		entry.countedSince = time.Now()
 	}
 }
 
@@ -866,16 +871,20 @@ func (rl *RateLimiter) RecordFailure(identifier string) {
 // without an answer about the password, for example because the directory was
 // not available. It does not end a lockout.
 //
+// admitted is the time right after CheckLimit returned true. The attempt is not
+// taken back when the count has begun anew since then, because the window
+// expired or a login succeeded: it is not part of the present count.
+//
 // Call it when the attempt failed on the side of the directory, which includes a
 // deadline of the request that passed without an answer. Do not call it when the
 // request was cancelled (context.Canceled): the client controls that, the
 // directory may have checked the password by then, and a client that cancels its
 // requests would never reach the limit.
-func (rl *RateLimiter) RecordAborted(identifier string) {
+func (rl *RateLimiter) RecordAborted(identifier string, admitted time.Time) {
 	rl.mutex.Lock()
 	defer rl.mutex.Unlock()
 
-	if entry, exists := rl.entries[identifier]; exists && entry.Attempts > 0 {
+	if entry, exists := rl.entries[identifier]; exists && entry.Attempts > 0 && !entry.countedSince.After(admitted) {
 		entry.Attempts--
 	}
 }
