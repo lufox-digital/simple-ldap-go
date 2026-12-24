@@ -488,7 +488,7 @@ func (p *ConnectionPool) checkIn(ctx context.Context, conn *ldap.Conn) (idle boo
 	p.mu.RLock()
 	if p.closed {
 		p.mu.RUnlock()
-		if err := conn.Close(); err != nil {
+		if err := closeBounded(conn); err != nil {
 			p.logger.Debug("connection_close_error",
 				slog.String("operation", "Put"),
 				slog.String("error", err.Error()))
@@ -507,7 +507,7 @@ func (p *ConnectionPool) checkIn(ctx context.Context, conn *ldap.Conn) (idle boo
 
 	if !exists {
 		// Connection not from pool, close directly
-		if err := conn.Close(); err != nil {
+		if err := closeBounded(conn); err != nil {
 			p.logger.Debug("connection_close_error",
 				slog.String("operation", "Put"),
 				slog.String("error", err.Error()))
@@ -842,7 +842,7 @@ func (p *ConnectionPool) dialAndBind(ctx context.Context, creds *ConnectionCrede
 	}
 
 	if err = bindContext(connCtx, conn, bindDN, bindPassword); err != nil {
-		if closeErr := conn.Close(); closeErr != nil {
+		if closeErr := closeBounded(conn); closeErr != nil {
 			p.logger.Debug("connection_close_error",
 				slog.String("operation", "dialAndBind"),
 				slog.String("error", closeErr.Error()))
@@ -938,7 +938,7 @@ func (p *ConnectionPool) track(conn *pooledConnection) bool {
 	}
 	p.mu.Unlock()
 
-	if err := conn.conn.Close(); err != nil {
+	if err := closeBounded(conn.conn); err != nil {
 		p.logger.Debug("connection_close_error",
 			slog.String("operation", "track"),
 			slog.String("error", err.Error()))

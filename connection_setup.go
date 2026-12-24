@@ -22,7 +22,15 @@ const closeWait = 100 * time.Millisecond
 
 // closeBounded closes conn. Conn.Close waits for go-ldap's writer before it
 // closes the socket, and the writer may be blocked on a peer that does not
-// read. The request timeout bounds that wait.
+// read. The request timeout bounds that wait. Conn.Close holds a mutex
+// meanwhile, so one close without a limit makes every other close wait too;
+// this package therefore closes connections only here.
+//
+// The limit does not hold when go-ldap's queue is full as well (v3.4.15). That
+// takes more than ten requests on one connection that had begun when the writer
+// blocked; a later request does not reach the queue. An operation of this
+// package has one request at a time on its connection, so only an application
+// that sends from many goroutines on one lent connection gets there.
 func closeBounded(conn *ldap.Conn) error {
 	conn.SetTimeout(closeWait)
 	return conn.Close()
@@ -60,7 +68,7 @@ func dialContext(ctx context.Context, config *Config) (*ldap.Conn, error) {
 		case done <- outcome{conn, err}:
 		case <-ctx.Done():
 			if conn != nil {
-				_ = conn.Close()
+				_ = closeBounded(conn)
 			}
 		}
 	}()
