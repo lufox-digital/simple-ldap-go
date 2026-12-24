@@ -128,12 +128,14 @@ func TestPoolGet_ServesWaitersInOrder(t *testing.T) {
 	assert.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, order)
 }
 
-// While connections come back all the time, no caller waits until GetTimeout.
+// While connections come back all the time, no caller waits until GetTimeout. A
+// caller waits about 250 ms for its turn; the limit leaves room for a busy
+// machine, and the rounds take longer than it, so that a starving caller shows.
 func TestPoolGet_NoCallerStarvesUnderLoad(t *testing.T) {
 	t.Parallel()
 
-	const maximum, callers, rounds = 4, 100, 10
-	pool := growingPool(t, answeringServer(t), 0, maximum, 1500*time.Millisecond)
+	const maximum, callers, rounds = 4, 100, 30
+	pool := growingPool(t, answeringServer(t), 0, maximum, 3*time.Second)
 	var exhausted atomic.Int32
 	var wg sync.WaitGroup
 	for range callers {
