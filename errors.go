@@ -238,6 +238,12 @@ func GetLDAPResultCode(err error) int {
 // that a user signs in with, through New with WithUserCredentials or through
 // LDAP.WithCredentials, binds as that user: its refused bind is an
 // authentication error.
+//
+// A bind of a user counts when the directory answers invalidCredentials (49),
+// inappropriateAuthentication (48, an account without a password),
+// unwillingToPerform (53, used for locked or inactive accounts) or
+// constraintViolation (19). The codes 48 and 53 do not count for other
+// operations, and an answer such as busy or unavailable never does.
 func IsAuthenticationError(err error) bool {
 	if errors.Is(err, ErrClientBindRejected) {
 		return false
@@ -246,7 +252,31 @@ func IsAuthenticationError(err error) bool {
 		errors.Is(err, ErrAccountLocked) ||
 		errors.Is(err, ErrAccountDisabled) ||
 		errors.Is(err, ErrPasswordExpired) ||
+		isAccountRefusal(err) ||
 		isLDAPCodeMatch(err, uint16(ldap.LDAPResultInvalidCredentials), uint16(ldap.LDAPResultConstraintViolation))
+}
+
+// accountRefusalError marks the error of a user's bind that the directory
+// refuses because of the account, with a code that means something else for
+// other operations.
+type accountRefusalError struct{ error }
+
+func (e accountRefusalError) Unwrap() error { return e.error }
+
+func isAccountRefusal(err error) bool {
+	_, ok := errors.AsType[accountRefusalError](err)
+	return ok
+}
+
+// userBindError makes err, from a bind with the credentials of a user, an
+// authentication error when the directory refuses the account (see
+// IsAuthenticationError).
+func userBindError(err error) error {
+	if refusal, ok := errors.AsType[*ldap.Error](err); ok &&
+		(refusal.ResultCode == ldap.LDAPResultInappropriateAuthentication || refusal.ResultCode == ldap.LDAPResultUnwillingToPerform) {
+		return accountRefusalError{err}
+	}
+	return err
 }
 
 // IsConnectionError checks if an error is related to connection issues.

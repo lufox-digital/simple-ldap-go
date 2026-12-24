@@ -496,6 +496,11 @@ func (l *LDAP) GetPerformanceStats() PerformanceStats {
 // while maintaining the same configuration and connection settings, including
 // the operation timeout.
 //
+// It always checks the credentials with a bind, also when this client was
+// created with Config.SkipConnectionCheck: it returns a client only when the
+// directory accepts them. A refusal is an authentication error (see
+// IsAuthenticationError).
+//
 // Parameters:
 //   - dn: The distinguished name (DN) for the new credentials
 //   - password: The password for the new credentials
@@ -807,10 +812,14 @@ func (l *LDAP) createDirectConnection(ctx context.Context) (*ldap.Conn, error) {
 
 // clientBindError makes err, from opening a connection with the client's own
 // credentials, match ErrClientBindRejected when the directory has answered the
-// bind with a refusal. The codes from ErrorNetwork on are go-ldap's own.
+// bind with a refusal. The codes from ErrorNetwork on are go-ldap's own. With
+// the credentials of a user, it is userBindError.
 func (l *LDAP) clientBindError(err error) error {
+	if l.userCredentials {
+		return userBindError(err)
+	}
 	refusal, ok := errors.AsType[*ldap.Error](err)
-	if l.userCredentials || !ok || refusal.ResultCode >= ldap.ErrorNetwork {
+	if !ok || refusal.ResultCode >= ldap.ErrorNetwork {
 		return err
 	}
 	return fmt.Errorf("%w: %w", ErrClientBindRejected, err)

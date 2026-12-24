@@ -42,6 +42,48 @@ func passwordChecks() map[string]func(l *LDAP, uid, dn, password string) error {
 	}
 }
 
+// A bind that the directory refuses because of the account is an authentication
+// error in every password check, and one that it cannot answer is not. The code
+// of the directory stays in the chain.
+func TestIsAuthenticationError_RefusedAccount(t *testing.T) {
+	t.Parallel()
+
+	checks := passwordChecks()
+	checks["New with WithUserCredentials"] = func(l *LDAP, _, dn, password string) error {
+		_, err := New(*l.config, dn, password, WithUserCredentials())
+		return err
+	}
+	for code, want := range map[uint16]bool{
+		ldap.LDAPResultInappropriateAuthentication: true, ldap.LDAPResultInvalidCredentials: true,
+		ldap.LDAPResultUnwillingToPerform: true, ldap.LDAPResultConstraintViolation: true,
+		ldap.LDAPResultBusy: false, ldap.LDAPResultUnavailable: false, ldap.LDAPResultOther: false,
+	} {
+		server := newFakeLDAPServer(t, answerUserAndGroup)
+		server.onBind(func(_, password string) int64 {
+			if password == wrongPassword {
+				return int64(code)
+			}
+			return ldap.LDAPResultSuccess
+		})
+		for poolName, pool := range map[string]*PoolConfig{"direct": nil, "pooled": {MaxConnections: 2, MinConnections: 1}} {
+			client, err := New(Config{Server: server.url(), BaseDN: "DC=example,DC=com", Pool: pool}, setupUser, setupPassword)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = client.Close() })
+			for name, check := range checks {
+				t.Run(fmt.Sprintf("%d/%s/%s", code, poolName, name), func(t *testing.T) {
+					err := check(client, "jdoe", stalledUserDN, wrongPassword)
+					require.Error(t, err)
+					assert.Equal(t, want, IsAuthenticationError(err), "got %v", err)
+					assert.True(t, ldap.IsErrorWithCode(err, code), "got %v", err)
+				})
+			}
+		}
+	}
+
+	refused := &ldap.Error{ResultCode: ldap.LDAPResultUnwillingToPerform, Err: errors.New("no bind")}
+	assert.False(t, IsAuthenticationError(refused), "a refused write is no authentication error")
+}
+
 func TestIsAuthenticationError_WrongPassword(t *testing.T) {
 	t.Parallel()
 

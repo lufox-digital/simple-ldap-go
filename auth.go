@@ -304,7 +304,7 @@ func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 	if userLookupErr == nil {
 		userDN = user.DN()
 	}
-	err = l.bind(ctx, c, userDN, credPassword)
+	err = userBindError(l.bind(ctx, c, userDN, credPassword))
 
 	// The verification bind above re-authenticated this connection as the end
 	// user (or the dummy identity); restore the service-account bind before it
@@ -462,7 +462,7 @@ func (l *LDAP) CheckPasswordForDNContext(ctx context.Context, dn, password strin
 		return nil, fmt.Errorf("failed to find user by DN %s: %w", dn, userLookupErr)
 	}
 
-	err = l.bind(ctx, c, user.DN(), credPassword)
+	err = userBindError(l.bind(ctx, c, user.DN(), credPassword))
 
 	// Restore the service-account bind before release; the verification result
 	// is kept in err (#213).
@@ -702,7 +702,7 @@ func (l *LDAP) ChangePasswordForSAMAccountNameContext(ctx context.Context, sAMAc
 				slog.String("error", bindErr.Error()),
 				slog.Duration("duration", time.Since(start)))
 
-			ldapErr := NewLDAPError("ChangePasswordForSAMAccountName", l.config.Server, bindErr).
+			ldapErr := NewLDAPError("ChangePasswordForSAMAccountName", l.config.Server, userBindError(bindErr)).
 				WithDN(userDN).WithContext("samAccountName", sAMAccountName)
 
 			return fmt.Errorf("failed to authenticate user %s for password change: %w", sAMAccountName, ldapErr)
