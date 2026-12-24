@@ -19,7 +19,7 @@ This document provides comprehensive security guidance for using the simple-ldap
 
 ## Security Overview
 
-The library verifies server certificates, refuses password writes to Active Directory without `ldaps://`, escapes the filter values it builds, and masks the account name in the log records of password checks. The rest of this guide is about what your application sets up with it:
+The library verifies server certificates, refuses password writes to Active Directory without `ldaps://`, escapes the filter values it builds, and masks the account name in the fields of its log records that carry it for a password check. The rest of this guide is about what your application sets up with it:
 
 - **TLS**: `Config.TLSConfig`, `WithTLS`, `CreateSecureTLSConfig` and `ValidateTLSConfig`
 - **Input validation**: `ValidateDN`, `ValidateLDAPFilter` and `Validator`
@@ -103,11 +103,11 @@ The library does not read `SecurityConfig`. `DefaultSecurityConfig` returns a se
 
 ```go
 func newProductionClient(username, password, caPEM string) (*ldap.LDAP, error) {
-    tlsConfig := ldap.CreateSecureTLSConfig(&ldap.TLSConfig{
-        MinVersion: tls.VersionTLS12,
-        // The CA of your directory, in PEM form; leave it out for a public one
-        RootCAs: []string{caPEM},
-    })
+    settings := &ldap.TLSConfig{MinVersion: tls.VersionTLS12}
+    if caPEM != "" { // the CA of your directory, in PEM form; empty for a public one
+        settings.RootCAs = []string{caPEM}
+    }
+    tlsConfig := ldap.CreateSecureTLSConfig(settings)
     if err := ldap.ValidateTLSConfig(tlsConfig); err != nil {
         return nil, err
     }
@@ -296,7 +296,7 @@ func sameSecret(provided, stored []byte) bool {
 }
 ```
 
-A password check for an unknown account does a bind as well, so that its duration does not tell whether the account exists.
+A password check for an unknown account does a bind as well. That makes the difference in duration between an existing and an unknown account smaller, but it is no guarantee: with a cache, for example, an existing account can be found without a search, while an unknown one is searched for every time. Limit the attempts as shown in [Rate Limiting and DoS Prevention](#rate-limiting-and-dos-prevention).
 
 ## Attack Prevention
 
@@ -402,7 +402,7 @@ func addressAllowed(clientIP string) (bool, error) {
 
 ### Security Event Logging
 
-The client writes structured records to `Config.Logger`, for example `authentication_successful`, `authentication_failed` and `password_change_failed`. The records of password checks mask the account name; other records can hold a DN. Pass a logger that writes to the place your monitoring reads:
+The client writes structured records to `Config.Logger`, for example `authentication_successful`, `authentication_failed` and `password_change_failed`. Password checks mask the account name in the fields `username_masked` and `dn_masked`. The `error` field is not masked and can hold the account name or a DN, and so can other records, so restrict access to the log. Pass a logger that writes to the place your monitoring reads:
 
 ```go
 func newAuditedClient(config ldap.Config, username, password string, auditLog io.Writer) (*ldap.LDAP, error) {
