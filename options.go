@@ -29,8 +29,37 @@ func WithLogger(logger *slog.Logger) Option {
 	}
 }
 
+// WithUserCredentials tells New that its username and password are those of a
+// user who signs in, not of a service account. When the directory refuses their
+// bind, IsAuthenticationError is then true for the error of New, and
+// ErrClientBindRejected does not match it. The same holds for every connection
+// that the client opens later, pooled or not. LDAP.WithCredentials sets it for
+// the client it returns.
+//
+// The option does not check anything by itself. With Config.SkipConnectionCheck
+// New returns a client for every password, so leave that field unset when the
+// result of New decides whether the user may sign in.
+//
+// Do not set it for a client that checks the passwords of other users: a
+// refusal of its own bind would look like a wrong password of the user.
+//
+// Example:
+//
+//	client, err := New(config, userDN, password, WithUserCredentials())
+//	if IsAuthenticationError(err) {
+//	    // wrong password, or an account that may not log in
+//	}
+func WithUserCredentials() Option {
+	return func(l *LDAP) {
+		l.userCredentials = true
+	}
+}
+
 // WithTLS configures TLS settings for secure LDAP connections.
-// This option allows fine-grained control over TLS configuration.
+// This option allows fine-grained control over TLS configuration. It comes
+// before Config.TLSConfig; nil leaves that in place. As with that field, do not
+// change the configuration after New, which logs a warning when it sets
+// InsecureSkipVerify.
 //
 // Example:
 //
@@ -43,6 +72,7 @@ func WithTLS(tlsConfig *tls.Config) Option {
 	return func(l *LDAP) {
 		// Add TLS configuration to dial options
 		if tlsConfig != nil {
+			l.config.optionTLS = tlsConfig
 			l.config.DialOptions = append(l.config.DialOptions, ldap.DialWithTLSConfig(tlsConfig))
 		}
 	}
@@ -167,7 +197,8 @@ func WithDialOptions(dialOpts ...ldap.DialOpt) Option {
 // operationTimeout; pass a context with a deadline to their Context variants.
 //
 // A value of zero sets no timeout. Without a connectionTimeout the dial ends
-// after 60 seconds, and without an operationTimeout a bind does.
+// after Config.DialTimeout, or 60 seconds, and without an operationTimeout a
+// bind ends after 60 seconds.
 //
 // Example:
 //

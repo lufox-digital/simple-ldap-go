@@ -155,7 +155,8 @@ type LRUCache struct {
 
 	// Cache key tracking for efficient invalidation
 	keyIndex   map[string][]string // Primary key -> related cache keys
-	keyIndexMu sync.RWMutex        // Separate mutex for key index
+	keyIndexMu sync.RWMutex        // Separate mutex for key index, locked before mu
+	indexed    int                 // Number of cache keys in keyIndex, guarded by keyIndexMu
 
 	// Statistics (atomic for thread safety)
 	stats CacheStats
@@ -880,9 +881,12 @@ func GenerateCacheKey(operation string, components ...string) string {
 	return fmt.Sprintf("%s:%s", prefix, hash[:16])
 }
 
-// RegisterCacheKey registers a cache key with its primary identifier
+// RegisterCacheKey registers a cache key with its primary identifier. The
+// primary keys are DNs, so they are compared as DNs: without regard to case and
+// insignificant spaces.
 // This allows efficient invalidation without needing to fetch the cached object
 func (c *LRUCache) RegisterCacheKey(primaryKey string, cacheKey string) {
+	primaryKey = normalizeDNKey(primaryKey)
 	if !c.config.Enabled || primaryKey == "" || cacheKey == "" {
 		return
 	}
@@ -890,16 +894,14 @@ func (c *LRUCache) RegisterCacheKey(primaryKey string, cacheKey string) {
 	c.keyIndexMu.Lock()
 	defer c.keyIndexMu.Unlock()
 
-	// Add to the index
-	keys, exists := c.keyIndex[primaryKey]
-	if !exists {
-		c.keyIndex[primaryKey] = []string{cacheKey}
-	} else {
-		// Check if key already exists to avoid duplicates
-		found := slices.Contains(keys, cacheKey)
-		if !found {
-			c.keyIndex[primaryKey] = append(keys, cacheKey)
-		}
+	if c.indexed >= 2*c.config.MaxSize {
+		c.pruneKeyIndexLocked()
+	}
+
+	// Add to the index, without duplicates
+	if keys := c.keyIndex[primaryKey]; !slices.Contains(keys, cacheKey) {
+		c.keyIndex[primaryKey] = append(keys, cacheKey)
+		c.indexed++
 	}
 
 	c.logger.Debug("cache_key_registered",
@@ -908,40 +910,55 @@ func (c *LRUCache) RegisterCacheKey(primaryKey string, cacheKey string) {
 		slog.Int("total_keys", len(c.keyIndex[primaryKey])))
 }
 
+// pruneKeyIndexLocked drops the cache keys whose entries are gone, because they
+// were evicted, have expired or were deleted. At most MaxSize keys remain, so it
+// runs at most once per MaxSize new keys. The caller holds keyIndexMu.
+func (c *LRUCache) pruneKeyIndexLocked() {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	c.indexed = 0
+	for primaryKey, keys := range c.keyIndex {
+		keys = slices.DeleteFunc(keys, func(key string) bool { return c.items[key] == nil })
+		if len(keys) == 0 {
+			delete(c.keyIndex, primaryKey)
+			continue
+		}
+		c.keyIndex[primaryKey] = keys
+		c.indexed += len(keys)
+	}
+}
+
 // InvalidateByPrimaryKey invalidates all cache entries related to a primary key
 // This is efficient as it doesn't require fetching the cached object
 func (c *LRUCache) InvalidateByPrimaryKey(primaryKey string) int {
+	primaryKey = normalizeDNKey(primaryKey)
 	if !c.config.Enabled || primaryKey == "" {
 		return 0
 	}
 
-	// Get all related cache keys
-	c.keyIndexMu.RLock()
-	cacheKeys, exists := c.keyIndex[primaryKey]
-	c.keyIndexMu.RUnlock()
+	// The index stays locked until the entries are deleted. A second
+	// invalidation then returns only when they are gone, and an entry stored
+	// meanwhile registers its key afterwards and stays findable.
+	c.keyIndexMu.Lock()
+	defer c.keyIndexMu.Unlock()
+	cacheKeys := c.keyIndex[primaryKey]
+	delete(c.keyIndex, primaryKey)
+	c.indexed -= len(cacheKeys)
 
-	if !exists || len(cacheKeys) == 0 {
+	if len(cacheKeys) == 0 {
 		c.logger.Debug("no_cache_keys_for_primary",
 			slog.String("primary_key", primaryKey))
 		return 0
 	}
 
-	// Copy the keys to avoid holding the lock while deleting
-	keysToDelete := make([]string, len(cacheKeys))
-	copy(keysToDelete, cacheKeys)
-
 	// Delete all related cache entries
 	deleted := 0
-	for _, cacheKey := range keysToDelete {
+	for _, cacheKey := range cacheKeys {
 		if c.Delete(cacheKey) {
 			deleted++
 		}
 	}
-
-	// Clean up the index
-	c.keyIndexMu.Lock()
-	delete(c.keyIndex, primaryKey)
-	c.keyIndexMu.Unlock()
 
 	c.logger.Debug("cache_invalidated_by_primary",
 		slog.String("primary_key", primaryKey),
@@ -965,6 +982,7 @@ func (c *LRUCache) SetWithPrimaryKey(cacheKey string, value any, ttl time.Durati
 
 // GetRelatedKeys returns all cache keys associated with a primary key
 func (c *LRUCache) GetRelatedKeys(primaryKey string) []string {
+	primaryKey = normalizeDNKey(primaryKey)
 	if !c.config.Enabled || primaryKey == "" {
 		return nil
 	}

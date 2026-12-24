@@ -36,7 +36,8 @@ type fakeEntry struct {
 
 // fakeSearch is one search request as the fake server received it.
 type fakeSearch struct {
-	conn       int // which accepted connection carried the search
+	boundAs    string // the DN of the last bind that was accepted on the connection
+	conn       int    // which accepted connection carried the search
 	base       string
 	scope      int64
 	attributes []string
@@ -79,6 +80,7 @@ type fakeLDAPServer struct {
 	searches []fakeSearch
 	modify   func(fakeModify) int64
 	modifies []fakeModify
+	bind     func(dn, password string) int64
 	wg       sync.WaitGroup
 }
 
@@ -88,6 +90,14 @@ func (s *fakeLDAPServer) onModify(handle func(fakeModify) int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.modify = handle
+}
+
+// onBind makes the server answer each bind with the result code handle returns
+// for it, instead of accepting every one.
+func (s *fakeLDAPServer) onBind(handle func(dn, password string) int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.bind = handle
 }
 
 // recordedModifies returns the modify requests received so far.
@@ -151,6 +161,7 @@ func (s *fakeLDAPServer) serveConn(conn net.Conn, id int) {
 		_ = conn.Close()
 	}()
 
+	boundAs := ""
 	for {
 		packet, err := ber.ReadPacket(conn)
 		if err != nil {
@@ -164,26 +175,22 @@ func (s *fakeLDAPServer) serveConn(conn net.Conn, id int) {
 
 		switch op.Tag {
 		case ldap.ApplicationBindRequest:
-			s.write(conn, messageID, ldap.ApplicationBindResponse, nil, 0)
+			dn, code := s.answerBind(op)
+			boundAs = "" // a refused bind leaves the connection anonymous
+			if code == ldap.LDAPResultSuccess {
+				boundAs = dn
+			}
+			s.write(conn, messageID, ldap.ApplicationBindResponse, nil, code)
 		case ldap.ApplicationUnbindRequest:
 			return
 		case ldap.ApplicationSearchRequest:
-			req := fakeSearch{conn: id}
-			req.base, _ = op.Children[0].Value.(string)
-			req.scope, _ = op.Children[1].Value.(int64)
-			req.filter, _ = ldap.DecompileFilter(op.Children[6])
-			for _, a := range op.Children[7].Children {
-				name, _ := a.Value.(string)
-				req.attributes = append(req.attributes, name)
-			}
-			req.paging = pagingControlOf(packet)
-			req.controls = controlTypesOf(packet)
+			req := parseFakeSearch(packet)
+			req.conn, req.boundAs = id, boundAs
 			s.mu.Lock()
 			s.searches = append(s.searches, req)
 			s.mu.Unlock()
 
-			result := s.handle(req)
-			s.writeResult(conn, messageID, result)
+			s.writeResult(conn, messageID, s.handle(req))
 		case ldap.ApplicationModifyRequest:
 			s.mu.Lock()
 			handle := s.modify
@@ -200,6 +207,32 @@ func (s *fakeLDAPServer) serveConn(conn net.Conn, id int) {
 			// Abandon and anything else: no response.
 		}
 	}
+}
+
+// answerBind returns the DN of a BindRequest and the result code for it.
+func (s *fakeLDAPServer) answerBind(op *ber.Packet) (dn string, code int64) {
+	s.mu.Lock()
+	handle := s.bind
+	s.mu.Unlock()
+	dn, _ = op.Children[1].Value.(string)
+	if handle == nil {
+		return dn, ldap.LDAPResultSuccess
+	}
+	return dn, handle(dn, op.Children[2].Data.String())
+}
+
+// parseFakeSearch reads a SearchRequest and its controls.
+func parseFakeSearch(packet *ber.Packet) fakeSearch {
+	op := packet.Children[1]
+	req := fakeSearch{paging: pagingControlOf(packet), controls: controlTypesOf(packet)}
+	req.base, _ = op.Children[0].Value.(string)
+	req.scope, _ = op.Children[1].Value.(int64)
+	req.filter, _ = ldap.DecompileFilter(op.Children[6])
+	for _, a := range op.Children[7].Children {
+		name, _ := a.Value.(string)
+		req.attributes = append(req.attributes, name)
+	}
+	return req
 }
 
 // parseFakeModify reads the DN and the changes of a ModifyRequest.

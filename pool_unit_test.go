@@ -34,6 +34,7 @@ func newTestPool(config *PoolConfig) *ConnectionPool {
 		healthCheckStop: make(chan struct{}),
 		cleanupStop:     make(chan struct{}),
 		connMap:         make(map[*ldap.Conn]*pooledConnection),
+		freed:           make(chan struct{}),
 	}
 }
 
@@ -683,13 +684,9 @@ func TestNewConnectionPoolConfigValidation(t *testing.T) {
 		}
 
 		pool, err := NewConnectionPool(config, Config{Server: fastFailServer}, "user", "pass", slog.Default())
-		if err != nil {
-			// Config should still be corrected even if pool creation failed
-			assert.Equal(t, 10, config.MaxConnections)
-			return
-		}
+		require.NoError(t, err)
 		defer func() { _ = pool.Close() }()
-		assert.Equal(t, 10, config.MaxConnections)
+		assert.Equal(t, 10, pool.config.MaxConnections)
 	})
 
 	t.Run("MinConnections clamped to MaxConnections", func(t *testing.T) {
@@ -702,7 +699,7 @@ func TestNewConnectionPoolConfigValidation(t *testing.T) {
 		_, err := NewConnectionPool(config, Config{Server: fastFailServer}, "user", "pass", slog.Default())
 		// warmPool will fail because MinConnections gets clamped to 5, and connection fails
 		assert.Error(t, err)
-		assert.Equal(t, 5, config.MinConnections)
+		assert.Equal(t, 5, poolConfigWithDefaults(config).MinConnections)
 	})
 
 	t.Run("negative MinConnections clamped to 0", func(t *testing.T) {
@@ -713,12 +710,9 @@ func TestNewConnectionPoolConfigValidation(t *testing.T) {
 		}
 
 		pool, err := NewConnectionPool(config, Config{Server: fastFailServer}, "user", "pass", slog.Default())
-		if err != nil {
-			assert.Equal(t, 0, config.MinConnections)
-			return
-		}
+		require.NoError(t, err)
 		defer func() { _ = pool.Close() }()
-		assert.Equal(t, 0, config.MinConnections)
+		assert.Equal(t, 0, pool.config.MinConnections)
 	})
 
 	t.Run("zero MaxIdleTime gets default", func(t *testing.T) {
@@ -730,12 +724,9 @@ func TestNewConnectionPoolConfigValidation(t *testing.T) {
 		}
 
 		pool, err := NewConnectionPool(config, Config{Server: fastFailServer}, "user", "pass", slog.Default())
-		if err != nil {
-			assert.Equal(t, 5*time.Minute, config.MaxIdleTime)
-			return
-		}
+		require.NoError(t, err)
 		defer func() { _ = pool.Close() }()
-		assert.Equal(t, 5*time.Minute, config.MaxIdleTime)
+		assert.Equal(t, 5*time.Minute, pool.config.MaxIdleTime)
 	})
 
 	t.Run("zero HealthCheckInterval gets default", func(t *testing.T) {
@@ -747,12 +738,9 @@ func TestNewConnectionPoolConfigValidation(t *testing.T) {
 		}
 
 		pool, err := NewConnectionPool(config, Config{Server: fastFailServer}, "user", "pass", slog.Default())
-		if err != nil {
-			assert.Equal(t, 30*time.Second, config.HealthCheckInterval)
-			return
-		}
+		require.NoError(t, err)
 		defer func() { _ = pool.Close() }()
-		assert.Equal(t, 30*time.Second, config.HealthCheckInterval)
+		assert.Equal(t, 30*time.Second, pool.config.HealthCheckInterval)
 	})
 
 	t.Run("zero ConnectionTimeout gets default", func(t *testing.T) {
@@ -763,12 +751,9 @@ func TestNewConnectionPoolConfigValidation(t *testing.T) {
 		}
 
 		pool, err := NewConnectionPool(config, Config{Server: fastFailServer}, "user", "pass", slog.Default())
-		if err != nil {
-			assert.Equal(t, 30*time.Second, config.ConnectionTimeout)
-			return
-		}
+		require.NoError(t, err)
 		defer func() { _ = pool.Close() }()
-		assert.Equal(t, 30*time.Second, config.ConnectionTimeout)
+		assert.Equal(t, 30*time.Second, pool.config.ConnectionTimeout)
 	})
 
 	t.Run("zero GetTimeout gets default", func(t *testing.T) {
@@ -780,12 +765,9 @@ func TestNewConnectionPoolConfigValidation(t *testing.T) {
 		}
 
 		pool, err := NewConnectionPool(config, Config{Server: fastFailServer}, "user", "pass", slog.Default())
-		if err != nil {
-			assert.Equal(t, 10*time.Second, config.GetTimeout)
-			return
-		}
+		require.NoError(t, err)
 		defer func() { _ = pool.Close() }()
-		assert.Equal(t, 10*time.Second, config.GetTimeout)
+		assert.Equal(t, 10*time.Second, pool.config.GetTimeout)
 	})
 
 	t.Run("nil config uses defaults", func(t *testing.T) {
@@ -1003,8 +985,8 @@ func TestGetContextCancelled(t *testing.T) {
 	})
 }
 
-func TestGetTimesOutAndCreatesConnection(t *testing.T) {
-	t.Run("Get times out waiting for available and tries to create", func(t *testing.T) {
+func TestGetCreatesConnection(t *testing.T) {
+	t.Run("Get tries to create a connection when none is available", func(t *testing.T) {
 		pool := newTestPool(&PoolConfig{
 			MaxConnections:    5,
 			MinConnections:    0,
@@ -1014,7 +996,6 @@ func TestGetTimesOutAndCreatesConnection(t *testing.T) {
 
 		ctx := context.Background()
 		conn, err := pool.Get(ctx)
-		// Will timeout waiting for available, then try createConnection which will fail
 		assert.Nil(t, conn)
 		assert.Error(t, err) // Connection refused on 127.0.0.1:1
 	})

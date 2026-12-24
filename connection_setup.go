@@ -2,10 +2,11 @@ package ldap
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net"
-	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-ldap/ldap/v3"
@@ -13,12 +14,19 @@ import (
 
 // defaultBindTimeout ends a bind whose context has no deadline: neither the
 // caller nor WithTimeout set a limit. It is as long as ldap.DefaultTimeout,
-// which bounds a dial without a dialer of its own.
+// which bounds a dial when neither Config.DialTimeout nor a dialer is set.
 var defaultBindTimeout = 60 * time.Second
 
-// closeWait is how long closing a connection with an unanswered bind waits for
-// go-ldap to finish a write.
+// closeWait is how long closeBounded waits for go-ldap to finish a write.
 const closeWait = 100 * time.Millisecond
+
+// closeBounded closes conn. Conn.Close waits for go-ldap's writer before it
+// closes the socket, and the writer may be blocked on a peer that does not
+// read. The request timeout bounds that wait.
+func closeBounded(conn *ldap.Conn) {
+	conn.SetTimeout(closeWait)
+	_ = conn.Close()
+}
 
 // setDialTimeout makes config dial with a net.Dialer that gives up after
 // timeout. A dial option added later can replace that dialer.
@@ -33,7 +41,9 @@ func (config *Config) setDialTimeout(timeout time.Duration) {
 // ldap.DialURL takes no context, so it runs in its own goroutine. When ctx
 // ends first, that goroutine closes a connection that is still established.
 // It ends with ctx's deadline for a dialer of this package (see dialOptions),
-// otherwise with the timeout of the dialer.
+// otherwise with the timeout of the dialer. A cancelled ctx without a deadline
+// therefore ends the wait of the caller only: the goroutine and its socket stay
+// until the dialer's timeout.
 func dialContext(ctx context.Context, config *Config) (*ldap.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -57,26 +67,78 @@ func dialContext(ctx context.Context, config *Config) (*ldap.Conn, error) {
 
 	select {
 	case out := <-done:
-		return out.conn, out.err
+		// The dialer has the same deadline and can notice it before ctx does.
+		if deadline, ok := ctx.Deadline(); out.err == nil || !ok || time.Now().Before(deadline) {
+			return out.conn, out.err
+		}
+		<-ctx.Done()
 	case <-ctx.Done():
-		return nil, fmt.Errorf("connecting to the server: %w", ctx.Err())
 	}
+	return nil, fmt.Errorf("connecting to the server: %w", ctx.Err())
 }
 
-// dialOptions returns config's dial options, with ctx's deadline on the dialer
+// dialOptions returns config's dial options after the ones for DialTimeout and
+// TLSConfig, which they override, with ctx's deadline on the dialer
 // unless the caller supplied one through WithDialOptions or
 // Config.DialOptions: go-ldap does not let a caller's dialer be read back.
 func dialOptions(ctx context.Context, config *Config) []ldap.DialOpt {
 	deadline, _ := ctx.Deadline() // the zero time is no deadline
 
 	fallback := &net.Dialer{Timeout: ldap.DefaultTimeout, Deadline: deadline}
-	opts := slices.Concat([]ldap.DialOpt{ldap.DialWithDialer(fallback)}, config.DialOptions)
+	if config.DialTimeout > 0 {
+		fallback.Timeout = config.DialTimeout
+	}
+	opts := []ldap.DialOpt{ldap.DialWithDialer(fallback)}
+	if config.TLSConfig != nil {
+		opts = append(opts, ldap.DialWithTLSConfig(config.TLSConfig))
+	}
+	opts = append(opts, config.DialOptions...) // a later option replaces an earlier one
 	if config.dialer != nil && usesDialer(opts, config.dialer) {
 		dialer := *config.dialer
 		dialer.Deadline = deadline
 		opts = append(opts, ldap.DialWithDialer(&dialer))
 	}
 	return opts
+}
+
+// warnUnverifiedCertificate logs when the client does not verify the
+// certificate of its ldaps:// server. It cannot tell for a TLS configuration in
+// a dial option of the caller, which go-ldap does not let be read back. A
+// configuration with a verification function of its own is not reported.
+func (l *LDAP) warnUnverifiedCertificate() {
+	if !strings.HasPrefix(strings.ToLower(l.config.Server), "ldaps://") {
+		return
+	}
+	opts := dialOptions(context.Background(), l.config)
+	for _, candidate := range []struct {
+		source    string
+		tlsConfig *tls.Config
+	}{{"WithTLS", l.config.optionTLS}, {"Config.TLSConfig", l.config.TLSConfig}} {
+		if candidate.tlsConfig == nil || !usesTLSConfig(opts, candidate.tlsConfig) {
+			continue
+		}
+		c := candidate.tlsConfig
+		if c.InsecureSkipVerify && c.VerifyConnection == nil && c.VerifyPeerCertificate == nil {
+			l.logger.Warn("tls_certificate_verification_disabled",
+				slog.String("server", l.config.Server),
+				slog.String("source", candidate.source),
+				slog.String("risk", "InsecureSkipVerify is set: any server that answers at this address is accepted"),
+				slog.String("recommendation", "add the CA of the server to RootCAs and unset InsecureSkipVerify"))
+		}
+		return
+	}
+}
+
+// usesTLSConfig reports whether a dial with opts uses tlsConfig (see
+// usesDialer).
+func usesTLSConfig(opts []ldap.DialOpt, tlsConfig *tls.Config) bool {
+	var got, want ldap.DialContext
+	for _, opt := range opts {
+		opt(&got)
+	}
+	ldap.DialWithDialer(nil)(&got) // compare the TLS configuration only
+	ldap.DialWithTLSConfig(tlsConfig)(&want)
+	return got == want
 }
 
 // usesDialer reports whether a dial with opts uses dialer. The fields of
@@ -105,11 +167,7 @@ func bindContext(ctx context.Context, conn *ldap.Conn, bindDN, bindPassword stri
 	closed := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(closed)
-		// Close waits for go-ldap's writer before it closes the socket, and
-		// the writer may be blocked on a peer that does not read. The request
-		// timeout bounds that wait.
-		conn.SetTimeout(closeWait)
-		_ = conn.Close()
+		closeBounded(conn)
 	})
 	err := conn.Bind(bindDN, bindPassword)
 	if stop() {
@@ -123,7 +181,7 @@ func bindContext(ctx context.Context, conn *ldap.Conn, bindDN, bindPassword stri
 // set.
 func (l *LDAP) withOperationTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	if l.operationTimeout <= 0 {
-		return ctx, func() {}
+		return ctx, func() { /* ctx is the caller's, so there is nothing to release */ }
 	}
 	return context.WithTimeout(ctx, l.operationTimeout)
 }
@@ -143,9 +201,7 @@ func (l *LDAP) bind(ctx context.Context, conn *ldap.Conn, bindDN, bindPassword s
 // A client whose pool cannot be created works with direct connections, so the
 // error is logged only.
 func (l *LDAP) openPool(ctx context.Context, start time.Time) {
-	// The pool fills its defaults into the config it is given, so it gets a
-	// copy. The log below reads that copy, which is what the pool runs with;
-	// config.Pool still holds what the caller wrote.
+	// The limit below goes into a copy: config.Pool belongs to the caller.
 	poolConfig := poolConfigFor(l.config.Pool)
 	if poolConfig.ConnectionTimeout <= 0 {
 		poolConfig.ConnectionTimeout = defaultPoolConnectionTimeout
@@ -170,8 +226,8 @@ func (l *LDAP) openPool(ctx context.Context, start time.Time) {
 	l.connPool = pool
 	l.logger.Info("connection_pool_initialized",
 		slog.String("server", l.config.Server),
-		slog.Int("max_connections", poolConfig.MaxConnections),
-		slog.Int("min_connections", poolConfig.MinConnections))
+		slog.Int("max_connections", pool.config.MaxConnections),
+		slog.Int("min_connections", pool.config.MinConnections))
 }
 
 // checkConnection verifies within ctx that the server accepts the client's
@@ -186,15 +242,9 @@ func (l *LDAP) checkConnection(ctx context.Context) error {
 		return nil
 	}
 
-	// Get would wait for its GetTimeout when no connection is idle, which is
-	// how a pool without a minimum starts.
-	get := l.connPool.Get
-	if l.connPool.Stats().IdleConnections == 0 {
-		get = l.connPool.createConnection
-	}
-	conn, err := get(ctx)
+	conn, err := l.connPool.Get(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to get connection from pool: %w", err)
+		return fmt.Errorf("failed to get connection from pool: %w", l.clientBindError(err))
 	}
 	// The check took a connection out of the pool; without this it stays
 	// checked out for the life of the client, so ActiveConnections never falls

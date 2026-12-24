@@ -130,6 +130,7 @@ func (l *LDAP) UnlockUserIncludingAdministrativeLockContext(ctx context.Context,
 // attribute is read again; no value left is success, another value is the
 // refusal.
 func (l *LDAP) unlockPpolicy(ctx context.Context, operation, dn string, includeAdministrative bool) (err error) {
+	defer func() { err = matchContextErrors(err) }()
 	var outcome unlockOutcome
 	defer func() { l.logUnlockOutcome(operation, dn, outcome, err) }()
 	if l.perfMonitor != nil {
@@ -151,18 +152,7 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, operation, dn string, includeA
 	if err != nil {
 		return connectionError("unlock", "user", err)
 	}
-	defer func() {
-		if ctx.Err() != nil {
-			// A request the server has not answered may still be on the
-			// wire, the Delete with a goroutine waiting for its answer, and
-			// Put's health check would wait up to its own five seconds on
-			// the same server. Closing the connection ends all of it; the
-			// pool has no call to drop a connection, but Put drops one
-			// whose health check fails, and a closed connection fails it.
-			_ = c.Close()
-		}
-		l.logConnectionReleaseError(operation, l.ReleaseConnection(c))
-	}()
+	defer func() { l.logConnectionReleaseError(operation, l.releaseConnectionContext(ctx, c)) }()
 	search := boundedSearch(ctx, c)
 
 	res, err := search(ldap.NewSearchRequest(
@@ -187,7 +177,9 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, operation, dn string, includeA
 
 	req := ldap.NewModifyRequest(dn, nil)
 	req.Delete(ppolicyLockedTime, []string{lockedTime})
-	if err := modifyWithContext(ctx, c, req); err != nil {
+	err = modifyWithContext(ctx, c, req)
+	l.dropCached(operation, dn)
+	if err != nil {
 		switch {
 		case ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchAttribute) && lockRemoved(search, dn):
 			outcome.removedMeanwhile = true
@@ -200,10 +192,6 @@ func (l *LDAP) unlockPpolicy(ctx context.Context, operation, dn string, includeA
 	} else {
 		outcome.removed = true
 		outcome.administrative = lockErr != nil
-	}
-
-	if l.cacheEnabled() {
-		l.cache.InvalidateByPrimaryKey(dn)
 	}
 
 	return nil

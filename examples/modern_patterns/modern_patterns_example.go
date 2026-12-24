@@ -285,17 +285,14 @@ func demonstrateGenerics(logger *slog.Logger) error {
 	/*
 		ctx := context.Background()
 		// This would work with a real connection:
-		users, err := ldap.Search[*ldap.User](ctx, client, "(objectClass=user)", "")
+		// Device is a type of the application that implements ldap.Searchable.
+		// Users, groups and computers have their own methods, such as
+		// client.FindUsersContext.
+		devices, err := ldap.Search[*Device](ctx, client, "(objectClass=device)", "")
 		if err != nil {
-			return fmt.Errorf("user search failed: %w", err)
+			return fmt.Errorf("device search failed: %w", err)
 		}
-		fmt.Printf("Found %d users\n", len(users))
-
-		groups, err := ldap.Search[*ldap.Group](ctx, client, "(objectClass=group)", "")
-		if err != nil {
-			return fmt.Errorf("group search failed: %w", err)
-		}
-		fmt.Printf("Found %d groups\n", len(groups))
+		fmt.Printf("Found %d devices\n", len(devices))
 	*/
 
 	// Example 2: Generic pipeline processing

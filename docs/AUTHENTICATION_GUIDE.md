@@ -71,6 +71,8 @@ defer cancel()
 user, err := client.CheckPasswordForSAMAccountNameContext(ctx, "username", "password")
 if err != nil {
     switch {
+    case errors.Is(err, ldap.ErrInvalidAccountName):
+        // The name is refused; the directory was not asked
     case errors.Is(err, ldap.ErrUserNotFound):
         // User doesn't exist
     case errors.Is(err, context.DeadlineExceeded):
@@ -418,10 +420,14 @@ func (sm *SessionManager) Validate(token string) (*Session, error) {
 
 ```go
 type DelegatedAuth struct {
-    serviceClient *ldap.LDAP // Admin client
+    config        ldap.Config // the directory, as for serviceClient
+    serviceClient *ldap.LDAP  // Admin client
 }
 
 func (d *DelegatedAuth) AuthenticateUser(username, password string) (*ldap.User, error) {
+    if password == "" {
+        return nil, ldap.ErrInvalidCredentials
+    }
     ctx := context.Background()
 
     // Find user with service account
@@ -430,17 +436,19 @@ func (d *DelegatedAuth) AuthenticateUser(username, password string) (*ldap.User,
         return nil, fmt.Errorf("user lookup failed: %w", err)
     }
 
-    // Create temporary client for auth verification
-    tempConfig := ldap.Config{
-        Server: d.serviceClient.config.Server,
-        BaseDN: d.serviceClient.config.BaseDN,
+    // Bind as the user. With WithUserCredentials a refused bind is an
+    // authentication error; without it, it is ldap.ErrClientBindRejected. With
+    // SkipConnectionCheck New would not bind and accept every password.
+    config := d.config
+    config.SkipConnectionCheck = false
+    userClient, err := ldap.New(config, user.DN(), password, ldap.WithUserCredentials())
+    if ldap.IsAuthenticationError(err) {
+        return nil, ldap.ErrInvalidCredentials
     }
-
-    // Attempt to bind with user credentials
-    _, err = ldap.New(tempConfig, user.DN(), password)
     if err != nil {
-        return nil, fmt.Errorf("authentication failed: %w", err)
+        return nil, fmt.Errorf("directory not available: %w", err)
     }
+    defer func() { _ = userClient.Close() }()
 
     return user, nil
 }

@@ -28,6 +28,17 @@ Creates a standard LDAP client with the provided configuration and credentials.
 
 Until v1.18.0 this was decided by the server's name instead: a host containing `example.`, `localhost`, `test.com` or one of a dozen similar substrings had the dial skipped along with the cache, the pool and the metrics, and `FindUsers` returned fabricated data for it.
 
+When the directory refuses the bind with the given credentials, the error matches `ErrClientBindRejected` and `IsAuthenticationError` is false: a service account that is refused says nothing about a user. Pass `WithUserCredentials()` when a user signs in through `New`:
+
+```go
+client, err := ldap.New(config, userDN, password, ldap.WithUserCredentials())
+if ldap.IsAuthenticationError(err) {
+    // wrong password, or an account that may not log in
+}
+```
+
+The option holds for every connection of the client, also for one that its pool opens later. It does not check anything by itself: with `config.SkipConnectionCheck` `New` returns a client for every password, so leave that field unset when the result decides whether the user may sign in.
+
 The LDAP client automatically enables optimizations based on the configuration:
 - Connection pooling when `config.Pool != nil` (`client.go`)
 - Caching when `config.EnableCache` or `config.EnableOptimizations` is true (`client.go`). Both default to false, so a client caches only when asked to.
@@ -93,7 +104,7 @@ Cumulative counters, not deltas — take a baseline and subtract it to measure a
 ```go
 func (l *LDAP) WithCredentials(dn, password string) (*LDAP, error)
 ```
-Creates a new client instance with different credentials.
+Creates a new client instance with different credentials. It checks them with a bind, also when the client was created with `SkipConnectionCheck`, and returns an error when the directory refuses them. They count as those of a user, as with `WithUserCredentials`.
 
 ---
 
@@ -738,8 +749,11 @@ type Config struct {
     GroupsOU          string
     ComputersOU       string
     SearchPageSize    uint32
+    DialTimeout       time.Duration
 }
 ```
+
+`DialTimeout` ends the dial, with the TLS handshake for `ldaps://`; zero means 60 seconds. `WithTimeout`, `WithConnectionOptions` and a `net.Dialer` in `DialOptions` come before it. `ReadTimeout` and `WriteTimeout` have no effect and are deprecated: pass a context with a deadline to the `Context` variant of an operation.
 
 `SearchPageSize` is the page size of the paged searches (RFC 2696) behind `FindUsers`, `FindGroups` and `FindComputers` and their `Context` variants. Zero means 1000, Active Directory's default `MaxPageSize`. These calls follow the server's cookie until the last page and return every entry, so a directory with more than 1000 users no longer fails with `sizeLimitExceeded`. An Active Directory attribute range (`member;range=…`, `memberOf;range=…`) of an entry is completed on the connection that returned the page, before the next page is requested. When the context ends between two pages, or a range follow-up fails, the paged search is abandoned with a page request for zero entries and the cookie.
 
@@ -867,7 +881,7 @@ type PoolConfig struct {
 }
 ```
 
-`ConnectionTimeout` (default 30 seconds) ends the setup of a pooled connection: the dial, the TLS handshake and the bind together. An operation timeout set with `WithTimeout(connectionTimeout, operationTimeout)` or `WithConnectionOptions` ends the setup of every connection, pooled or not, when it is shorter. It also ends each bind that verifies a password, and `New` as a whole, including the minimum connections of the pool and the direct connection `New` tries when the pool cannot be opened. A context with an earlier deadline ends them earlier. The error satisfies `errors.Is(err, context.DeadlineExceeded)`. Without an operation timeout and without a deadline on the context, an unpooled dial and a bind end after 60 seconds each. The operation timeout does not limit searches and writes; pass a context with a deadline to their `Context` variants.
+`ConnectionTimeout` (default 30 seconds) ends the setup of a pooled connection: the dial, the TLS handshake and the bind together. An operation timeout set with `WithTimeout(connectionTimeout, operationTimeout)` or `WithConnectionOptions` ends the setup of every connection, pooled or not, when it is shorter. It also ends each bind that verifies a password, and `New` as a whole, including the minimum connections of the pool and the direct connection `New` tries when the pool cannot be opened. A context with an earlier deadline ends them earlier. The error satisfies `errors.Is(err, context.DeadlineExceeded)`. Without an operation timeout and without a deadline on the context, an unpooled dial ends after `Config.DialTimeout` and a bind after 60 seconds. The operation timeout does not limit searches and writes; pass a context with a deadline to their `Context` variants. A write whose context ends returns the context's error, and the server may still apply it.
 
 #### CacheConfig
 ```go
@@ -893,13 +907,28 @@ type PerformanceConfig struct {
 #### ValidationConfig
 ```go
 type ValidationConfig struct {
-    StrictMode      bool
-    AllowEmptyDN    bool
-    MaxDNLength     int
-    MaxFilterLength int
-    CustomPatterns  map[string]string
+    StrictMode bool // Deprecated: not read
+
+    MaxDNLength        int
+    MaxFilterLength    int
+    MaxAttributeLength int
+    MaxValueLength     int
+
+    AllowedAttributes    []string // empty allows all
+    AllowedObjectClasses []string // Deprecated: not read
+
+    CustomDNPattern        *regexp.Regexp
+    CustomAttributePattern *regexp.Regexp
+
+    BlockSuspiciousPatterns bool
+    ValidateUTF8            bool
+    NormalizeInput          bool
 }
 ```
+
+`StrictMode` and `AllowedObjectClasses` have no effect, and `NewValidator` logs a warning for each that is set. Use the other fields to refuse more input, and check object classes in your application.
+
+No configuration sets a rate limiter for the client. To limit password checks, create one with `NewRateLimiter` and call it from your application, as the example in [SECURITY.md](../SECURITY.md#rate-limiting-and-dos-prevention) does.
 
 ### Interface Definitions
 
@@ -1032,6 +1061,9 @@ var (
     ErrDNDuplicated     = errors.New("DN is not unique")
     ErrInvalidDN        = errors.New("invalid DN syntax")
     ErrInvalidFilter    = errors.New("invalid LDAP filter")
+
+    ErrInvalidAccountName = errors.New("invalid account name")
+    ErrClientBindRejected = errors.New("bind of the client rejected")
 )
 ```
 

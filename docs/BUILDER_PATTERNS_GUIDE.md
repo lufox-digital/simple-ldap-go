@@ -297,8 +297,8 @@ decided whether any of it was built. It does not any more.
 
 #### Security and timeouts
 
-Not builder methods. Set them on the built `Config`, or pass `WithTLS` as an
-option to `New`:
+Not builder methods. Set `DialTimeout` on the built `Config`, and pass `WithTLS`
+and `WithTimeout` as options to `New`:
 
 ```go
 config := ldap.NewConfigBuilder().
@@ -306,8 +306,7 @@ config := ldap.NewConfigBuilder().
     WithBaseDN("dc=example,dc=com").
     MustBuild()
 
-config.DialTimeout = 10 * time.Second
-config.ReadTimeout = 30 * time.Second
+config.DialTimeout = 10 * time.Second // the dial and the TLS handshake
 
 client, err := ldap.New(*config, "admin", "password",
     ldap.WithTLS(&tls.Config{
@@ -319,6 +318,11 @@ client, err := ldap.New(*config, "admin", "password",
     }),
 )
 ```
+
+`WithTimeout(connectionTimeout, operationTimeout)` replaces `DialTimeout` with its first value and limits the
+dial and the bind together with its second. For a limit on a search or a write, pass a context with a deadline to
+the `Context` variant of the method. `Config.ReadTimeout` and `Config.WriteTimeout` have no effect and are
+deprecated.
 
 #### Resilience Configuration
 

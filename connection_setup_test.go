@@ -169,7 +169,6 @@ func TestConnectionSetup_EndsAtItsLimit(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			client.config.SkipConnectionCheck = false
 			_, err = client.WithCredentials("CN=other,DC=example,DC=com", "secret")
 			return err
 		},
@@ -445,9 +444,9 @@ func TestNewConnectionPool_LimitDuringTheLastHealthCheck(t *testing.T) {
 	block := make(chan struct{})
 	server := newFakeLDAPServer(t, silentDirectory(block))
 	t.Cleanup(func() { close(block) })
-	ctx, cancel := context.WithTimeout(context.Background(), setupLimit)
-	defer cancel()
 	assertSetupEnds(t, func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), setupLimit)
+		defer cancel()
 		_, err := newConnectionPoolContext(ctx, &PoolConfig{MaxConnections: 1, MinConnections: 1},
 			Config{Server: server.url(), BaseDN: "DC=example,DC=com"}, setupUser, setupPassword, nil)
 		return err

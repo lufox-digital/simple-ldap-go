@@ -297,17 +297,10 @@ func rangeErrorEndsSearch(ctx context.Context, conn *ldap.Conn) bool {
 	return ctx.Err() != nil || conn.IsClosing()
 }
 
-// releaseIteratorConnection hands an iterator's connection back. When ctx has
-// ended, a request the server has not answered may still be on the wire, and
-// Put's health check would wait up to its own five seconds on the same
-// server, so the connection is closed first: the pool has no call to drop a
-// connection, but Put drops one whose health check fails, and a closed
-// connection fails it. While ctx is live the connection goes back as usual.
+// releaseIteratorConnection hands an iterator's connection back (see
+// releaseConnectionContext) and logs a failure.
 func (l *LDAP) releaseIteratorConnection(ctx context.Context, operation string, conn *ldap.Conn) {
-	if ctx.Err() != nil {
-		_ = conn.Close()
-	}
-	if releaseErr := l.ReleaseConnection(conn); releaseErr != nil {
+	if releaseErr := l.releaseConnectionContext(ctx, conn); releaseErr != nil {
 		l.logger.Debug("connection_release_error",
 			slog.String("operation", operation),
 			slog.String("error", releaseErr.Error()))

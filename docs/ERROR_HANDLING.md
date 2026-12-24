@@ -44,6 +44,11 @@ var (
     ErrAccountLocked      = errors.New("account locked")
     ErrAccountDisabled    = errors.New("account disabled")
 
+    // The bind with the credentials given to New is refused. Not for a client
+    // with WithUserCredentials or from WithCredentials: there it is an
+    // authentication error.
+    ErrClientBindRejected = errors.New("bind of the client rejected")
+
     // Connection and pool
     ErrConnectionFailed    = errors.New("connection failed")
     ErrServerUnavailable   = errors.New("server unavailable")
@@ -53,8 +58,9 @@ var (
     ErrConnectionUnhealthy = errors.New("connection is unhealthy")
 
     // Validation
-    ErrInvalidDN     = errors.New("invalid distinguished name")
-    ErrInvalidFilter = errors.New("invalid LDAP filter")
+    ErrInvalidDN          = errors.New("invalid distinguished name")
+    ErrInvalidFilter      = errors.New("invalid LDAP filter")
+    ErrInvalidAccountName = errors.New("invalid account name") // by ValidateUID or ValidateSAMAccountName
 
     // Context
     ErrContextCancelled        = errors.New("context cancelled")

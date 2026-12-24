@@ -278,7 +278,7 @@ func (l *LDAP) FindGroupByDNContext(ctx context.Context, dn string) (group *Grou
 
 	// Store in cache if enabled
 	if l.cacheEnabled() && cacheKey != "" {
-		if err := l.cache.Set(cacheKey, group, l.getCacheTTL()); err != nil {
+		if err := l.cache.SetWithPrimaryKey(cacheKey, group, l.getCacheTTL(), group.DN()); err != nil {
 			l.logger.Debug("cache_set_error",
 				slog.String("operation", "FindGroupByDN"),
 				slog.String("key", cacheKey),
@@ -345,7 +345,7 @@ func (l *LDAP) FindGroupsContext(ctx context.Context) (groups []Group, err error
 		return nil, err
 	}
 	defer func() {
-		if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
 			l.logger.Debug("connection_close_error",
 				slog.String("operation", "FindGroups"),
 				slog.String("error", releaseErr.Error()))

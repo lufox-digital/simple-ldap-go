@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,6 +25,10 @@ var (
 // defaultPoolConnectionTimeout is the default of PoolConfig.ConnectionTimeout.
 const defaultPoolConnectionTimeout = 30 * time.Second
 
+// closedCheckInterval is how often a pool at MaxConnections looks for lent
+// connections that were closed, which it is not told about.
+const closedCheckInterval = 100 * time.Millisecond
+
 // PoolConfig holds configuration options for the connection pool
 type PoolConfig struct {
 	// MaxConnections is the maximum number of concurrent connections (default: 10)
@@ -37,7 +42,9 @@ type PoolConfig struct {
 	// ConnectionTimeout is the timeout for establishing new connections: the
 	// dial, the TLS handshake and the bind together (default: 30s)
 	ConnectionTimeout time.Duration
-	// GetTimeout is the timeout for getting a connection from the pool (default: 10s)
+	// GetTimeout is how long Get and GetWithCredentials wait for a connection
+	// when MaxConnections are open and none is idle (default: 10s). Below
+	// MaxConnections they open one at once, within ConnectionTimeout.
 	GetTimeout time.Duration
 
 	// Self-healing configuration
@@ -45,7 +52,8 @@ type PoolConfig struct {
 	EnableSelfHealing bool
 	// LeakDetectionThreshold is the duration after which a connection is suspected as leaked (default: 5min)
 	LeakDetectionThreshold time.Duration
-	// LeakEvictionThreshold is the duration after which a leaked connection is force-evicted (default: 10min)
+	// LeakEvictionThreshold is the duration after which a leaked connection is force-evicted
+	// (default: 10min, or twice LeakDetectionThreshold when that is longer)
 	LeakEvictionThreshold time.Duration
 }
 
@@ -124,6 +132,14 @@ type ConnectionPool struct {
 	available   chan *pooledConnection
 	mu          sync.RWMutex
 	closed      bool
+	// opening counts the places reserved for connections that are being
+	// dialled. With connections it never exceeds MaxConnections. A dial whose
+	// caller has given up has no place any more; it can go on in the background
+	// beside a new one until ConnectionTimeout, and its connection is closed.
+	opening int
+	// freed is closed, and replaced, when a place below MaxConnections becomes
+	// free, so that every caller that waits at the maximum tries again.
+	freed chan struct{}
 
 	// Statistics (atomic counters for thread safety)
 	stats PoolStats
@@ -143,18 +159,15 @@ func NewConnectionPool(config *PoolConfig, ldapConfig Config, user, password str
 	return newConnectionPoolContext(context.Background(), config, ldapConfig, user, password, logger)
 }
 
-// newConnectionPoolContext is NewConnectionPool with a limit for the opening
-// of the minimum connections: it fails when ctx ends before that is done.
-func newConnectionPoolContext(ctx context.Context, config *PoolConfig, ldapConfig Config, user, password string, logger *slog.Logger) (*ConnectionPool, error) {
+// poolConfigWithDefaults returns a copy of config with the defaults for what is
+// not set or out of range. The caller may share config between goroutines, so
+// the pool does not write into it.
+func poolConfigWithDefaults(config *PoolConfig) *PoolConfig {
 	if config == nil {
-		config = DefaultPoolConfig()
+		return DefaultPoolConfig()
 	}
+	config = poolConfigFor(config)
 
-	if logger == nil {
-		logger = slog.Default()
-	}
-
-	// Validate configuration
 	if config.MaxConnections <= 0 {
 		config.MaxConnections = 10
 	}
@@ -176,6 +189,22 @@ func newConnectionPoolContext(ctx context.Context, config *PoolConfig, ldapConfi
 	if config.GetTimeout <= 0 {
 		config.GetTimeout = 10 * time.Second
 	}
+	if config.LeakDetectionThreshold <= 0 {
+		config.LeakDetectionThreshold = 5 * time.Minute
+	}
+	if config.LeakEvictionThreshold <= 0 {
+		config.LeakEvictionThreshold = max(10*time.Minute, 2*config.LeakDetectionThreshold)
+	}
+	return config
+}
+
+// newConnectionPoolContext is NewConnectionPool with a limit for the opening
+// of the minimum connections: it fails when ctx ends before that is done.
+func newConnectionPoolContext(ctx context.Context, config *PoolConfig, ldapConfig Config, user, password string, logger *slog.Logger) (*ConnectionPool, error) {
+	config = poolConfigWithDefaults(config)
+	if logger == nil {
+		logger = slog.Default()
+	}
 
 	pool := &ConnectionPool{
 		config:          config,
@@ -188,6 +217,7 @@ func newConnectionPoolContext(ctx context.Context, config *PoolConfig, ldapConfi
 		healthCheckStop: make(chan struct{}),
 		cleanupStop:     make(chan struct{}),
 		connMap:         make(map[*ldap.Conn]*pooledConnection),
+		freed:           make(chan struct{}),
 	}
 
 	// Pre-warm the pool with minimum connections
@@ -209,66 +239,230 @@ func newConnectionPoolContext(ctx context.Context, config *PoolConfig, ldapConfi
 	return pool, nil
 }
 
-// Get retrieves a connection from the pool, creating one if necessary
+// Get retrieves a connection with the credentials of the pool. When none is idle
+// it opens one, or at MaxConnections waits up to GetTimeout for one and then
+// returns ErrPoolExhausted. An idle connection that GetWithCredentials bound as
+// somebody else is never handed out; at MaxConnections one is closed to make
+// room.
 func (p *ConnectionPool) Get(ctx context.Context) (*ldap.Conn, error) {
-	p.mu.RLock()
-	if p.closed {
-		p.mu.RUnlock()
-		return nil, ErrPoolClosed
+	conn, err := p.acquire(ctx, nil, func(conn *pooledConnection) bool {
+		return p.isConnectionHealthyContext(ctx, conn)
+	})
+	if err != nil {
+		return nil, err
 	}
-	p.mu.RUnlock()
+	if conn == nil {
+		return p.openReserved(ctx, nil)
+	}
 
+	p.logger.Debug("connection_retrieved_from_pool",
+		slog.Time("created_at", conn.createdAt),
+		slog.Int64("usage_count", conn.usageCount))
+	return conn.conn, nil
+}
+
+// acquire takes an idle connection with the credentials creds, or with those of
+// the pool when creds is nil, out of the pool if usable accepts it. It returns
+// nil without an error when the caller has to open a connection instead: next
+// has then reserved the place for it, which openReserved uses. At
+// MaxConnections it waits, up to GetTimeout, for an idle connection or a free
+// place.
+func (p *ConnectionPool) acquire(ctx context.Context, creds *ConnectionCredentials, usable func(*pooledConnection) bool) (*pooledConnection, error) {
 	// An ended context would fail the check of a healthy connection.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-
-	// Try to get connection with timeout
 	timeoutCtx, cancel := context.WithTimeout(ctx, p.config.GetTimeout)
 	defer cancel()
 
+	preferIdle := true
+	for {
+		conn, err := p.nextOrWait(timeoutCtx, creds, preferIdle)
+		if err != nil {
+			return nil, p.endedWait(ctx, err)
+		}
+		if conn == nil {
+			return nil, nil // a place is reserved
+		}
+
+		if conn.hasCredentials(creds) && usable(conn) {
+			p.checkOut(conn)
+			return conn, nil
+		}
+		p.closeConnection(conn)
+		atomic.AddInt32(&p.stats.IdleConnections, -1)
+		// Every idle connection to a server that is gone would cost a health
+		// check, so the next step after a failed one is a dial.
+		preferIdle = false
+	}
+}
+
+// nextOrWait is next for a caller that waits at MaxConnections until ctx ends.
+// It returns an idle connection, or nil when it has reserved a place.
+func (p *ConnectionPool) nextOrWait(ctx context.Context, creds *ConnectionCredentials, preferIdle bool) (*pooledConnection, error) {
+	for {
+		conn, freed, err := p.next(creds, preferIdle)
+		if err != nil || conn != nil || freed == nil {
+			return conn, err
+		}
+		if conn, err = p.waitForIdle(ctx, freed); err != nil || conn != nil {
+			return conn, err
+		}
+	}
+}
+
+// waitForIdle waits at MaxConnections for an idle connection, whatever its
+// credentials: acquire closes one with other credentials to make room. It
+// returns nil when a place became free instead, and ctx's error when ctx ends
+// first. A caller keeps its turn as long as it waits here: the channel serves
+// the callers in the order in which they came.
+func (p *ConnectionPool) waitForIdle(ctx context.Context, freed <-chan struct{}) (*pooledConnection, error) {
 	select {
 	case conn, ok := <-p.available:
 		if !ok {
 			// Close closed the channel while this call waited.
 			return nil, ErrPoolClosed
 		}
-		if conn != nil && p.isConnectionHealthyContext(ctx, conn) {
-			now := time.Now()
-			conn.inUse = true
-			conn.lastUsed = now
-			conn.checkedOutAt = now
-			atomic.AddInt64(&conn.usageCount, 1)
-			atomic.AddInt32(&p.stats.ActiveConnections, 1)
-			atomic.AddInt32(&p.stats.IdleConnections, -1)
-			atomic.AddInt64(&p.stats.PoolHits, 1)
-
-			// Add to connection map for tracking
-			p.connMapMu.Lock()
-			p.connMap[conn.conn] = conn
-			p.connMapMu.Unlock()
-
-			p.logger.Debug("connection_retrieved_from_pool",
-				slog.Time("created_at", conn.createdAt),
-				slog.Int64("usage_count", conn.usageCount))
-
-			return conn.conn, nil
-		}
-		// Connection was unhealthy, create a new one
-		if conn != nil {
-			p.closeConnection(conn)
-			atomic.AddInt32(&p.stats.IdleConnections, -1)
-		}
-		// Try to create a new connection
-		return p.createConnection(ctx)
-
-	case <-timeoutCtx.Done():
-		// No available connection, try to create new one
-		return p.createConnection(ctx)
-
+		return conn, nil
+	case <-freed:
+		return nil, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// endedWait returns the error for a caller whose wait ended with err: the error
+// of its own context when that has ended, and ErrPoolExhausted when GetTimeout
+// has.
+func (p *ConnectionPool) endedWait(ctx context.Context, err error) error {
+	if errors.Is(err, ErrPoolClosed) {
+		return err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	atomic.AddInt64(&p.stats.PoolMisses, 1)
+	return ErrPoolExhausted
+}
+
+// next returns an idle connection with the credentials creds, if preferIdle is
+// set and there is one. Otherwise it reserves a place for a connection that is
+// about to be opened, and returns nothing. At MaxConnections, where lent
+// connections that are closed do not count, it returns the channel that is
+// closed when a place becomes free. All of it happens under one lock, so callers
+// that open connections at the same time stay within the maximum, and a caller
+// waits only while the pool is at it.
+func (p *ConnectionPool) next(creds *ConnectionCredentials, preferIdle bool) (idle *pooledConnection, freed <-chan struct{}, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.closed {
+		return nil, nil, ErrPoolClosed
+	}
+	if preferIdle {
+		if conn := p.takeIdleLocked(creds); conn != nil {
+			return conn, nil, nil
+		}
+	}
+	if p.fullLocked() {
+		p.dropClosedLocked()
+	}
+	if p.fullLocked() {
+		return nil, p.freed, nil
+	}
+	p.opening++
+	return nil, nil, nil
+}
+
+// fullLocked reports whether the pool is at MaxConnections. The caller holds
+// p.mu.
+func (p *ConnectionPool) fullLocked() bool {
+	return len(p.connections)+p.opening >= p.config.MaxConnections
+}
+
+// dropClosedWhenFull is dropClosedLocked for a pool at MaxConnections. It wakes
+// the callers that wait when it frees a place.
+func (p *ConnectionPool) dropClosedWhenFull() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if !p.closed && p.fullLocked() {
+		p.dropClosedLocked()
+	}
+}
+
+// dropClosedLocked removes the lent connections that are closed, which makes
+// their places free: their callers closed them instead of giving them back, or
+// the server did. A later Put does not find such a connection and only closes
+// it again. The caller holds p.mu.
+func (p *ConnectionPool) dropClosedLocked() {
+	p.connMapMu.Lock()
+	defer p.connMapMu.Unlock()
+
+	for conn, pooledConn := range p.connMap {
+		if !conn.IsClosing() {
+			continue
+		}
+		delete(p.connMap, conn)
+		p.untrackLocked(pooledConn)
+		atomic.AddInt32(&p.stats.ActiveConnections, -1)
+		atomic.AddInt32(&p.stats.TotalConnections, -1)
+		atomic.AddInt64(&p.stats.ConnectionsClosed, 1)
+	}
+}
+
+// takeIdleLocked takes the first idle connection with the credentials creds out
+// of p.available and leaves the others there. It returns nil without one. The
+// caller holds p.mu for writing, so nothing is added to the channel meanwhile
+// and putting a connection back does not block.
+func (p *ConnectionPool) takeIdleLocked(creds *ConnectionCredentials) *pooledConnection {
+	for range len(p.available) {
+		select {
+		case conn := <-p.available:
+			if conn == nil {
+				continue
+			}
+			if conn.hasCredentials(creds) {
+				return conn
+			}
+			p.available <- conn
+		default:
+			return nil // a waiting caller took it
+		}
+	}
+	return nil
+}
+
+// hasCredentials reports whether c was bound with creds, or with the
+// credentials of the pool when creds is nil.
+func (c *pooledConnection) hasCredentials(creds *ConnectionCredentials) bool {
+	if c.credentials == nil || creds == nil {
+		return c.credentials == nil && creds == nil
+	}
+	return *c.credentials == *creds
+}
+
+// placeFreedLocked wakes the callers that wait in acquire. The caller holds
+// p.mu.
+func (p *ConnectionPool) placeFreedLocked() {
+	close(p.freed)
+	p.freed = make(chan struct{})
+}
+
+// checkOut records that conn, which was idle, is in use.
+func (p *ConnectionPool) checkOut(conn *pooledConnection) {
+	now := time.Now()
+	conn.inUse = true
+	conn.lastUsed = now
+	conn.checkedOutAt = now
+	atomic.AddInt64(&conn.usageCount, 1)
+	atomic.AddInt32(&p.stats.ActiveConnections, 1)
+	atomic.AddInt32(&p.stats.IdleConnections, -1)
+	atomic.AddInt64(&p.stats.PoolHits, 1)
+
+	p.connMapMu.Lock()
+	p.connMap[conn.conn] = conn
+	p.connMapMu.Unlock()
 }
 
 // Put returns a connection to the pool
@@ -279,8 +473,16 @@ func (p *ConnectionPool) Put(conn *ldap.Conn) error {
 // putContext is Put for a caller that waits for the health check until ctx
 // ends. A connection whose check has not ended by then is closed.
 func (p *ConnectionPool) putContext(ctx context.Context, conn *ldap.Conn) error {
+	_, err := p.checkIn(ctx, conn)
+	return err
+}
+
+// checkIn is putContext that also reports whether conn is idle in the pool now.
+// It is not when the pool did not lend it or its health check failed; it is
+// closed then, which is no error for the caller that gives it back.
+func (p *ConnectionPool) checkIn(ctx context.Context, conn *ldap.Conn) (idle bool, err error) {
 	if conn == nil {
-		return nil
+		return false, nil
 	}
 
 	p.mu.RLock()
@@ -291,7 +493,7 @@ func (p *ConnectionPool) putContext(ctx context.Context, conn *ldap.Conn) error 
 				slog.String("operation", "Put"),
 				slog.String("error", err.Error()))
 		}
-		return ErrPoolClosed
+		return false, ErrPoolClosed
 	}
 	p.mu.RUnlock()
 
@@ -310,7 +512,7 @@ func (p *ConnectionPool) putContext(ctx context.Context, conn *ldap.Conn) error 
 				slog.String("operation", "Put"),
 				slog.String("error", err.Error()))
 		}
-		return nil
+		return false, nil
 	}
 
 	pooledConn.inUse = false
@@ -328,7 +530,7 @@ func (p *ConnectionPool) putContext(ctx context.Context, conn *ldap.Conn) error 
 		if err != nil {
 			// Close ran during the health check and has already closed
 			// every pool connection, this one included.
-			return err
+			return false, err
 		}
 		if returned {
 			atomic.AddInt32(&p.stats.ActiveConnections, -1)
@@ -336,17 +538,17 @@ func (p *ConnectionPool) putContext(ctx context.Context, conn *ldap.Conn) error 
 			p.logger.Debug("connection_returned_to_pool",
 				slog.Time("last_used", lastUsed),
 				slog.Int64("usage_count", usageCount))
-			return nil
+			return true, nil
 		}
 		// Pool is full, close the connection
 		p.closeConnection(pooledConn)
 		atomic.AddInt32(&p.stats.ActiveConnections, -1)
-		return nil
+		return false, nil
 	} else {
 		// Connection is unhealthy, close it
 		p.closeConnection(pooledConn)
 		atomic.AddInt32(&p.stats.ActiveConnections, -1)
-		return nil
+		return false, nil
 	}
 }
 
@@ -402,101 +604,33 @@ func (p *ConnectionPool) offer(conn *pooledConnection) (bool, error) {
 //	    return err
 //	}
 //	defer pool.Put(connB)
+//
+// An empty dn or password is an error: a bind without a password is an
+// anonymous one, which many servers accept.
 func (p *ConnectionPool) GetWithCredentials(ctx context.Context, dn, password string) (*ldap.Conn, error) {
-	p.mu.RLock()
-	if p.closed {
-		p.mu.RUnlock()
-		return nil, ErrPoolClosed
+	if err := (&DefaultCredentialProvider{username: dn, password: password}).ValidateCredentials(); err != nil {
+		return nil, fmt.Errorf("credential validation failed: %w", err)
 	}
-	p.mu.RUnlock()
-
 	creds := &ConnectionCredentials{
 		DN:       dn,
 		Password: password,
 	}
 
-	// Try to get connection with timeout
-	timeoutCtx, cancel := context.WithTimeout(ctx, p.config.GetTimeout)
-	defer cancel()
-
-	// Try to find an available connection with matching credentials
-	for {
-		select {
-		case conn, ok := <-p.available:
-			if !ok {
-				// Close closed the channel while this call waited.
-				return nil, ErrPoolClosed
-			}
-			if conn != nil && p.canReuseConnection(conn, creds) {
-				now := time.Now()
-				conn.inUse = true
-				conn.lastUsed = now
-				conn.checkedOutAt = now
-				atomic.AddInt64(&conn.usageCount, 1)
-				atomic.AddInt32(&p.stats.ActiveConnections, 1)
-				atomic.AddInt32(&p.stats.IdleConnections, -1)
-				atomic.AddInt64(&p.stats.PoolHits, 1)
-
-				// Add to connection map for tracking
-				p.connMapMu.Lock()
-				p.connMap[conn.conn] = conn
-				p.connMapMu.Unlock()
-
-				p.logger.Debug("connection_retrieved_with_credentials",
-					slog.String("dn", dn),
-					slog.Time("created_at", conn.createdAt),
-					slog.Int64("usage_count", conn.usageCount))
-
-				return conn.conn, nil
-			}
-			// Connection doesn't match credentials, close it and continue searching
-			p.closeConnection(conn)
-			atomic.AddInt32(&p.stats.IdleConnections, -1)
-
-		case <-timeoutCtx.Done():
-			// Timeout or context cancelled, try to create new connection
-			p.mu.RLock()
-			totalConns := atomic.LoadInt32(&p.stats.TotalConnections)
-			canCreate := int(totalConns) < p.config.MaxConnections
-			p.mu.RUnlock()
-
-			if canCreate {
-				// Create new connection with credentials
-				conn, err := p.createConnectionWithCredentials(ctx, creds)
-				if err != nil {
-					atomic.AddInt64(&p.stats.PoolMisses, 1)
-					return nil, err
-				}
-				return conn, nil
-			}
-
-			return nil, ErrPoolExhausted
-
-		default:
-			// No available connections, try to create new one
-			p.mu.RLock()
-			totalConns := atomic.LoadInt32(&p.stats.TotalConnections)
-			canCreate := int(totalConns) < p.config.MaxConnections
-			p.mu.RUnlock()
-
-			if canCreate {
-				conn, err := p.createConnectionWithCredentials(ctx, creds)
-				if err != nil {
-					atomic.AddInt64(&p.stats.PoolMisses, 1)
-					return nil, err
-				}
-				return conn, nil
-			}
-
-			// Pool exhausted, wait a bit and retry
-			select {
-			case <-timeoutCtx.Done():
-				return nil, ErrPoolExhausted
-			case <-time.After(10 * time.Millisecond):
-				// Continue loop to retry
-			}
-		}
+	conn, err := p.acquire(ctx, creds, func(conn *pooledConnection) bool {
+		return p.canReuseConnection(conn, creds)
+	})
+	if err != nil {
+		return nil, err
 	}
+	if conn == nil {
+		return p.openReserved(ctx, creds)
+	}
+
+	p.logger.Debug("connection_retrieved_with_credentials",
+		slog.String("dn", dn),
+		slog.Time("created_at", conn.createdAt),
+		slog.Int64("usage_count", conn.usageCount))
+	return conn.conn, nil
 }
 
 // canReuseConnection determines if a connection can be reused for the given credentials.
@@ -517,106 +651,20 @@ func (p *ConnectionPool) canReuseConnection(conn *pooledConnection, creds *Conne
 		return false
 	}
 
-	// Check credential matching
-	if conn.credentials != nil && creds != nil {
-		// Both have credentials - must match exactly
-		return conn.credentials.DN == creds.DN &&
-			conn.credentials.Password == creds.Password
-	}
-
-	// Allow reuse only if both are nil (readonly connections)
-	// This prevents mixing readonly and authenticated connections
-	return conn.credentials == nil && creds == nil
+	return conn.hasCredentials(creds)
 }
 
 // createConnectionWithCredentials creates a new LDAP connection with specific credentials
 func (p *ConnectionPool) createConnectionWithCredentials(ctx context.Context, creds *ConnectionCredentials) (*ldap.Conn, error) {
-	// Check if we've reached max connections
-	p.mu.RLock()
-	closed := p.closed
-	currentTotal := len(p.connections)
-	p.mu.RUnlock()
-
-	if closed {
-		return nil, ErrPoolClosed
+	_, freed, err := p.next(creds, false)
+	if err != nil {
+		return nil, err
 	}
-
-	if currentTotal >= p.config.MaxConnections {
+	if freed != nil {
 		atomic.AddInt64(&p.stats.PoolMisses, 1)
 		return nil, ErrPoolExhausted
 	}
-
-	// Create connection with timeout
-	connCtx, cancel := context.WithTimeout(ctx, p.config.ConnectionTimeout)
-	defer cancel()
-
-	start := time.Now()
-	p.logger.Debug("creating_connection_with_credentials",
-		slog.String("server", p.ldapConfig.Server),
-		slog.String("dn", creds.DN))
-
-	conn, err := dialContext(connCtx, &p.ldapConfig)
-	if err != nil {
-		p.logger.Error("connection_dial_failed",
-			slog.String("server", p.ldapConfig.Server),
-			slog.String("error", err.Error()),
-			slog.Duration("duration", time.Since(start)))
-		return nil, err
-	}
-
-	// Bind with provided credentials (or pool credentials if nil)
-	bindDN := p.user
-	bindPassword := p.password
-	if creds != nil && creds.DN != "" {
-		bindDN = creds.DN
-		bindPassword = creds.Password
-	}
-
-	if err = bindContext(connCtx, conn, bindDN, bindPassword); err != nil {
-		if closeErr := conn.Close(); closeErr != nil {
-			p.logger.Debug("connection_close_error",
-				slog.String("operation", "createConnectionWithCredentials"),
-				slog.String("error", closeErr.Error()))
-		}
-		p.logger.Error("connection_bind_failed",
-			slog.String("server", p.ldapConfig.Server),
-			slog.String("dn", bindDN),
-			slog.String("error", err.Error()),
-			slog.Duration("duration", time.Since(start)))
-		return nil, err
-	}
-
-	// Create pooled connection wrapper
-	pooledConn := &pooledConnection{
-		conn:        conn,
-		credentials: creds,
-		createdAt:   time.Now(),
-		lastUsed:    time.Now(),
-		isHealthy:   true,
-		inUse:       true,
-		usageCount:  1,
-	}
-
-	// Track connection
-	if !p.track(pooledConn) {
-		return nil, ErrPoolClosed
-	}
-
-	atomic.AddInt32(&p.stats.TotalConnections, 1)
-	atomic.AddInt32(&p.stats.ActiveConnections, 1)
-	atomic.AddInt64(&p.stats.ConnectionsCreated, 1)
-	atomic.AddInt64(&p.stats.PoolMisses, 1)
-
-	// Add to connection map for tracking
-	p.connMapMu.Lock()
-	p.connMap[conn] = pooledConn
-	p.connMapMu.Unlock()
-
-	p.logger.Debug("connection_created_with_credentials",
-		slog.String("dn", bindDN),
-		slog.Duration("duration", time.Since(start)))
-
-	return conn, nil
+	return p.openReserved(ctx, creds)
 }
 
 // Stats returns current pool statistics
@@ -666,8 +714,9 @@ func (p *ConnectionPool) Close() error {
 	}
 
 closeDirect:
-	// Close any remaining connections
-	for _, conn := range p.connections {
+	// Close any remaining connections. closeConnectionLocked removes each from
+	// p.connections, so the loop goes over a copy.
+	for _, conn := range slices.Clone(p.connections) {
 		if conn != nil && conn.conn != nil {
 			p.closeConnectionLocked(conn)
 		}
@@ -717,62 +766,33 @@ func (p *ConnectionPool) warmPool(ctx context.Context) error {
 
 // createConnection creates a new LDAP connection and adds it to the pool
 func (p *ConnectionPool) createConnection(ctx context.Context) (*ldap.Conn, error) {
-	// Check if we've reached max connections
-	p.mu.RLock()
-	closed := p.closed
-	currentTotal := len(p.connections)
-	p.mu.RUnlock()
+	return p.createConnectionWithCredentials(ctx, nil)
+}
 
-	if closed {
-		return nil, ErrPoolClosed
-	}
-
-	if currentTotal >= p.config.MaxConnections {
-		atomic.AddInt64(&p.stats.PoolMisses, 1)
-		return nil, ErrPoolExhausted
-	}
-
-	// Create connection with timeout
-	connCtx, cancel := context.WithTimeout(ctx, p.config.ConnectionTimeout)
-	defer cancel()
-
+// openReserved opens a connection in the place that next reserved, and gives
+// the place back at once when that fails or ctx ends. The connection is bound with creds, or with
+// the credentials of the pool when creds is nil, and is checked out.
+func (p *ConnectionPool) openReserved(ctx context.Context, creds *ConnectionCredentials) (*ldap.Conn, error) {
 	start := time.Now()
-	p.logger.Debug("creating_new_connection",
-		slog.String("server", p.ldapConfig.Server))
-
-	conn, err := dialContext(connCtx, &p.ldapConfig)
+	conn, err := p.dialAndBind(ctx, creds)
 	if err != nil {
-		p.logger.Error("connection_dial_failed",
-			slog.String("server", p.ldapConfig.Server),
-			slog.String("error", err.Error()),
-			slog.Duration("duration", time.Since(start)))
+		p.mu.Lock()
+		p.opening--
+		p.placeFreedLocked()
+		p.mu.Unlock()
 		return nil, err
 	}
 
-	if err = bindContext(connCtx, conn, p.user, p.password); err != nil {
-		if closeErr := conn.Close(); closeErr != nil {
-			p.logger.Debug("connection_close_error",
-				slog.String("operation", "createConnection"),
-				slog.String("error", closeErr.Error()))
-		}
-		p.logger.Error("connection_bind_failed",
-			slog.String("server", p.ldapConfig.Server),
-			slog.String("error", err.Error()),
-			slog.Duration("duration", time.Since(start)))
-		return nil, err
-	}
-
-	// Wrap connection for pool management
 	pooledConn := &pooledConnection{
-		conn:       conn,
-		createdAt:  time.Now(),
-		lastUsed:   time.Now(),
-		usageCount: 1,
-		isHealthy:  true,
-		inUse:      true,
+		conn:         conn,
+		credentials:  creds,
+		createdAt:    time.Now(),
+		lastUsed:     time.Now(),
+		checkedOutAt: time.Now(),
+		usageCount:   1,
+		isHealthy:    true,
+		inUse:        true,
 	}
-
-	// Add to pool
 	if !p.track(pooledConn) {
 		return nil, ErrPoolClosed
 	}
@@ -793,6 +813,47 @@ func (p *ConnectionPool) createConnection(ctx context.Context) (*ldap.Conn, erro
 		slog.Duration("duration", time.Since(start)),
 		slog.Int("total_connections", int(atomic.LoadInt32(&p.stats.TotalConnections))))
 
+	return conn, nil
+}
+
+// dialAndBind connects to the server and binds with creds, or with the
+// credentials of the pool when creds is nil, within ConnectionTimeout.
+func (p *ConnectionPool) dialAndBind(ctx context.Context, creds *ConnectionCredentials) (*ldap.Conn, error) {
+	bindDN, bindPassword := p.user, p.password
+	if creds != nil {
+		bindDN, bindPassword = creds.DN, creds.Password
+	}
+
+	connCtx, cancel := context.WithTimeout(ctx, p.config.ConnectionTimeout)
+	defer cancel()
+
+	start := time.Now()
+	p.logger.Debug("creating_new_connection",
+		slog.String("server", p.ldapConfig.Server),
+		slog.String("dn", bindDN))
+
+	conn, err := dialContext(connCtx, &p.ldapConfig)
+	if err != nil {
+		p.logger.Error("connection_dial_failed",
+			slog.String("server", p.ldapConfig.Server),
+			slog.String("error", err.Error()),
+			slog.Duration("duration", time.Since(start)))
+		return nil, err
+	}
+
+	if err = bindContext(connCtx, conn, bindDN, bindPassword); err != nil {
+		if closeErr := conn.Close(); closeErr != nil {
+			p.logger.Debug("connection_close_error",
+				slog.String("operation", "dialAndBind"),
+				slog.String("error", closeErr.Error()))
+		}
+		p.logger.Error("connection_bind_failed",
+			slog.String("server", p.ldapConfig.Server),
+			slog.String("dn", bindDN),
+			slog.String("error", err.Error()),
+			slog.Duration("duration", time.Since(start)))
+		return nil, err
+	}
 	return conn, nil
 }
 
@@ -862,12 +923,14 @@ func (p *ConnectionPool) isConnectionHealthyContext(ctx context.Context, conn *p
 	}
 }
 
-// track adds a connection the pool has just created to p.connections. When
+// track adds a connection the pool has just created to p.connections, in the
+// place that next reserved for it. When
 // Close ran while the connection was being dialled, it closes the connection
 // instead and returns false: Close has already closed every connection it
 // knew of, so nothing would close this one.
 func (p *ConnectionPool) track(conn *pooledConnection) bool {
 	p.mu.Lock()
+	p.opening--
 	if !p.closed {
 		p.connections = append(p.connections, conn)
 		p.mu.Unlock()
@@ -914,126 +977,137 @@ func (p *ConnectionPool) closeConnectionLocked(conn *pooledConnection) {
 	atomic.AddInt32(&p.stats.TotalConnections, -1)
 	atomic.AddInt64(&p.stats.ConnectionsClosed, 1)
 
-	// Remove from connections slice
-	for i, c := range p.connections {
-		if c == conn {
-			p.connections = append(p.connections[:i], p.connections[i+1:]...)
-			break
-		}
-	}
+	p.untrackLocked(conn)
 
 	p.logger.Debug("connection_closed",
 		slog.Time("created_at", conn.createdAt),
-		slog.Int64("usage_count", conn.usageCount),
+		slog.Int64("usage_count", atomic.LoadInt64(&conn.usageCount)),
 		slog.Duration("lifetime", time.Since(conn.createdAt)))
+}
+
+// untrackLocked removes conn from p.connections, which makes its place free.
+// The caller holds p.mu.
+func (p *ConnectionPool) untrackLocked(conn *pooledConnection) {
+	if i := slices.Index(p.connections, conn); i >= 0 {
+		p.connections = slices.Delete(p.connections, i, i+1)
+		p.placeFreedLocked()
+	}
 }
 
 // startBackgroundTasks starts health checking and cleanup routines
 func (p *ConnectionPool) startBackgroundTasks() {
-	// Health check routine
-	p.wg.Go(func() {
-		ticker := time.NewTicker(p.config.HealthCheckInterval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ticker.C:
-				p.performHealthChecks()
-			case <-p.healthCheckStop:
-				return
-			}
-		}
-	})
-
-	// Cleanup routine for idle connections
-	p.wg.Go(func() {
-		ticker := time.NewTicker(p.config.MaxIdleTime / 2) // Check twice per idle period
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ticker.C:
-				p.cleanupIdleConnections()
-			case <-p.cleanupStop:
-				return
-			}
-		}
-	})
+	p.runEvery(p.config.HealthCheckInterval, p.healthCheckStop, p.performHealthChecks)
+	p.runEvery(p.config.MaxIdleTime/2, p.cleanupStop, p.cleanupIdleConnections) // twice per idle period
+	p.runEvery(closedCheckInterval, p.cleanupStop, p.dropClosedWhenFull)
 
 	// Leak monitoring routine for self-healing
 	if p.config.EnableSelfHealing {
-		p.wg.Go(func() {
-			// Run leak detection every half of the detection threshold to catch leaks early
-			ticker := time.NewTicker(p.config.LeakDetectionThreshold / 2)
-			defer ticker.Stop()
-
-			for {
-				select {
-				case <-ticker.C:
-					p.monitorLeaks()
-				case <-p.cleanupStop: // Reuse cleanup stop channel
-					return
-				}
-			}
-		})
+		// Every half of the detection threshold, to catch leaks early
+		p.runEvery(p.config.LeakDetectionThreshold/2, p.cleanupStop, p.monitorLeaks)
 	}
 }
 
-// performHealthChecks checks health of idle connections
+// runEvery runs task in the background every interval until stop is closed.
+func (p *ConnectionPool) runEvery(interval time.Duration, stop <-chan struct{}, task func()) {
+	p.wg.Go(func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ticker.C:
+				task()
+			case <-stop:
+				return
+			}
+		}
+	})
+}
+
+// performHealthChecks checks the connections that are idle when it starts, one
+// at a time, and replaces the unhealthy ones up to MinConnections. It asks the
+// server without holding p.mu, so the other connections stay available. The
+// one that is being checked still counts towards MaxConnections and as idle.
 func (p *ConnectionPool) performHealthChecks() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.mu.RLock()
+	idle := len(p.available)
+	p.mu.RUnlock()
+
+	removed := 0
+	for range idle {
+		conn := p.takeForCheck()
+		if conn == nil {
+			break // all are in use, or the pool is closed
+		}
+		if p.isConnectionHealthy(conn) {
+			if returned, err := p.offer(conn); returned || err != nil {
+				continue // Close closes the connections of a closed pool
+			}
+		}
+		p.closeConnection(conn)
+		atomic.AddInt32(&p.stats.IdleConnections, -1)
+		removed++
+		p.replaceBelowMinimum()
+	}
+
+	if removed > 0 {
+		p.logger.Debug("health_check_completed",
+			slog.Int("unhealthy_removed", removed),
+			slog.Int("total_connections", int(atomic.LoadInt32(&p.stats.TotalConnections))))
+	}
+}
+
+// takeForCheck takes the connection that has been idle longest out of
+// p.available. It returns nil when none is idle or the pool is closed.
+func (p *ConnectionPool) takeForCheck() *pooledConnection {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 
 	if p.closed {
+		return nil
+	}
+	select {
+	case conn := <-p.available:
+		return conn
+	default:
+		return nil
+	}
+}
+
+// replaceBelowMinimum opens an idle connection in the background when the pool
+// holds fewer than MinConnections.
+func (p *ConnectionPool) replaceBelowMinimum() {
+	p.mu.RLock()
+	missing := !p.closed && len(p.connections)+p.opening < p.config.MinConnections
+	p.mu.RUnlock()
+	if !missing {
 		return
 	}
 
-	var unhealthyConnections []*pooledConnection
-
-	// Check connections in available channel (idle connections)
-	availableCount := len(p.available)
-	for range availableCount {
-		select {
-		case conn := <-p.available:
-			if conn != nil && !p.isConnectionHealthy(conn) {
-				unhealthyConnections = append(unhealthyConnections, conn)
-			} else if conn != nil {
-				// Return healthy connection to pool
-				select {
-				case p.available <- conn:
-				default:
-					// Pool is full, close connection
-					p.closeConnectionLocked(conn)
-				}
-			}
-		default:
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), p.config.ConnectionTimeout)
+		defer cancel()
+		if err := p.addIdleConnection(ctx); err != nil {
+			p.logger.Debug("health_check_replacement_failed",
+				slog.String("error", err.Error()))
 		}
-	}
+	}()
+}
 
-	// Close unhealthy connections
-	for _, conn := range unhealthyConnections {
-		p.closeConnectionLocked(conn)
-		atomic.AddInt32(&p.stats.IdleConnections, -1)
-
-		// Try to maintain minimum connections
-		if len(p.connections) < p.config.MinConnections {
-			go func() {
-				ctx, cancel := context.WithTimeout(context.Background(), p.config.ConnectionTimeout)
-				defer cancel()
-				_, err := p.createConnection(ctx)
-				if err != nil {
-					p.logger.Debug("health_check_replacement_failed",
-						slog.String("error", err.Error()))
-				}
-			}()
-		}
+// addIdleConnection opens a connection and makes it available to the next
+// caller, within ctx. createConnection hands out a connection that is checked
+// out, as Get needs it; checkIn gives it back. A connection that fails the
+// health check there is closed, which is ErrConnectionUnhealthy.
+func (p *ConnectionPool) addIdleConnection(ctx context.Context) error {
+	conn, err := p.createConnection(ctx)
+	if err != nil {
+		return err
 	}
-
-	if len(unhealthyConnections) > 0 {
-		p.logger.Debug("health_check_completed",
-			slog.Int("unhealthy_removed", len(unhealthyConnections)),
-			slog.Int("total_connections", int(atomic.LoadInt32(&p.stats.TotalConnections))))
+	idle, err := p.checkIn(ctx, conn)
+	if err == nil && !idle {
+		return ErrConnectionUnhealthy
 	}
+	return err
 }
 
 // cleanupIdleConnections removes connections that have been idle too long
@@ -1143,15 +1217,12 @@ func (p *ConnectionPool) recoverFromLeak(conn *pooledConnection) error {
 	atomic.AddInt64(&p.stats.LeakedConnections, 1)
 	atomic.AddInt64(&p.stats.SelfHealingEvents, 1)
 	atomic.AddInt32(&p.stats.ActiveConnections, -1)
+	atomic.AddInt32(&p.stats.TotalConnections, -1)
+	atomic.AddInt64(&p.stats.ConnectionsClosed, 1)
 
 	// Remove from connections slice
 	p.mu.Lock()
-	for i, c := range p.connections {
-		if c == conn {
-			p.connections = append(p.connections[:i], p.connections[i+1:]...)
-			break
-		}
-	}
+	p.untrackLocked(conn)
 	currentTotal := len(p.connections)
 	p.mu.Unlock()
 
@@ -1160,37 +1231,16 @@ func (p *ConnectionPool) recoverFromLeak(conn *pooledConnection) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
-		newConn, err := p.createConnection(ctx)
-		if err != nil {
+		switch err := p.addIdleConnection(ctx); {
+		case errors.Is(err, ErrPoolExhausted):
+			// Callers have opened connections in the free places meanwhile.
+			p.logger.Debug("self_healing_replacement_not_needed")
+		case err != nil:
 			p.logger.Error("self_healing_replacement_failed",
 				slog.String("error", err.Error()))
 			return err
-		}
-
-		newPooledConn := &pooledConnection{
-			conn:      newConn,
-			createdAt: time.Now(),
-			lastUsed:  time.Now(),
-			isHealthy: true,
-			inUse:     false,
-		}
-
-		p.mu.Lock()
-		p.connections = append(p.connections, newPooledConn)
-		p.mu.Unlock()
-
-		// Return the new connection to the available pool
-		select {
-		case p.available <- newPooledConn:
-			atomic.AddInt32(&p.stats.IdleConnections, 1)
-			p.logger.Info("self_healing_replacement_created",
-				slog.String("new_connection_id", fmt.Sprintf("%p", newConn)))
 		default:
-			// Pool is full, close the new connection
-			if err := newConn.Close(); err != nil {
-				p.logger.Debug("replacement_connection_close_error",
-					slog.String("error", err.Error()))
-			}
+			p.logger.Info("self_healing_replacement_created")
 		}
 	}
 
@@ -1198,6 +1248,22 @@ func (p *ConnectionPool) recoverFromLeak(conn *pooledConnection) error {
 		slog.String("leaked_connection_id", fmt.Sprintf("%p", conn.conn)))
 
 	return nil
+}
+
+// claimLeak takes a connection that detectLeakedConnections reported out of the
+// checked-out connections, so that a late Put no longer finds it. It returns
+// false when the connection is no leak any more: while the monitor handled the
+// ones before it, the caller gave it back, and another caller may have checked
+// it out since, which starts its time anew.
+func (p *ConnectionPool) claimLeak(conn *pooledConnection) bool {
+	p.connMapMu.Lock()
+	defer p.connMapMu.Unlock()
+
+	if p.connMap[conn.conn] != conn || time.Since(conn.checkedOutAt) <= p.config.LeakEvictionThreshold {
+		return false
+	}
+	delete(p.connMap, conn.conn)
+	return true
 }
 
 // monitorLeaks runs periodically to detect and recover from connection leaks
@@ -1215,6 +1281,9 @@ func (p *ConnectionPool) monitorLeaks() {
 		slog.Int("count", len(leaked)))
 
 	for _, conn := range leaked {
+		if !p.claimLeak(conn) {
+			continue
+		}
 		if err := p.recoverFromLeak(conn); err != nil {
 			p.logger.Error("leak_recovery_failed",
 				slog.String("connection_id", fmt.Sprintf("%p", conn.conn)),

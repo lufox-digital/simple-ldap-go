@@ -1006,9 +1006,7 @@ func productionConfig() ldap.Config {
         Server: "ldaps://ldap.example.com:636",
         BaseDN: "dc=example,dc=com",
 
-        DialTimeout:  10 * time.Second,
-        ReadTimeout:  30 * time.Second,
-        WriteTimeout: 30 * time.Second,
+        DialTimeout: 10 * time.Second,
 
         Pool: &ldap.PoolConfig{
             MaxConnections:    100,

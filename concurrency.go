@@ -101,11 +101,17 @@ func DefaultWorkerPoolConfig() *WorkerPoolConfig {
 //	    }
 //	}
 func NewWorkerPool[T any](client *LDAP, config *WorkerPoolConfig) *WorkerPool[T] {
+	return newWorkerPoolContext[T](context.Background(), client, config)
+}
+
+// newWorkerPoolContext is NewWorkerPool with a parent for the context the work
+// items get: they end with parent or after config.Timeout.
+func newWorkerPoolContext[T any](parent context.Context, client *LDAP, config *WorkerPoolConfig) *WorkerPool[T] {
 	if config == nil {
 		config = DefaultWorkerPoolConfig()
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), config.Timeout) // #nosec G118 -- cancel is stored in WorkerPool.cancel and invoked by (*WorkerPool[T]).Close.
+	ctx, cancel := context.WithTimeout(parent, config.Timeout) // #nosec G118 -- cancel is stored in WorkerPool.cancel and invoked by (*WorkerPool[T]).Close.
 
 	pool := &WorkerPool[T]{
 		workerCount: config.WorkerCount,
@@ -176,13 +182,12 @@ func (p *WorkerPool[T]) worker(id int, failFast bool) {
 			case p.resultChan <- result:
 				// Result sent successfully
 			default:
-				// If can't send immediately, try one more time with context check and timeout
+				// The item may have been applied, so its result is not dropped
+				// when the pool has stopped. The timeout ends the wait for a
+				// caller that reads no results.
 				select {
 				case p.resultChan <- result:
 					// Result sent successfully
-				case <-p.ctx.Done():
-					// Context cancelled and couldn't send result
-					return
 				case <-time.After(workerResultTimeout):
 					// Timeout: couldn't send result, avoid goroutine leak
 					p.logger.Warn("worker_result_send_timeout",
@@ -850,7 +855,7 @@ func (co *ConcurrentLDAPOperations) BulkCreateUsers(ctx context.Context, users [
 				return err
 			})
 
-			errors[index] = err
+			errors[index] = matchContextErrors(err)
 		}(i, user)
 	}
 
@@ -878,10 +883,10 @@ func (co *ConcurrentLDAPOperations) BulkFindUsers(ctx context.Context, dns []str
 			})
 
 			if semErr != nil {
-				errors[index] = semErr
+				errors[index] = matchContextErrors(semErr)
 			} else {
 				users[index] = user
-				errors[index] = err
+				errors[index] = matchContextErrors(err)
 			}
 		}(i, dn)
 	}
@@ -904,7 +909,7 @@ func (co *ConcurrentLDAPOperations) BulkDeleteUsers(ctx context.Context, dns []s
 				return co.client.DeleteUserContext(ctx, userDN)
 			})
 
-			errors[index] = err
+			errors[index] = matchContextErrors(err)
 		}(i, dn)
 	}
 

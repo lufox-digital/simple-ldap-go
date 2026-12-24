@@ -46,12 +46,14 @@ type passwordWrite struct {
 // "Undefined Attribute Type"; they implement RFC 3062 Password Modify, which
 // additionally lets the server apply its configured hashing scheme instead of
 // storing whatever the client sends.
-func (l *LDAP) writePassword(c *ldap.Conn, w passwordWrite) error {
+func (l *LDAP) writePassword(ctx context.Context, c *ldap.Conn, w passwordWrite) error {
 	if !l.config.IsActiveDirectory {
-		_, err := c.PasswordModify(ldap.NewPasswordModifyRequest(w.userDN, w.oldPassword, w.newPassword))
-		return err
+		return writeWithContext(ctx, func() error {
+			_, err := c.PasswordModify(ldap.NewPasswordModifyRequest(w.userDN, w.oldPassword, w.newPassword))
+			return err
+		})
 	}
-	return c.Modify(buildADPasswordModify(w))
+	return modifyWithContext(ctx, c, buildADPasswordModify(w))
 }
 
 // buildADPasswordModify constructs the unicodePwd modify request for Active
@@ -110,6 +112,40 @@ func normalizeDNKey(dn string) string {
 	return b.String()
 }
 
+// authenticationAllowed asks the rate limiter, if there is one, whether key may
+// try to authenticate, and logs a refusal.
+func (l *LDAP) authenticationAllowed(key, operation string, account slog.Attr, clientIP string, start time.Time) bool {
+	if l.rateLimiter == nil || l.rateLimiter.CheckLimit(key) {
+		return true
+	}
+	l.logger.Warn("authentication_rate_limited",
+		slog.String("operation", operation),
+		account,
+		slog.String("client_ip_masked", maskSensitiveData(clientIP)),
+		slog.Duration("duration", time.Since(start)))
+	return false
+}
+
+// noConnection reports whether err, from the lookup of a user, means that the
+// client got no connection. That says nothing about the user, and another try
+// would wait as long again.
+func noConnection(err error) bool {
+	return errors.Is(err, ErrPoolExhausted) || errors.Is(err, ErrClientBindRejected) ||
+		errors.Is(err, context.DeadlineExceeded) || ldap.IsErrorWithCode(err, ldap.ErrorNetwork)
+}
+
+// recordAuthentication tells the rate limiter, if there is one, how an attempt
+// of key ended.
+func (l *LDAP) recordAuthentication(key string, err error) {
+	switch {
+	case l.rateLimiter == nil:
+	case err != nil:
+		l.rateLimiter.RecordFailure(key)
+	default:
+		l.rateLimiter.RecordSuccess(key)
+	}
+}
+
 // rebindPooledConnToService restores the service-account identity on a pooled
 // connection after a password check rebound it as the end user. A pooled
 // connection is reused by the next caller, so leaving it bound as the verified
@@ -124,7 +160,7 @@ func (l *LDAP) rebindPooledConnToService(ctx context.Context, c *ldap.Conn, oper
 	if err := l.bind(ctx, c, l.user, l.password); err != nil {
 		l.logger.Warn("connection_service_rebind_failed",
 			slog.String("operation", operation),
-			slog.String("error", err.Error()))
+			slog.String("error", l.clientBindError(err).Error()))
 		_ = c.Close()
 	}
 }
@@ -147,7 +183,7 @@ func (l *LDAP) warnCleartextPasswordWrite(operation, maskedUsername string) {
 		slog.String("username_masked", maskedUsername),
 		slog.String("server", l.config.Server),
 		slog.String("risk", "the new password is transmitted unencrypted"),
-		slog.String("recommendation", "use ldaps:// or StartTLS, or ensure the transport is otherwise encrypted"))
+		slog.String("recommendation", "use ldaps://, or ensure the transport is otherwise encrypted; the library does not support StartTLS"))
 }
 
 // CheckPasswordForSAMAccountName validates a user's password by attempting to bind with their credentials.
@@ -184,7 +220,7 @@ func (l *LDAP) CheckPasswordForSAMAccountName(sAMAccountName, password string) (
 // The identifier is validated per server type: sAMAccountName rules when
 // Config.IsActiveDirectory is set, relaxed uid rules (see ValidateUID) otherwise.
 // It is commonly used for login validation in Active Directory environments.
-func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAccountName, password string) (*User, error) {
+func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAccountName, password string) (user *User, err error) {
 	if err := l.validateAccountIdentifier(sAMAccountName); err != nil {
 		return nil, err
 	}
@@ -193,6 +229,7 @@ func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 	if err := l.checkContextCancellation(ctx, "CheckPasswordForSAMAccountName", sAMAccountName, "start"); err != nil {
 		return nil, ctx.Err()
 	}
+	defer func() { err = matchContextErrors(err) }()
 
 	start := time.Now()
 
@@ -218,43 +255,14 @@ func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 	clientIP := extractClientIP(ctx)
 
 	// Security monitoring: Check rate limiting before authentication attempt
-	if l.rateLimiter != nil {
-		if !l.rateLimiter.CheckLimit(rlKey) {
-			l.logger.Warn("authentication_rate_limited",
-				slog.String("operation", "CheckPasswordForSAMAccountName"),
-				slog.String("username_masked", maskedUsername),
-				slog.String("client_ip_masked", maskSensitiveData(clientIP)),
-				slog.Duration("duration", time.Since(start)))
-			return nil, fmt.Errorf("authentication blocked by rate limiting for user %s", sAMAccountName)
-		}
+	if !l.authenticationAllowed(rlKey, "CheckPasswordForSAMAccountName", slog.String("username_masked", maskedUsername), clientIP, start) {
+		return nil, fmt.Errorf("authentication blocked by rate limiting for user %s", sAMAccountName)
 	}
 
 	l.logger.Debug("authentication_attempt_sam_account",
 		slog.String("operation", "CheckPasswordForSAMAccountName"),
 		slog.String("username_masked", maskedUsername),
 		slog.String("client_ip_masked", maskSensitiveData(clientIP)))
-
-	c, err := l.GetConnectionContext(ctx)
-	if err != nil {
-		return nil, connectionError("SAM account", "authentication", err)
-	}
-	defer func() {
-		if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
-			l.logger.Debug("connection_close_error",
-				slog.String("operation", "CheckPasswordForSAMAccountName"),
-				slog.String("error", releaseErr.Error()))
-		}
-	}()
-
-	// Check for context cancellation before user lookup
-	select {
-	case <-ctx.Done():
-		l.logger.Debug("authentication_cancelled_before_user_lookup",
-			slog.String("username_masked", maskedUsername),
-			slog.String("error", ctx.Err().Error()))
-		return nil, fmt.Errorf("authentication cancelled for user %s: %w", sAMAccountName, WrapLDAPError("CheckPasswordForSAMAccountName", l.config.Server, ctx.Err()))
-	default:
-	}
 
 	// Timing attack mitigation: Always perform both user lookup and bind attempt
 	// to ensure constant time behavior regardless of whether user exists
@@ -270,42 +278,47 @@ func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 	default:
 	}
 
-	_, credPassword := creds.GetCredentials()
-	var bindErr error
-	var userDN string
-
-	if userLookupErr == nil {
-		// User exists - perform real bind
-		userDN = user.DN()
-		bindErr = l.bind(ctx, c, userDN, credPassword)
-	} else {
-		// User doesn't exist - perform dummy bind to maintain constant timing
-		// Use a predictable dummy DN that won't exist to ensure bind fails.
-		dummyDN := buildDummyBindDN(sAMAccountName, l.config.BaseDN)
-		_ = l.bind(ctx, c, dummyDN, credPassword) // Dummy bind for timing, ignore result
-		// Override bind error with user lookup error for proper error reporting
-		bindErr = userLookupErr
-		userDN = dummyDN
+	if noConnection(userLookupErr) {
+		return nil, connectionError(samAccountOperation, "authentication", userLookupErr)
 	}
+
+	// The lookup has given its connection back, so the check never holds one
+	// while it waits for another.
+	c, err := l.GetConnectionContext(ctx)
+	if err != nil {
+		return nil, connectionError(samAccountOperation, "authentication", err)
+	}
+	defer func() {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
+			l.logger.Debug("connection_close_error",
+				slog.String("operation", "CheckPasswordForSAMAccountName"),
+				slog.String("error", releaseErr.Error()))
+		}
+	}()
+
+	_, credPassword := creds.GetCredentials()
+
+	// An unknown user gets a bind as well, to maintain constant timing. Its DN is
+	// a predictable one that does not exist, so that bind fails.
+	userDN := buildDummyBindDN(sAMAccountName, l.config.BaseDN)
+	if userLookupErr == nil {
+		userDN = user.DN()
+	}
+	err = userBindError(l.bind(ctx, c, userDN, credPassword))
 
 	// The verification bind above re-authenticated this connection as the end
 	// user (or the dummy identity); restore the service-account bind before it
 	// returns to the pool (#213).
 	l.rebindPooledConnToService(ctx, c, "CheckPasswordForSAMAccountName")
 
-	err = bindErr
+	errorType := "bind_failed"
+	if userLookupErr != nil {
+		// The lookup is what failed, whatever the dummy bind returned.
+		err, errorType = userLookupErr, "user_lookup_failed"
+	}
+	l.recordAuthentication(rlKey, err)
+
 	if err != nil {
-		// Security monitoring: Record authentication failure
-		if l.rateLimiter != nil {
-			l.rateLimiter.RecordFailure(rlKey)
-		}
-
-		// Determine error type for logging
-		errorType := "bind_failed"
-		if userLookupErr != nil {
-			errorType = "user_lookup_failed"
-		}
-
 		l.logger.Warn("authentication_failed",
 			slog.String("operation", "CheckPasswordForSAMAccountName"),
 			slog.String("username_masked", maskedUsername),
@@ -319,11 +332,6 @@ func (l *LDAP) CheckPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 
 		// Return consistent error message regardless of whether user exists
 		return nil, authenticationError("user", sAMAccountName, ldapErr)
-	}
-
-	// Security monitoring: Record authentication success
-	if l.rateLimiter != nil {
-		l.rateLimiter.RecordSuccess(rlKey)
 	}
 
 	l.logger.Info("authentication_successful",
@@ -365,7 +373,8 @@ func (l *LDAP) CheckPasswordForDN(dn, password string) (*User, error) {
 //     or context cancellation error
 //
 // This method is useful when you already have the user's DN and want to validate their password.
-func (l *LDAP) CheckPasswordForDNContext(ctx context.Context, dn, password string) (*User, error) {
+func (l *LDAP) CheckPasswordForDNContext(ctx context.Context, dn, password string) (user *User, err error) {
+	defer func() { err = matchContextErrors(err) }()
 	start := time.Now()
 
 	// Create secure credential for password handling (use DN as identifier)
@@ -391,43 +400,14 @@ func (l *LDAP) CheckPasswordForDNContext(ctx context.Context, dn, password strin
 	clientIP := extractClientIP(ctx)
 
 	// Security monitoring: Check rate limiting before authentication attempt
-	if l.rateLimiter != nil {
-		if !l.rateLimiter.CheckLimit(rlKey) {
-			l.logger.Warn("authentication_rate_limited",
-				slog.String("operation", "CheckPasswordForDN"),
-				slog.String("dn_masked", maskedDN),
-				slog.String("client_ip_masked", maskSensitiveData(clientIP)),
-				slog.Duration("duration", time.Since(start)))
-			return nil, fmt.Errorf("authentication blocked by rate limiting for DN %s", dn)
-		}
+	if !l.authenticationAllowed(rlKey, "CheckPasswordForDN", slog.String("dn_masked", maskedDN), clientIP, start) {
+		return nil, fmt.Errorf("authentication blocked by rate limiting for DN %s", dn)
 	}
 
 	l.logger.Debug("authentication_attempt_dn",
 		slog.String("operation", "CheckPasswordForDN"),
 		slog.String("dn_masked", maskedDN),
 		slog.String("client_ip_masked", maskSensitiveData(clientIP)))
-
-	c, err := l.GetConnectionContext(ctx)
-	if err != nil {
-		return nil, connectionError("DN", "authentication", err)
-	}
-	defer func() {
-		if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
-			l.logger.Debug("connection_close_error",
-				slog.String("operation", "CheckPasswordForDN"),
-				slog.String("error", releaseErr.Error()))
-		}
-	}()
-
-	// Check for context cancellation before user lookup
-	select {
-	case <-ctx.Done():
-		l.logger.Debug("authentication_cancelled_before_user_lookup",
-			slog.String("dn_masked", maskedDN),
-			slog.String("error", ctx.Err().Error()))
-		return nil, fmt.Errorf("authentication cancelled for DN %s: %w", dn, WrapLDAPError("CheckPasswordForDN", l.config.Server, ctx.Err()))
-	default:
-	}
 
 	// Timing attack mitigation (#219): always follow the lookup with a bind and
 	// the service rebind so existent and non-existent DNs take the same number
@@ -443,6 +423,24 @@ func (l *LDAP) CheckPasswordForDNContext(ctx context.Context, dn, password strin
 		return nil, fmt.Errorf("authentication cancelled before bind for DN %s: %w", dn, WrapLDAPError("CheckPasswordForDN", l.config.Server, ctx.Err()))
 	default:
 	}
+
+	if noConnection(userLookupErr) {
+		return nil, connectionError("DN", "authentication", userLookupErr)
+	}
+
+	// The lookup has given its connection back, so the check never holds one
+	// while it waits for another.
+	c, err := l.GetConnectionContext(ctx)
+	if err != nil {
+		return nil, connectionError("DN", "authentication", err)
+	}
+	defer func() {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
+			l.logger.Debug("connection_close_error",
+				slog.String("operation", "CheckPasswordForDN"),
+				slog.String("error", releaseErr.Error()))
+		}
+	}()
 
 	_, credPassword := creds.GetCredentials()
 	if userLookupErr != nil {
@@ -464,7 +462,7 @@ func (l *LDAP) CheckPasswordForDNContext(ctx context.Context, dn, password strin
 		return nil, fmt.Errorf("failed to find user by DN %s: %w", dn, userLookupErr)
 	}
 
-	err = l.bind(ctx, c, user.DN(), credPassword)
+	err = userBindError(l.bind(ctx, c, user.DN(), credPassword))
 
 	// Restore the service-account bind before release; the verification result
 	// is kept in err (#213).
@@ -573,6 +571,7 @@ func (l *LDAP) ChangePasswordForSAMAccountName(sAMAccountName, oldPassword, newP
 // The password change uses the Microsoft-specific unicodePwd attribute with proper UTF-16LE encoding.
 // Reference: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-adts/6e803168-f140-4d23-b2d3-c3a8ab5917d2
 func (l *LDAP) ChangePasswordForSAMAccountNameContext(ctx context.Context, sAMAccountName, oldPassword, newPassword string) (err error) {
+	defer func() { err = matchContextErrors(err) }()
 	start := time.Now()
 
 	if err := l.validateAccountIdentifier(sAMAccountName); err != nil {
@@ -666,10 +665,10 @@ func (l *LDAP) ChangePasswordForSAMAccountNameContext(ctx context.Context, sAMAc
 
 	c, err := l.GetConnectionContext(ctx)
 	if err != nil {
-		return connectionError("SAM account", "password change", err)
+		return connectionError(samAccountOperation, "password change", err)
 	}
 	defer func() {
-		if releaseErr := l.ReleaseConnection(c); releaseErr != nil {
+		if releaseErr := l.releaseConnectionContext(ctx, c); releaseErr != nil {
 			l.logger.Debug("connection_close_error",
 				slog.String("operation", "ChangePasswordForSAMAccountName"),
 				slog.String("error", releaseErr.Error()))
@@ -703,22 +702,23 @@ func (l *LDAP) ChangePasswordForSAMAccountNameContext(ctx context.Context, sAMAc
 				slog.String("error", bindErr.Error()),
 				slog.Duration("duration", time.Since(start)))
 
-			ldapErr := NewLDAPError("ChangePasswordForSAMAccountName", l.config.Server, bindErr).
+			ldapErr := NewLDAPError("ChangePasswordForSAMAccountName", l.config.Server, userBindError(bindErr)).
 				WithDN(userDN).WithContext("samAccountName", sAMAccountName)
 
 			return fmt.Errorf("failed to authenticate user %s for password change: %w", sAMAccountName, ldapErr)
 		}
-		defer func() { _ = userConn.Close() }()
+		defer closeBounded(userConn)
 		writeConn = userConn
 	}
 
-	err = l.writePassword(writeConn, passwordWrite{
+	err = l.writePassword(ctx, writeConn, passwordWrite{
 		userDN:      userDN,
 		oldEncoded:  oldEncoded,
 		newEncoded:  newEncoded,
 		oldPassword: oldPlain,
 		newPassword: newPlain,
 	})
+	l.dropCached("ChangePasswordForSAMAccountName", userDN)
 	if err != nil {
 		l.logger.Error("password_change_failed",
 			slog.String("operation", "ChangePasswordForSAMAccountName"),
@@ -774,7 +774,8 @@ func (l *LDAP) ResetPasswordForSAMAccountName(sAMAccountName, newPassword string
 }
 
 // ResetPasswordForSAMAccountNameContext performs an administrative password reset with context support.
-func (l *LDAP) ResetPasswordForSAMAccountNameContext(ctx context.Context, sAMAccountName, newPassword string) error {
+func (l *LDAP) ResetPasswordForSAMAccountNameContext(ctx context.Context, sAMAccountName, newPassword string) (err error) {
+	defer func() { err = matchContextErrors(err) }()
 	if err := l.validateAccountIdentifier(sAMAccountName); err != nil {
 		return err
 	}
@@ -845,18 +846,19 @@ func (l *LDAP) ResetPasswordForSAMAccountNameContext(ctx context.Context, sAMAcc
 	// Get connection with context
 	c, err := l.GetConnectionContext(ctx)
 	if err != nil {
-		return connectionError("SAM account", "password reset", err)
+		return connectionError(samAccountOperation, "password reset", err)
 	}
-	defer func() { _ = l.ReleaseConnection(c) }()
+	defer func() { _ = l.releaseConnectionContext(ctx, c) }()
 
 	// Empty old password marks this as an administrative reset: authorised by the
 	// rights of the bound service account, not by knowledge of the current secret.
 	userDN := user.DN()
-	err = l.writePassword(c, passwordWrite{
+	err = l.writePassword(ctx, c, passwordWrite{
 		userDN:      userDN,
 		newEncoded:  newEncoded,
 		newPassword: newPassword,
 	})
+	l.dropCached("ResetPasswordForSAMAccountName", userDN)
 	if err != nil {
 		l.logger.Error("password_reset_modify_failed",
 			slog.String("operation", "ResetPasswordForSAMAccountName"),

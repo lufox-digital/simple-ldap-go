@@ -118,32 +118,11 @@ func (l *LDAP) EnableComputerContext(ctx context.Context, dn string) error {
 // unit tests without an LDAP server. updateUACBit itself only
 // orchestrates conn → search → classify → apply → modify and is
 // covered by the offline-server connection-error test in disable_test.go.
-func (l *LDAP) updateUACBit(ctx context.Context, dn string, bit uint32, set bool, notFoundErr error) error {
-	conn, err := l.GetConnectionContext(ctx)
+func (l *LDAP) updateUACBit(ctx context.Context, dn string, bit uint32, set bool, notFoundErr error) (err error) {
+	defer func() { err = matchContextErrors(err) }()
+	entry, err := l.readUAC(ctx, dn, notFoundErr)
 	if err != nil {
-		return connectionError("modify", "uac", err)
-	}
-	defer func() {
-		l.logConnectionReleaseError("updateUACBit", l.ReleaseConnection(conn))
-	}()
-
-	searchReq := ldap.NewSearchRequest(
-		dn,
-		ldap.ScopeBaseObject,
-		ldap.NeverDerefAliases,
-		1, 0, false,
-		"(objectClass=*)",
-		[]string{"userAccountControl"},
-		nil,
-	)
-
-	// Single base-object lookup — Search rather than SearchWithPaging
-	// because there is at most one entry by definition (ScopeBaseObject
-	// + SizeLimit=1) and paging adds an unnecessary control round-trip.
-	sr, searchErr := conn.Search(searchReq)
-	entry, mapErr := classifyUACSearchResult(sr, searchErr, dn, notFoundErr, l.config.Server)
-	if mapErr != nil {
-		return mapErr
+		return err
 	}
 
 	_, next, changed, applyErr := applyUACBitToEntry(entry, bit, set)
@@ -159,6 +138,35 @@ func (l *LDAP) updateUACBit(ctx context.Context, dn string, bit uint32, set bool
 	return l.ModifyUserContext(ctx, dn, map[string][]string{
 		"userAccountControl": {strconv.FormatUint(uint64(next), 10)},
 	})
+}
+
+// readUAC reads the entry dn with its userAccountControl. It gives its connection
+// back before it returns, so that updateUACBit does not hold one while
+// ModifyUserContext waits for another.
+func (l *LDAP) readUAC(ctx context.Context, dn string, notFoundErr error) (*ldap.Entry, error) {
+	conn, err := l.GetConnectionContext(ctx)
+	if err != nil {
+		return nil, connectionError("modify", "uac", err)
+	}
+	defer func() {
+		l.logConnectionReleaseError("updateUACBit", l.releaseConnectionContext(ctx, conn))
+	}()
+
+	searchReq := ldap.NewSearchRequest(
+		dn,
+		ldap.ScopeBaseObject,
+		ldap.NeverDerefAliases,
+		1, 0, false,
+		"(objectClass=*)",
+		[]string{"userAccountControl"},
+		nil,
+	)
+
+	// Single base-object lookup — Search rather than SearchWithPaging
+	// because there is at most one entry by definition (ScopeBaseObject
+	// + SizeLimit=1) and paging adds an unnecessary control round-trip.
+	sr, searchErr := boundedSearch(ctx, conn)(searchReq)
+	return classifyUACSearchResult(sr, searchErr, dn, notFoundErr, l.config.Server)
 }
 
 // logConnectionReleaseError emits a debug log line when releasing a

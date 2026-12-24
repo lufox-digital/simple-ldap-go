@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"log/slog"
 	"net"
@@ -275,7 +276,13 @@ func EscapeFilterValue(value string) string {
 }
 
 // ValidateSAMAccountName validates sAMAccountName format
+//
+// The error matches ErrInvalidAccountName.
 func ValidateSAMAccountName(sam string) error {
+	return invalidAccountName(checkSAMAccountName(sam))
+}
+
+func checkSAMAccountName(sam string) error {
 	if sam == "" {
 		return fmt.Errorf("sAMAccountName cannot be empty")
 	}
@@ -322,7 +329,13 @@ func ValidateSAMAccountName(sam string) error {
 // restrictions — no 20-character limit, digits may lead, "@" and "." are
 // legal — so only injection- and DoS-relevant properties are checked here.
 // Filter and DN values are additionally escaped at query time.
+//
+// The error matches ErrInvalidAccountName.
 func ValidateUID(uid string) error {
+	return invalidAccountName(checkUID(uid))
+}
+
+func checkUID(uid string) error {
 	if uid == "" {
 		return fmt.Errorf("uid cannot be empty")
 	}
@@ -353,6 +366,21 @@ func ValidateUID(uid string) error {
 	}
 
 	return nil
+}
+
+// accountNameError makes the refusal of an account name match
+// ErrInvalidAccountName and keeps its message.
+type accountNameError struct{ error }
+
+func (e accountNameError) Unwrap() []error {
+	return []error{ErrInvalidAccountName, e.error}
+}
+
+func invalidAccountName(err error) error {
+	if err == nil {
+		return nil
+	}
+	return accountNameError{err}
 }
 
 // validateAccountIdentifier validates a user account identifier according to
@@ -596,19 +624,24 @@ type TLSConfig struct {
 	// Certificates specifies client certificates
 	Certificates []tls.Certificate
 
-	// RootCAs specifies custom root CAs
+	// RootCAs holds the certificates of the CAs to trust, in PEM form, instead
+	// of the system's CAs. It holds the certificates themselves, not file names.
 	RootCAs []string
 }
 
-// SecurityConfig contains security-related configuration options
+// SecurityConfig describes a set of security settings for an application's own
+// use. The library does not read it: Config has no field for it, and none of
+// its values is enforced. Set the TLS configuration in Config.TLSConfig, the
+// limit of a dial in Config.DialTimeout, and use an ldaps:// server for
+// encrypted connections.
 type SecurityConfig struct {
 	// TLSConfig specifies custom TLS configuration for LDAPS connections
 	TLSConfig *tls.Config
 
-	// RequireSecureConnection forces the use of LDAPS (TLS encryption)
+	// RequireSecureConnection states that only ldaps:// is acceptable
 	RequireSecureConnection bool
 
-	// DisableTLSVerification disables TLS certificate verification (INSECURE - use only for testing)
+	// DisableTLSVerification states that certificates are not verified (INSECURE - only for testing)
 	DisableTLSVerification bool
 
 	// ConnectionTimeout specifies the timeout for establishing connections
@@ -620,20 +653,21 @@ type SecurityConfig struct {
 	// WriteTimeout specifies the timeout for write operations
 	WriteTimeout time.Duration
 
-	// MaxPasswordLength limits the maximum password length for security
+	// MaxPasswordLength states the maximum password length
 	MaxPasswordLength int
 
-	// RequireStrongPasswords enforces strong password requirements
+	// RequireStrongPasswords states that weak passwords are not acceptable
 	RequireStrongPasswords bool
 
-	// EnableAuditLogging enables detailed security audit logging
+	// EnableAuditLogging states that security events are logged in detail
 	EnableAuditLogging bool
 
 	// AuditLogLevel specifies the minimum log level for audit events
 	AuditLogLevel slog.Level
 }
 
-// DefaultSecurityConfig returns a SecurityConfig with secure defaults
+// DefaultSecurityConfig returns a SecurityConfig with secure values. It
+// configures no client, see SecurityConfig.
 func DefaultSecurityConfig() *SecurityConfig {
 	return &SecurityConfig{
 		RequireSecureConnection: true,
@@ -683,6 +717,8 @@ type RateLimiterEntry struct {
 	FirstAttempt time.Time
 	LastAttempt  time.Time
 	LockedUntil  time.Time
+
+	countedSince time.Time // when Attempts last began anew
 }
 
 // RateLimiterMetrics provides statistics about rate limiting
@@ -760,6 +796,7 @@ func (rl *RateLimiter) CheckLimit(identifier string) bool {
 			Attempts:     1,
 			FirstAttempt: now,
 			LastAttempt:  now,
+			countedSince: now,
 		}
 		rl.metrics.TotalAttempts++
 		return true
@@ -780,6 +817,7 @@ func (rl *RateLimiter) CheckLimit(identifier string) bool {
 		entry.FirstAttempt = now
 		entry.LastAttempt = now
 		entry.LockedUntil = time.Time{}
+		entry.countedSince = now
 		rl.metrics.TotalAttempts++
 		return true
 	}
@@ -817,6 +855,7 @@ func (rl *RateLimiter) RecordSuccess(identifier string) {
 	if entry, exists := rl.entries[identifier]; exists {
 		entry.Attempts = 0
 		entry.LockedUntil = time.Time{}
+		entry.countedSince = time.Now()
 	}
 }
 
@@ -826,6 +865,28 @@ func (rl *RateLimiter) RecordFailure(identifier string) {
 	defer rl.mutex.Unlock()
 
 	rl.metrics.FailedAuth++
+}
+
+// RecordAborted takes back an attempt that CheckLimit allowed and that ended
+// without an answer about the password, for example because the directory was
+// not available. It does not end a lockout.
+//
+// admitted is the time right after CheckLimit returned true. The attempt is not
+// taken back when the count has begun anew since then, because the window
+// expired or a login succeeded: it is not part of the present count.
+//
+// Call it when the attempt failed on the side of the directory, which includes a
+// deadline of the request that passed without an answer. Do not call it when the
+// request was cancelled (context.Canceled): the client controls that, the
+// directory may have checked the password by then, and a client that cancels its
+// requests would never reach the limit.
+func (rl *RateLimiter) RecordAborted(identifier string, admitted time.Time) {
+	rl.mutex.Lock()
+	defer rl.mutex.Unlock()
+
+	if entry, exists := rl.entries[identifier]; exists && entry.Attempts > 0 && !entry.countedSince.After(admitted) {
+		entry.Attempts--
+	}
 }
 
 // GetMetrics returns current rate limiter metrics
@@ -1144,6 +1205,11 @@ func ValidateTLSConfig(config *tls.Config) error {
 		return fmt.Errorf("InsecureSkipVerify is enabled - this is insecure")
 	}
 
+	// An empty pool trusts no server; nil means the system's CAs
+	if config.RootCAs != nil && config.RootCAs.Equal(x509.NewCertPool()) {
+		return fmt.Errorf("RootCAs holds no certificate")
+	}
+
 	// Validate cipher suites if specified
 	if len(config.CipherSuites) > 0 {
 		secureCiphers := map[uint16]bool{
@@ -1169,7 +1235,9 @@ func ValidateTLSConfig(config *tls.Config) error {
 	return nil
 }
 
-// CreateSecureTLSConfig creates a secure TLS configuration from TLSConfig
+// CreateSecureTLSConfig creates a secure TLS configuration from TLSConfig. An
+// entry of RootCAs without a PEM certificate adds no trust. When no entry has
+// one, the configuration trusts no server, and ValidateTLSConfig refuses it.
 func CreateSecureTLSConfig(cfg *TLSConfig) *tls.Config {
 	if cfg == nil {
 		return &tls.Config{
@@ -1191,6 +1259,13 @@ func CreateSecureTLSConfig(cfg *TLSConfig) *tls.Config {
 		InsecureSkipVerify: cfg.InsecureSkipVerify, // #nosec G402 -- user-configurable
 		ServerName:         cfg.ServerName,
 		Certificates:       cfg.Certificates,
+	}
+
+	if len(cfg.RootCAs) > 0 {
+		tlsConfig.RootCAs = x509.NewCertPool()
+		for _, ca := range cfg.RootCAs {
+			tlsConfig.RootCAs.AppendCertsFromPEM([]byte(ca))
+		}
 	}
 
 	// Set secure defaults if not specified

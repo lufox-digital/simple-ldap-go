@@ -31,6 +31,7 @@ type LDAP struct {
 	circuitBreaker   *CircuitBreaker
 	operationTimeout time.Duration // Limit for a connection setup and for a bind (set via WithTimeout or WithConnectionOptions)
 	policies         *policyCache  // memoised ppolicy pwdMaxAge per policy DN
+	userCredentials  bool          // user and password are those of a user (set by WithUserCredentials)
 }
 
 // Config contains the configuration for LDAP connections
@@ -58,10 +59,36 @@ type Config struct {
 	// Directory reports expiry per user without it. Empty means expiry is
 	// reported as unknown rather than guessed.
 	PasswordPolicyDN string
-	TLSConfig        *tls.Config
-	DialTimeout      time.Duration
-	ReadTimeout      time.Duration
-	WriteTimeout     time.Duration
+
+	// TLSConfig applies to every ldaps:// connection of the client. Nil means
+	// the defaults of crypto/tls, which trust the system's CAs. A TLS
+	// configuration from WithTLS, WithDialOptions or DialOptions replaces it as
+	// a whole. An ldap:// connection is not encrypted, with or without it.
+	//
+	// The client reads the configuration at every dial, also in the
+	// background, so do not change it after New. New logs a warning when it
+	// sets InsecureSkipVerify.
+	TLSConfig *tls.Config
+
+	// DialTimeout ends the dial, with the TLS handshake for ldaps://. Zero means
+	// 60 seconds. A dial whose context is cancelled before its deadline keeps
+	// its socket until then, although the caller no longer waits. WithTimeout, WithConnectionOptions and a net.Dialer in
+	// DialOptions set their own limit, which comes before this one. The bind is
+	// limited by the operation timeout of WithTimeout and by PoolConfig's
+	// ConnectionTimeout.
+	DialTimeout time.Duration
+
+	// ReadTimeout is not read; setting it has no effect.
+	//
+	// Deprecated: pass a context with a deadline to the Context variant of an
+	// operation.
+	ReadTimeout time.Duration
+
+	// WriteTimeout is not read; setting it has no effect.
+	//
+	// Deprecated: pass a context with a deadline to the Context variant of an
+	// operation.
+	WriteTimeout time.Duration
 
 	// Additional configuration options
 	Pool        *PoolConfig
@@ -72,6 +99,8 @@ type Config struct {
 	DialOptions []ldap.DialOpt
 	// dialer is the one setDialTimeout added to DialOptions last.
 	dialer *net.Dialer
+	// optionTLS is the configuration WithTLS added to DialOptions last.
+	optionTLS *tls.Config
 
 	// SearchPageSize is the page size of the paged searches behind
 	// FindUsers, FindGroups and FindComputers and their Context variants,
@@ -88,7 +117,10 @@ type Config struct {
 
 	// SkipConnectionCheck stops New from dialling the server to verify it is
 	// reachable. The client is returned without that round trip, and the first
-	// real operation is what finds out whether the directory answers.
+	// real operation is what finds out whether the directory answers. The
+	// credentials are not checked either, so do not set it for a client whose
+	// creation decides whether a user may sign in. LDAP.WithCredentials checks
+	// them in any case.
 	//
 	// It is meant for tests that construct a client without a directory, and
 	// for callers who want initialization not to block on the network. It does
@@ -195,6 +227,8 @@ func New(config Config, username, password string, opts ...Option) (*LDAP, error
 			slog.String("hint", "no cache and no metrics: set EnableCache, EnableMetrics or EnableOptimizations to enable them"))
 	}
 
+	client.warnUnverifiedCertificate()
+
 	// Initialize cache if enabled.
 	// config.Cache may have been set by the caller or by a WithCache option
 	// applied above; client.config is &config, so both land in the same struct.
@@ -264,6 +298,7 @@ func New(config Config, username, password string, opts ...Option) (*LDAP, error
 				slog.String("server", config.Server),
 				slog.String("error", err.Error()),
 				slog.Duration("duration", time.Since(start)))
+			client.closeAfterFailedNew()
 			return nil, fmt.Errorf("failed to initialize LDAP client: %w", err)
 		}
 	}
@@ -273,6 +308,15 @@ func New(config Config, username, password string, opts ...Option) (*LDAP, error
 		slog.Duration("duration", time.Since(start)))
 
 	return client, nil
+}
+
+// closeAfterFailedNew ends the background goroutines of the cache, the pool and
+// the performance monitor of a client that New does not return.
+func (l *LDAP) closeAfterFailedNew() {
+	if err := l.Close(); err != nil {
+		l.logger.Debug("ldap_client_close_error",
+			slog.String("error", err.Error()))
+	}
 }
 
 // cacheConfigFor resolves the cache configuration the client builds its cache
@@ -311,10 +355,9 @@ func performanceConfigFor(config Config) *PerformanceConfig {
 	return perfConfig
 }
 
-// poolConfigFor copies the caller's pool configuration. NewConnectionPool
-// writes its defaults into whatever it is handed, so a caller who set only
-// MaxConnections would find the remaining fields filled in behind their back.
-// A nil config means no pool and is passed through unchanged.
+// poolConfigFor copies the caller's pool configuration, so that neither the
+// defaults of the pool nor the client's limits are written into it. A nil config
+// means no pool and is passed through unchanged.
 func poolConfigFor(poolConfig *PoolConfig) *PoolConfig {
 	if poolConfig == nil {
 		return nil
@@ -345,7 +388,7 @@ func (l *LDAP) GetConnectionContext(ctx context.Context) (*ldap.Conn, error) {
 				slog.String("server", l.config.Server),
 				slog.String("error", err.Error()),
 				slog.Duration("duration", time.Since(start)))
-			return nil, fmt.Errorf("failed to get connection from pool: %w", err)
+			return nil, bareContextError(ctx, fmt.Errorf("failed to get connection from pool: %w", l.clientBindError(err)))
 		}
 
 		l.logger.Debug("connection_retrieved_from_pool",
@@ -356,7 +399,17 @@ func (l *LDAP) GetConnectionContext(ctx context.Context) (*ldap.Conn, error) {
 	}
 
 	// Create direct connection without pool
-	return l.createDirectConnection(ctx)
+	conn, err := l.createDirectConnection(ctx)
+	return conn, bareContextError(ctx, err)
+}
+
+// bareContextError returns the error of ctx itself when err comes from the end
+// of ctx, because callers compare it with ==, and err otherwise.
+func bareContextError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+		return ctxErr
+	}
+	return err
 }
 
 // GetConnectionProtected returns a new LDAP connection with circuit breaker protection.
@@ -447,6 +500,11 @@ func (l *LDAP) GetPerformanceStats() PerformanceStats {
 // while maintaining the same configuration and connection settings, including
 // the operation timeout.
 //
+// It always checks the credentials with a bind, also when this client was
+// created with Config.SkipConnectionCheck: it returns a client only when the
+// directory accepts them. A refusal is an authentication error (see
+// IsAuthenticationError).
+//
 // Parameters:
 //   - dn: The distinguished name (DN) for the new credentials
 //   - password: The password for the new credentials
@@ -455,7 +513,9 @@ func (l *LDAP) GetPerformanceStats() PerformanceStats {
 //   - *LDAP: A new LDAP client authenticated with the provided credentials
 //   - error: Any error encountered during client creation
 func (l *LDAP) WithCredentials(dn, password string) (*LDAP, error) {
-	return New(*l.config, dn, password, func(client *LDAP) {
+	config := *l.config
+	config.SkipConnectionCheck = false
+	return New(config, dn, password, WithUserCredentials(), func(client *LDAP) {
 		client.operationTimeout = l.operationTimeout
 	})
 }
@@ -478,13 +538,26 @@ func (l *LDAP) WithCredentials(dn, password string) (*LDAP, error) {
 //	}
 //	defer l.ReleaseConnection(conn)
 func (l *LDAP) ReleaseConnection(conn *ldap.Conn) error {
+	return l.releaseConnectionContext(context.Background(), conn)
+}
+
+// releaseConnectionContext is ReleaseConnection for an operation that was
+// limited by ctx: the pool's health check ends with it. When ctx has ended, a
+// request the server has not answered may still be on the wire. The connection
+// is closed first then: that ends a goroutine that still waits for the answer,
+// and the pool drops a closed connection.
+func (l *LDAP) releaseConnectionContext(ctx context.Context, conn *ldap.Conn) error {
 	if conn == nil {
 		return nil
 	}
 
+	if ctx.Err() != nil {
+		closeBounded(conn)
+	}
+
 	// If connection pool exists, return connection to pool
 	if l.connPool != nil {
-		if err := l.connPool.Put(conn); err != nil {
+		if err := l.connPool.putContext(ctx, conn); err != nil {
 			l.logger.Debug("connection_pool_return_error",
 				slog.String("error", err.Error()))
 			// If Put fails, close the connection directly
@@ -510,6 +583,22 @@ func (l *LDAP) ReleaseConnection(conn *ldap.Conn) error {
 // Cache is enabled via either EnableCache or EnableOptimizations config flags.
 func (l *LDAP) cacheEnabled() bool {
 	return (l.config.EnableCache || l.config.EnableOptimizations) && l.cache != nil
+}
+
+// dropCached removes the cached objects with the given DNs after a write that
+// was sent. It does not depend on the outcome of the write: without an answer
+// the server may have applied it, and the object is read again at the cost of
+// one search.
+func (l *LDAP) dropCached(operation string, dns ...string) {
+	if !l.cacheEnabled() {
+		return
+	}
+	for _, dn := range dns {
+		l.logger.Debug("cache_invalidated_on_write",
+			slog.String("operation", operation),
+			slog.String("dn", dn),
+			slog.Int("keys_deleted", l.cache.InvalidateByPrimaryKey(dn)))
+	}
 }
 
 // Close closes the LDAP client and cleans up resources.
@@ -721,7 +810,23 @@ func (l *LDAP) BulkFindUsersBySAMAccountName(ctx context.Context, samAccountName
 // createDirectConnection creates a new LDAP connection without using the pool,
 // bound as the client's configured service account.
 func (l *LDAP) createDirectConnection(ctx context.Context) (*ldap.Conn, error) {
-	return l.dialAndBind(ctx, l.user, l.password)
+	conn, err := l.dialAndBind(ctx, l.user, l.password)
+	return conn, l.clientBindError(err)
+}
+
+// clientBindError makes err, from opening a connection with the client's own
+// credentials, match ErrClientBindRejected when the directory has answered the
+// bind with a refusal. The codes from ErrorNetwork on are go-ldap's own. With
+// the credentials of a user, it is userBindError.
+func (l *LDAP) clientBindError(err error) error {
+	if l.userCredentials {
+		return userBindError(err)
+	}
+	refusal, ok := errors.AsType[*ldap.Error](err)
+	if !ok || refusal.ResultCode >= ldap.ErrorNetwork {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrClientBindRejected, err)
 }
 
 // dialAndBind creates a new unpooled connection bound as the given identity.

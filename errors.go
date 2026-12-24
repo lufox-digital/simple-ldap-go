@@ -109,10 +109,10 @@ func WrapLDAPError(op, server string, err error) error {
 
 	// Handle context errors
 	if errors.Is(err, ErrContextCancelled) || errors.Is(err, context.Canceled) {
-		return fmt.Errorf("%s: %w", op, ErrContextCancelled)
+		return matchContextErrors(fmt.Errorf("%s: %w", op, ErrContextCancelled))
 	}
 	if errors.Is(err, ErrContextDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("%s: %w", op, ErrContextDeadlineExceeded)
+		return matchContextErrors(fmt.Errorf("%s: %w", op, ErrContextDeadlineExceeded))
 	}
 
 	// Handle LDAP-specific errors
@@ -122,6 +122,37 @@ func WrapLDAPError(op, server string, err error) error {
 
 	// Default wrapping for other errors
 	return NewLDAPError(op, server, err)
+}
+
+// contextError is the error of an ended context with the counterpart it does
+// not match by itself. Its text is that of the error.
+type contextError struct {
+	error
+	counterpart error
+}
+
+// Unwrap returns both errors, so errors.Is and errors.As search both.
+func (e *contextError) Unwrap() []error {
+	return []error{e.error, e.counterpart}
+}
+
+// matchContextErrors makes the error of an ended context match the standard
+// library's error and this library's own. Any other error, and nil, is returned
+// as it is.
+func matchContextErrors(err error) error {
+	for _, pair := range [][2]error{
+		{context.DeadlineExceeded, ErrContextDeadlineExceeded},
+		{context.Canceled, ErrContextCancelled},
+	} {
+		standard, own := errors.Is(err, pair[0]), errors.Is(err, pair[1])
+		if standard && !own {
+			return &contextError{err, pair[1]}
+		}
+		if own && !standard {
+			return &contextError{err, pair[0]}
+		}
+	}
+	return err
 }
 
 // classifyLDAPError classifies LDAP errors and maps them to specific error types.
@@ -186,23 +217,66 @@ func ExtractOperation(err error) string {
 	return enhancedErr.Op
 }
 
-// GetLDAPResultCode extracts the LDAP result code from an error.
+// GetLDAPResultCode extracts the LDAP result code from an error: the one set on
+// an LDAPError, otherwise the one of a go-ldap error that err wraps.
 // Returns 0 if no LDAP result code is available.
 func GetLDAPResultCode(err error) int {
-	enhancedErr, ok := errors.AsType[*LDAPError](err)
-	if !ok {
-		return 0
+	if enhancedErr, ok := errors.AsType[*LDAPError](err); ok && enhancedErr.Code != 0 {
+		return enhancedErr.Code
 	}
-	return enhancedErr.Code
+	if ldapErr, ok := errors.AsType[*ldap.Error](err); ok {
+		return int(ldapErr.ResultCode)
+	}
+	return 0
 }
 
-// IsAuthenticationError checks if an error is related to authentication.
+// IsAuthenticationError checks if an error is related to authentication: a
+// wrong password, an account that may not log in, or a password that the
+// directory's policy refuses. It is false for an unknown user, whose password
+// check returns ErrUserNotFound, and when the directory refuses the client's
+// own bind (ErrClientBindRejected), which says nothing about the user. A client
+// that a user signs in with, through New with WithUserCredentials or through
+// LDAP.WithCredentials, binds as that user: its refused bind is an
+// authentication error.
+//
+// A bind of a user counts when the directory answers invalidCredentials (49),
+// inappropriateAuthentication (48, an account without a password),
+// unwillingToPerform (53, used for locked or inactive accounts) or
+// constraintViolation (19). The codes 48 and 53 do not count for other
+// operations, and an answer such as busy or unavailable never does.
 func IsAuthenticationError(err error) bool {
+	if errors.Is(err, ErrClientBindRejected) {
+		return false
+	}
 	return errors.Is(err, ErrInvalidCredentials) ||
 		errors.Is(err, ErrAccountLocked) ||
 		errors.Is(err, ErrAccountDisabled) ||
 		errors.Is(err, ErrPasswordExpired) ||
+		isAccountRefusal(err) ||
 		isLDAPCodeMatch(err, uint16(ldap.LDAPResultInvalidCredentials), uint16(ldap.LDAPResultConstraintViolation))
+}
+
+// accountRefusalError marks the error of a user's bind that the directory
+// refuses because of the account, with a code that means something else for
+// other operations.
+type accountRefusalError struct{ error }
+
+func (e accountRefusalError) Unwrap() error { return e.error }
+
+func isAccountRefusal(err error) bool {
+	_, ok := errors.AsType[accountRefusalError](err)
+	return ok
+}
+
+// userBindError makes err, from a bind with the credentials of a user, an
+// authentication error when the directory refuses the account (see
+// IsAuthenticationError).
+func userBindError(err error) error {
+	if refusal, ok := errors.AsType[*ldap.Error](err); ok &&
+		(refusal.ResultCode == ldap.LDAPResultInappropriateAuthentication || refusal.ResultCode == ldap.LDAPResultUnwillingToPerform) {
+		return accountRefusalError{err}
+	}
+	return err
 }
 
 // IsConnectionError checks if an error is related to connection issues.
@@ -220,10 +294,13 @@ func IsNotFoundError(err error) bool {
 		isLDAPCodeMatch(err, uint16(ldap.LDAPResultNoSuchObject))
 }
 
-// IsValidationError checks if an error is related to input validation.
+// IsValidationError checks if an error is related to input validation, such as a
+// malformed DN or filter, or an account name that is refused
+// (ErrInvalidAccountName).
 func IsValidationError(err error) bool {
 	return errors.Is(err, ErrInvalidDN) ||
 		errors.Is(err, ErrInvalidFilter) ||
+		errors.Is(err, ErrInvalidAccountName) ||
 		isLDAPCodeMatch(err, uint16(ldap.LDAPResultInvalidDNSyntax), uint16(ldap.LDAPResultFilterError))
 }
 
@@ -510,6 +587,14 @@ var (
 	ErrAccountDisabled    = errors.New("account disabled")
 	ErrPasswordExpired    = errors.New("password expired")
 
+	// ErrClientBindRejected matches when the directory refuses the bind with
+	// the credentials given to New, also on a connection opened later. The
+	// error of the directory is in the same chain. With the option
+	// WithUserCredentials, and for a client from LDAP.WithCredentials, the
+	// credentials are those of a user, so a refused bind is an authentication
+	// error instead (see IsAuthenticationError).
+	ErrClientBindRejected = errors.New("bind of the client rejected")
+
 	// Connection errors
 	ErrConnectionFailed  = errors.New("connection failed")
 	ErrServerUnavailable = errors.New("server unavailable")
@@ -521,6 +606,12 @@ var (
 	// Validation errors
 	ErrInvalidDN     = errors.New("invalid distinguished name")
 	ErrInvalidFilter = errors.New("invalid LDAP filter")
+
+	// ErrInvalidAccountName matches when ValidateUID or ValidateSAMAccountName
+	// refuses a name, also inside the functions that take one. The name is
+	// checked before the directory is asked, so the error does not say whether
+	// the account exists.
+	ErrInvalidAccountName = errors.New("invalid account name")
 
 	// Context errors
 	ErrContextCancelled        = errors.New("context cancelled")

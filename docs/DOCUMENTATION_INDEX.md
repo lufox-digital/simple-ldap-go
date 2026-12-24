@@ -81,6 +81,7 @@
 | `GetConnection()` | Get LDAP connection | ❌ |
 | `GetConnectionContext(ctx)` | Get connection with context | ✅ |
 | `WithCredentials(dn, pass)` | Change credentials | ❌ |
+| `WithUserCredentials()` | Option for `New`: the credentials are those of a user who signs in | ❌ |
 
 ### Authentication API
 
