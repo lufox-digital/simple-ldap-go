@@ -99,6 +99,31 @@ func TestClientBindRejected_NotWithCredentials(t *testing.T) {
 	}
 }
 
+// A client of a user is never returned without the bind of that user, also when
+// the client it comes from was created without a connection check.
+func TestWithCredentials_AlwaysChecksTheCredentials(t *testing.T) {
+	t.Parallel()
+
+	server, _ := newRejectingServer(t)
+	for name, pool := range map[string]*PoolConfig{"direct": nil, "empty pool": {MaxConnections: 2}, "pooled": {MaxConnections: 2, MinConnections: 1}} {
+		t.Run(name, func(t *testing.T) {
+			config := rejectingConfig(server, pool)
+			config.SkipConnectionCheck = true
+			client, err := New(config, setupUser, setupPassword)
+			require.NoError(t, err)
+			defer func() { _ = client.Close() }()
+
+			_, err = client.WithCredentials(stalledUserDN, wrongPassword)
+			require.Error(t, err)
+			assert.True(t, IsAuthenticationError(err), "got %v", err)
+			user, err := client.WithCredentials(stalledUserDN, setupPassword)
+			require.NoError(t, err)
+			require.NoError(t, user.Close())
+			assert.True(t, client.config.SkipConnectionCheck, "the configuration of the first client changed")
+		})
+	}
+}
+
 // The bind back to the client's account after a password check does not change
 // the answer of the check; its refusal is logged.
 func TestClientBindRejected_BindBack(t *testing.T) {

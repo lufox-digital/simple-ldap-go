@@ -169,7 +169,6 @@ func TestConnectionSetup_EndsAtItsLimit(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			client.config.SkipConnectionCheck = false
 			_, err = client.WithCredentials("CN=other,DC=example,DC=com", "secret")
 			return err
 		},

@@ -36,6 +36,10 @@ func WithLogger(logger *slog.Logger) Option {
 // that the client opens later, pooled or not. LDAP.WithCredentials sets it for
 // the client it returns.
 //
+// The option does not check anything by itself. With Config.SkipConnectionCheck
+// New returns a client for every password, so leave that field unset when the
+// result of New decides whether the user may sign in.
+//
 // Do not set it for a client that checks the passwords of other users: a
 // refusal of its own bind would look like a wrong password of the user.
 //

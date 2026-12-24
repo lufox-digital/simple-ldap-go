@@ -437,8 +437,11 @@ func (d *DelegatedAuth) AuthenticateUser(username, password string) (*ldap.User,
     }
 
     // Bind as the user. With WithUserCredentials a refused bind is an
-    // authentication error; without it, it is ldap.ErrClientBindRejected.
-    userClient, err := ldap.New(d.config, user.DN(), password, ldap.WithUserCredentials())
+    // authentication error; without it, it is ldap.ErrClientBindRejected. With
+    // SkipConnectionCheck New would not bind and accept every password.
+    config := d.config
+    config.SkipConnectionCheck = false
+    userClient, err := ldap.New(config, user.DN(), password, ldap.WithUserCredentials())
     if ldap.IsAuthenticationError(err) {
         return nil, ldap.ErrInvalidCredentials
     }

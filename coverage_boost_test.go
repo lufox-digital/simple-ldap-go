@@ -99,19 +99,18 @@ func TestClientNewValidationErrors(t *testing.T) {
 
 func TestClientWithCredentialsKeepsTheConfig(t *testing.T) {
 	client, err := New(Config{
-		SkipConnectionCheck: true,
-		Server:              "ldap://example.invalid",
-		BaseDN:              "dc=example,dc=com",
+		Server:         answeringServer(t).url(),
+		BaseDN:         "dc=example,dc=com",
+		SearchPageSize: 7,
 	}, "admin", "adminpass")
 	require.NoError(t, err)
 
-	// WithCredentials calls New again with the same Config, so
-	// SkipConnectionCheck propagates and no connection is attempted.
 	newClient, err := client.WithCredentials("cn=newuser,dc=example,dc=com", "newpass")
 	require.NoError(t, err)
 	require.NotNil(t, newClient)
 	assert.Equal(t, "cn=newuser,dc=example,dc=com", newClient.user)
 	assert.Equal(t, "newpass", newClient.password)
+	assert.Equal(t, client.config, newClient.config)
 }
 
 func TestClientWithCredentialsEmptyCreds(t *testing.T) {

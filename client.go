@@ -117,7 +117,10 @@ type Config struct {
 
 	// SkipConnectionCheck stops New from dialling the server to verify it is
 	// reachable. The client is returned without that round trip, and the first
-	// real operation is what finds out whether the directory answers.
+	// real operation is what finds out whether the directory answers. The
+	// credentials are not checked either, so do not set it for a client whose
+	// creation decides whether a user may sign in. LDAP.WithCredentials checks
+	// them in any case.
 	//
 	// It is meant for tests that construct a client without a directory, and
 	// for callers who want initialization not to block on the network. It does
@@ -501,7 +504,9 @@ func (l *LDAP) GetPerformanceStats() PerformanceStats {
 //   - *LDAP: A new LDAP client authenticated with the provided credentials
 //   - error: Any error encountered during client creation
 func (l *LDAP) WithCredentials(dn, password string) (*LDAP, error) {
-	return New(*l.config, dn, password, WithUserCredentials(), func(client *LDAP) {
+	config := *l.config
+	config.SkipConnectionCheck = false
+	return New(config, dn, password, WithUserCredentials(), func(client *LDAP) {
 		client.operationTimeout = l.operationTimeout
 	})
 }

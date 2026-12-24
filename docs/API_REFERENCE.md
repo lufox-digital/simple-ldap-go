@@ -37,7 +37,7 @@ if ldap.IsAuthenticationError(err) {
 }
 ```
 
-The option holds for every connection of the client, also for one that its pool opens later.
+The option holds for every connection of the client, also for one that its pool opens later. It does not check anything by itself: with `config.SkipConnectionCheck` `New` returns a client for every password, so leave that field unset when the result decides whether the user may sign in.
 
 The LDAP client automatically enables optimizations based on the configuration:
 - Connection pooling when `config.Pool != nil` (`client.go`)
@@ -104,7 +104,7 @@ Cumulative counters, not deltas — take a baseline and subtract it to measure a
 ```go
 func (l *LDAP) WithCredentials(dn, password string) (*LDAP, error)
 ```
-Creates a new client instance with different credentials. They count as those of a user, as with `WithUserCredentials`.
+Creates a new client instance with different credentials. It checks them with a bind, also when the client was created with `SkipConnectionCheck`, and returns an error when the directory refuses them. They count as those of a user, as with `WithUserCredentials`.
 
 ---
 
