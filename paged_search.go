@@ -67,7 +67,7 @@ func searchAbandon(ctx context.Context, c *ldap.Conn, req *ldap.SearchRequest) (
 	defer cancel()
 	result, err := searchWithContext(bounded, c, req)
 	if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-		_ = c.Close()
+		_ = closeBounded(c)
 	}
 	return result, err
 }

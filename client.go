@@ -552,7 +552,7 @@ func (l *LDAP) releaseConnectionContext(ctx context.Context, conn *ldap.Conn) er
 	}
 
 	if ctx.Err() != nil {
-		closeBounded(conn)
+		_ = closeBounded(conn)
 	}
 
 	// If connection pool exists, return connection to pool
@@ -561,7 +561,7 @@ func (l *LDAP) releaseConnectionContext(ctx context.Context, conn *ldap.Conn) er
 			l.logger.Debug("connection_pool_return_error",
 				slog.String("error", err.Error()))
 			// If Put fails, close the connection directly
-			if closeErr := conn.Close(); closeErr != nil {
+			if closeErr := closeBounded(conn); closeErr != nil {
 				return fmt.Errorf("failed to return to pool and close: %v, %v", err, closeErr)
 			}
 			return err
@@ -570,7 +570,7 @@ func (l *LDAP) releaseConnectionContext(ctx context.Context, conn *ldap.Conn) er
 	}
 
 	// No pool exists, close connection directly
-	if err := conn.Close(); err != nil {
+	if err := closeBounded(conn); err != nil {
 		l.logger.Debug("connection_close_error",
 			slog.String("error", err.Error()))
 		return err
@@ -869,7 +869,7 @@ func (l *LDAP) dialAndBind(ctx context.Context, bindDN, bindPassword string) (*l
 
 	// Bind with credentials
 	if err := bindContext(ctx, conn, bindDN, bindPassword); err != nil {
-		_ = conn.Close()
+		_ = closeBounded(conn)
 		l.logger.Error("ldap_bind_failed",
 			slog.String("server", l.config.Server),
 			slog.String("user", bindDN),

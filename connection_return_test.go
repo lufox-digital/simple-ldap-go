@@ -120,9 +120,11 @@ func TestGetConnectionContext_ReturnsTheBareContextError(t *testing.T) {
 }
 
 // newDeafAfterBindServer forwards to server and stops reading a connection
-// after the bind of dn, whose answer still arrives.
-func newDeafAfterBindServer(t *testing.T, server *fakeLDAPServer, dn string) string {
+// after the bind of dn, whose answer still arrives. writing is closed when the
+// first byte of the next request has arrived.
+func newDeafAfterBindServer(t *testing.T, server *fakeLDAPServer, dn string) (url string, writing <-chan struct{}) {
 	t.Helper()
+	arrived := make(chan struct{})
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	done := make(chan struct{})
@@ -144,6 +146,9 @@ func newDeafAfterBindServer(t *testing.T, server *fakeLDAPServer, dn string) str
 				return
 			}
 			if op := packet.Children[1]; op.Tag == ldap.ApplicationBindRequest && op.Children[1].Value == dn {
+				if _, err := io.ReadFull(client, make([]byte, 1)); err == nil {
+					close(arrived)
+				}
 				<-done
 				return
 			}
@@ -155,10 +160,11 @@ func newDeafAfterBindServer(t *testing.T, server *fakeLDAPServer, dn string) str
 			if err != nil {
 				return
 			}
+			_ = conn.(*net.TCPConn).SetReadBuffer(4096)
 			go serve(conn)
 		}
 	}()
-	return "ldap://" + listener.Addr().String()
+	return "ldap://" + listener.Addr().String(), arrived
 }
 
 // A password write that the server does not read blocks go-ldap in the write.
@@ -166,15 +172,30 @@ func newDeafAfterBindServer(t *testing.T, server *fakeLDAPServer, dn string) str
 func TestChangePassword_EndsABlockedWrite(t *testing.T) {
 	t.Parallel()
 
-	url := newDeafAfterBindServer(t, newFakeLDAPServer(t, answerUserAndGroup), stalledUserDN)
+	url, writing := newDeafAfterBindServer(t, newFakeLDAPServer(t, answerUserAndGroup), stalledUserDN)
 	client, err := New(Config{Server: url, BaseDN: "DC=example,DC=com"}, setupUser, setupPassword)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close() })
-	tooLong := strings.Repeat("N3wPassw0rd!", 1<<20) // more than the socket buffers hold
-	err = assertEndsWithContext(t, client, func(ctx context.Context, l *LDAP) error {
-		return l.ChangePasswordForSAMAccountNameContext(ctx, "jdoe", "0ldPassw0rd!", tooLong)
-	})
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	tooLong := strings.Repeat("x", 5<<20) // more than the socket buffers hold
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- client.ChangePasswordForSAMAccountNameContext(ctx, "jdoe", "0ldPassw0rd!", tooLong) }()
+	select {
+	case <-writing:
+	case err := <-done:
+		t.Fatalf("the change ended before its write: %v", err)
+	}
+	cancel()
+	start := time.Now()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Less(t, time.Since(start), 2*time.Second, "the call ended long after its context")
+	case <-time.After(3 * time.Second):
+		t.Fatal("still blocked 3s after the context ended")
+	}
 }
 
 // rangeSelector is an object whose type asks for a range of member itself.

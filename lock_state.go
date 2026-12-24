@@ -333,7 +333,7 @@ func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockS
 			// wire, and Put's health check would wait up to five seconds on
 			// the same server; a closed connection fails that check and is
 			// dropped (see unlockPpolicy).
-			_ = c.Close()
+			_ = closeBounded(c)
 		}
 		l.logConnectionReleaseError("AccountLockStateFor", l.ReleaseConnection(c))
 	}()

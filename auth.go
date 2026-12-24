@@ -161,7 +161,7 @@ func (l *LDAP) rebindPooledConnToService(ctx context.Context, c *ldap.Conn, oper
 		l.logger.Warn("connection_service_rebind_failed",
 			slog.String("operation", operation),
 			slog.String("error", l.clientBindError(err).Error()))
-		_ = c.Close()
+		_ = closeBounded(c)
 	}
 }
 
@@ -707,7 +707,7 @@ func (l *LDAP) ChangePasswordForSAMAccountNameContext(ctx context.Context, sAMAc
 
 			return fmt.Errorf("failed to authenticate user %s for password change: %w", sAMAccountName, ldapErr)
 		}
-		defer closeBounded(userConn)
+		defer func() { _ = closeBounded(userConn) }()
 		writeConn = userConn
 	}
 

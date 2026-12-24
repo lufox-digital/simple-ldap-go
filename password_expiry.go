@@ -360,7 +360,7 @@ func (l *LDAP) withExpirySearch(ctx context.Context, read func(conn *ldap.Conn, 
 			// wire, and Put's health check would wait up to five seconds on
 			// the same server; a closed connection fails that check and is
 			// dropped (see unlockPpolicy).
-			_ = conn.Close()
+			_ = closeBounded(conn)
 		}
 		l.logConnectionReleaseError("PasswordExpiryFor", l.ReleaseConnection(conn))
 	}()
