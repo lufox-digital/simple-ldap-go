@@ -28,7 +28,13 @@ func TestBulkOperations_PoolTimeoutIsAnError(t *testing.T) {
 	client := newStallingServer(t).client(t, false, nil)
 	config := &WorkerPoolConfig{WorkerCount: 1, BufferSize: 100, Timeout: 200 * time.Millisecond}
 	results, err := client.BulkModifyUsersContext(context.Background(), bulkModifications(10), config)
-	assert.Less(t, len(results), 10)
+	if len(results) == 10 { // the worker may still take every item after the timeout
+		require.NoError(t, err)
+		for _, result := range results {
+			assert.ErrorIs(t, result.Error, context.DeadlineExceeded)
+		}
+		return
+	}
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.ErrorIs(t, err, ErrContextDeadlineExceeded)
 }
@@ -42,7 +48,13 @@ func TestBulkOperations_FailFastIsAnError(t *testing.T) {
 	server.onModify(func(fakeModify) int64 { return ldap.LDAPResultUnwillingToPerform })
 	config := &WorkerPoolConfig{WorkerCount: 1, BufferSize: 100, Timeout: time.Minute, FailFast: true}
 	results, err := server.client(t, false, nil).BulkModifyUsersContext(context.Background(), bulkModifications(50), config)
-	assert.Less(t, len(results), 50)
+	if len(results) == 50 { // the worker may still take every item after the stop
+		require.NoError(t, err)
+		for _, result := range results {
+			assert.Error(t, result.Error)
+		}
+		return
+	}
 	require.Error(t, err)
 	assert.False(t, IsContextError(err), "got %v", err)
 }

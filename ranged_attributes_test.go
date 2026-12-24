@@ -176,6 +176,7 @@ func (s *fakeLDAPServer) serveConn(conn net.Conn, id int) {
 		switch op.Tag {
 		case ldap.ApplicationBindRequest:
 			dn, code := s.answerBind(op)
+			boundAs = "" // a refused bind leaves the connection anonymous
 			if code == ldap.LDAPResultSuccess {
 				boundAs = dn
 			}
