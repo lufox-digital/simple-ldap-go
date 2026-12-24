@@ -19,7 +19,7 @@ This document provides comprehensive security guidance for using the simple-ldap
 
 ## Security Overview
 
-The library verifies server certificates, refuses password writes to Active Directory without `ldaps://`, escapes the filter values it builds, and masks the account name in the fields of its log records that carry it for a password check. The rest of this guide is about what your application sets up with it:
+The library verifies server certificates, refuses password writes to Active Directory without `ldaps://`, escapes the filter values it builds, and masks the account name in the `_masked` fields of the log records of a password check. The `error` field and the records of its user lookup, above all those at debug level, hold the name in plain text. The rest of this guide is about what your application sets up with it:
 
 - **TLS**: `Config.TLSConfig`, `WithTLS`, `CreateSecureTLSConfig` and `ValidateTLSConfig`
 - **Input validation**: `ValidateDN`, `ValidateLDAPFilter` and `Validator`
@@ -402,7 +402,7 @@ func addressAllowed(clientIP string) (bool, error) {
 
 ### Security Event Logging
 
-The client writes structured records to `Config.Logger`, for example `authentication_successful`, `authentication_failed` and `password_change_failed`. Password checks mask the account name in the fields `username_masked` and `dn_masked`. The `error` field is not masked and can hold the account name or a DN, and so can other records, so restrict access to the log. Pass a logger that writes to the place your monitoring reads:
+The client writes structured records to `Config.Logger`, for example `authentication_successful`, `authentication_failed` and `password_change_failed`. Password checks mask the account name in the fields `username_masked` and `dn_masked`. The `error` field is not masked and can hold the account name or a DN, and so can other records. The user lookup of a password check logs the search filter with the account name, or the DN, in plain text at debug level, and the DN in a few error records. Restrict access to the log, and do not enable the debug level where it must not hold account names. Pass a logger that writes to the place your monitoring reads:
 
 ```go
 func newAuditedClient(config ldap.Config, username, password string, auditLog io.Writer) (*ldap.LDAP, error) {
