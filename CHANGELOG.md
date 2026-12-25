@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.23.1] - 2026-12-26
+
+### Fixed
+
+- **Closing a connection waits at most 100 ms for a write that the server does not read.** `ConnectionPool.Close` and the leak monitor waited until such a write ended, and `Get` and `Put` waited with `Close`. The limit holds for each connection, so a pool with several blocked ones takes longer. A close can still wait for the write in three cases: your application called `Close` on the lent connection itself, instead of `ReleaseConnection` or `Put`; the server ended its side of the connection during the write, so that go-ldap closes the connection first; or your application sends more than ten requests at once on that connection ([#330](https://github.com/lufox-digital/simple-ldap-go/issues/330), [#332](https://github.com/lufox-digital/simple-ldap-go/pull/332)).
+- **`ConnectionPool.Close` ends the requests that the pool sends in the background.** With a server that did not answer, it waited up to 5 seconds for a running health check, and up to 10 seconds for the replacement of a leaked connection with `EnableSelfHealing`. The same holds for `LDAP.Close`, and for `New` when its connection check fails after the pool was opened ([#334](https://github.com/lufox-digital/simple-ldap-go/pull/334)).
+- **`AccountLockStateFor` and the reads of a password policy end with their context also while the pool checks the returned connection.** They waited up to 5 seconds for that check. The policy reads are those of `PasswordExpiryFor`, `PasswordExpiriesFor` and `UsersWithExpiringPasswords`. A result that the directory sent in time is still returned. Without a deadline on the context, the limit of 5 seconds stays ([#335](https://github.com/lufox-digital/simple-ldap-go/pull/335)).
+- **The cache tells DNs apart that differ only in an escaped separator.** In v1.23.0, `CN=a\,OU=b,DC=x` and `CN=a,OU=b,DC=x` shared one key in the index of the cache, so a write to one entry also dropped the cached copies of the other. The same holds for `InvalidateByPrimaryKey` and `GetRelatedKeys` on a cache of your own ([#335](https://github.com/lufox-digital/simple-ldap-go/pull/335)).
+- **The documentation of the bulk calls says that results can come with an error.** The example for `BulkCreateUsers` in `docs/ERROR_HANDLING.md` returned on the error before it read the results, so after a timeout the users already created were lost to the caller. If you copied it, read the results first. The behaviour of the calls is unchanged ([#335](https://github.com/lufox-digital/simple-ldap-go/pull/335)).
+
 ## [v1.23.0] - 2026-12-24
 
 ### Added
