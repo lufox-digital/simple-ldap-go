@@ -56,8 +56,8 @@ func SetupTestContainer(t *testing.T) *TestContainer {
 			"OPENLDAP_BOOTSTRAP_CONFIG_ROOT_PASSWORD_HASHED": "config123",
 		},
 		WaitingFor: wait.ForAll(
-			wait.ForLog("slapd starting").WithStartupTimeout(120*time.Second).WithPollInterval(2*time.Second),
-			wait.ForListeningPort("389/tcp").WithStartupTimeout(120*time.Second).WithPollInterval(2*time.Second),
+			wait.ForLog("slapd starting").WithStartupTimeout(120*time.Second).WithPollInterval(100*time.Millisecond),
+			wait.ForListeningPort("389/tcp").WithStartupTimeout(120*time.Second).WithPollInterval(100*time.Millisecond),
 		),
 	}
 
@@ -108,10 +108,8 @@ func SetupTestContainer(t *testing.T) *TestContainer {
 		},
 	}
 
-	// Wait additional time for LDAP server to be fully ready
-	time.Sleep(5 * time.Second)
-
-	// Wait for container to be ready and populate test data
+	// slapd logs "slapd starting" after the image has loaded its bootstrap data
+	// and slapd listens, so the directory is complete here.
 	testContainer.populateTestData(t)
 
 	return testContainer
