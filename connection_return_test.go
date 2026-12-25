@@ -54,6 +54,50 @@ func TestReleaseConnection_HealthCheckEndsWithTheContext(t *testing.T) {
 	assert.Less(t, time.Since(start), 3*time.Second, "the return waited for the health check's own limit of 5s")
 }
 
+// The reads of the lock state and of a password policy end with their context
+// as well when it ends during the health check on the return.
+func TestAccountReads_HealthCheckEndsWithTheContext(t *testing.T) {
+	t.Parallel()
+
+	for name, read := range map[string]func(context.Context, *LDAP) error{
+		"AccountLockStateFor": func(ctx context.Context, l *LDAP) error {
+			_, err := l.AccountLockStateFor(ctx, stalledUserDN)
+			return err
+		},
+		"passwordMaxAge": func(ctx context.Context, l *LDAP) error {
+			_, err := l.passwordMaxAge(ctx, "CN=policy,DC=example,DC=com")
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			block := make(chan struct{})
+			var answered atomic.Bool
+			server := newFakeLDAPServer(t, func(req fakeSearch) fakeResult {
+				if req.base == "DC=example,DC=com" { // a health check
+					if answered.Load() {
+						<-block
+					}
+					return fakeResult{}
+				}
+				answered.Store(true)
+				return fakeResult{entries: []fakeEntry{{dn: req.base, attrs: []fakeAttr{
+					{name: "pwdMaxAge", values: []string{"86400"}},
+					{name: "msDS-User-Account-Control-Computed", values: []string{"0"}},
+				}}}}
+			})
+			client := newFakeClient(t, server, &PoolConfig{MaxConnections: 1, MinConnections: 1})
+			t.Cleanup(func() { close(block) })
+
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			require.NoError(t, read(ctx, client), "the read was answered in time")
+			assert.Less(t, time.Since(start), 3*time.Second, "the return waited for the health check's own limit of 5s")
+		})
+	}
+}
+
 // A replacement whose health check fails is closed, so it is reported as an
 // error, and at the latest when the context ends.
 func TestAddIdleConnection_ReportsADiscardedConnection(t *testing.T) {

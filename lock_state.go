@@ -327,16 +327,7 @@ func (l *LDAP) AccountLockStateFor(ctx context.Context, dn string) (AccountLockS
 	if err != nil {
 		return AccountLockState{}, connectionError("lock state", "user", err)
 	}
-	defer func() {
-		if ctx.Err() != nil {
-			// A search the server has not answered may still be on the
-			// wire, and Put's health check would wait up to five seconds on
-			// the same server; a closed connection fails that check and is
-			// dropped (see unlockPpolicy).
-			_ = closeBounded(c)
-		}
-		l.logConnectionReleaseError("AccountLockStateFor", l.ReleaseConnection(c))
-	}()
+	defer func() { l.logConnectionReleaseError("AccountLockStateFor", l.releaseConnectionContext(ctx, c)) }()
 	search := boundedSearch(ctx, c)
 
 	if l.config.IsActiveDirectory {
