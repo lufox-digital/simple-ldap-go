@@ -148,6 +148,10 @@ type ConnectionPool struct {
 	healthCheckStop chan struct{}
 	cleanupStop     chan struct{}
 	wg              sync.WaitGroup
+	// background is the context of the requests that the pool sends on its own.
+	// Close cancels it, so that it does not wait for a server that is silent.
+	background       context.Context
+	cancelBackground context.CancelFunc
 
 	// Connection tracking for proper cleanup
 	connMap   map[*ldap.Conn]*pooledConnection
@@ -206,6 +210,7 @@ func newConnectionPoolContext(ctx context.Context, config *PoolConfig, ldapConfi
 		logger = slog.Default()
 	}
 
+	background, cancelBackground := context.WithCancel(context.Background())
 	pool := &ConnectionPool{
 		config:          config,
 		ldapConfig:      ldapConfig,
@@ -218,6 +223,9 @@ func newConnectionPoolContext(ctx context.Context, config *PoolConfig, ldapConfi
 		cleanupStop:     make(chan struct{}),
 		connMap:         make(map[*ldap.Conn]*pooledConnection),
 		freed:           make(chan struct{}),
+
+		background:       background,
+		cancelBackground: cancelBackground,
 	}
 
 	// Pre-warm the pool with minimum connections
@@ -695,6 +703,7 @@ func (p *ConnectionPool) Close() error {
 	// Stop background tasks
 	close(p.healthCheckStop)
 	close(p.cleanupStop)
+	p.cancelBackground()
 	p.wg.Wait()
 
 	// Close all connections
@@ -857,9 +866,10 @@ func (p *ConnectionPool) dialAndBind(ctx context.Context, creds *ConnectionCrede
 	return conn, nil
 }
 
-// isConnectionHealthy checks if a connection is still usable
+// isConnectionHealthy checks if a connection is still usable. Close ends a
+// check that waits for the server.
 func (p *ConnectionPool) isConnectionHealthy(conn *pooledConnection) bool {
-	return p.isConnectionHealthyContext(context.Background(), conn)
+	return p.isConnectionHealthyContext(p.background, conn)
 }
 
 // isConnectionHealthyContext is isConnectionHealthy for a caller that waits
@@ -1087,7 +1097,7 @@ func (p *ConnectionPool) replaceBelowMinimum() {
 	}
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), p.config.ConnectionTimeout)
+		ctx, cancel := context.WithTimeout(p.background, p.config.ConnectionTimeout)
 		defer cancel()
 		if err := p.addIdleConnection(ctx); err != nil {
 			p.logger.Debug("health_check_replacement_failed",
@@ -1230,7 +1240,7 @@ func (p *ConnectionPool) recoverFromLeak(conn *pooledConnection) error {
 
 	// Try to create a replacement connection if we're below max
 	if currentTotal < p.config.MaxConnections {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(p.background, 10*time.Second)
 		defer cancel()
 
 		switch err := p.addIdleConnection(ctx); {
