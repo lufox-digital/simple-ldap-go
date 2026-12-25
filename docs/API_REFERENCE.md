@@ -315,7 +315,7 @@ Resolves several accounts in one search rather than one round trip each.
 func (l *LDAP) BulkCreateUsers(users []FullUser, password string) ([]WorkResult[FullUser], error)
 func (l *LDAP) BulkCreateUsersContext(ctx context.Context, users []FullUser, password string, config *WorkerPoolConfig) ([]WorkResult[FullUser], error)
 ```
-Creates users through a worker pool. Each `WorkResult` carries its own error, so a partial failure does not discard the successes.
+Creates users through a worker pool. Each `WorkResult` carries its own error, so a partial failure does not discard the successes. The returned error is also not nil when items have no result; the results of the other items come with it, see [Batch Error Handling](ERROR_HANDLING.md#4-batch-error-handling). The same holds for the other two bulk calls below.
 
 #### `BulkModifyUsers` / `BulkModifyUsersContext`
 ```go
@@ -881,7 +881,7 @@ type PoolConfig struct {
 }
 ```
 
-`ConnectionTimeout` (default 30 seconds) ends the setup of a pooled connection: the dial, the TLS handshake and the bind together. An operation timeout set with `WithTimeout(connectionTimeout, operationTimeout)` or `WithConnectionOptions` ends the setup of every connection, pooled or not, when it is shorter. It also ends each bind that verifies a password, and `New` as a whole, including the minimum connections of the pool and the direct connection `New` tries when the pool cannot be opened. A context with an earlier deadline ends them earlier. The error satisfies `errors.Is(err, context.DeadlineExceeded)`. Without an operation timeout and without a deadline on the context, an unpooled dial ends after `Config.DialTimeout` and a bind after 60 seconds. The operation timeout does not limit searches and writes; pass a context with a deadline to their `Context` variants. A write whose context ends returns the context's error, and the server may still apply it.
+`ConnectionTimeout` (default 30 seconds) ends the setup of a pooled connection: the dial, the TLS handshake and the bind together. An operation timeout set with `WithTimeout(connectionTimeout, operationTimeout)` or `WithConnectionOptions` ends the setup of every connection, pooled or not, when it is shorter. It also ends each bind that verifies a password, and `New` as a whole, including the minimum connections of the pool and the direct connection `New` tries when the pool cannot be opened. A context with an earlier deadline ends them earlier. The error satisfies `errors.Is(err, context.DeadlineExceeded)`. Without an operation timeout and without a deadline on the context, an unpooled dial ends after `Config.DialTimeout` and a bind after 60 seconds. The operation timeout does not limit searches and writes; pass a context with a deadline to their `Context` variants. A write whose context ends returns the context's error, and the server may still apply it. With caching on, the client drops the entry from its cache when such a call returns, not when the server applies the write. A lookup in between stores the old entry again, and the client then returns it until its lifetime in the cache ends (`CacheConfig.TTL`, 5 minutes by default), or until a later write to the same entry through this client or `ClearCache` removes it. After such an error, call `ClearCache` before you read the entry to learn whether the write took effect, and again later if it still shows the old state.
 
 #### CacheConfig
 ```go

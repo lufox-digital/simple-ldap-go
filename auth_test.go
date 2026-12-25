@@ -560,6 +560,16 @@ func TestNormalizeDNKey(t *testing.T) {
 		t.Error("distinct DNs must not fold to the same key")
 	}
 
+	// A separator inside a value is not one between two parts, however it is
+	// escaped.
+	escaped := normalizeDNKey(`CN=a\,OU=b,DC=example`)
+	if escaped == normalizeDNKey("CN=a,OU=b,DC=example") {
+		t.Errorf("an escaped comma and a separator give the same key %q", escaped)
+	}
+	if got := normalizeDNKey(`cn=A\2Cou\3Db, dc=example`); got != escaped {
+		t.Errorf("two spellings of one DN give the keys %q and %q", got, escaped)
+	}
+
 	// A malformed DN falls back to a plain case-fold rather than panicking.
 	if normalizeDNKey("not a dn") != "not a dn" {
 		t.Errorf("malformed DN should fall back to case-fold, got %q", normalizeDNKey("Not A DN"))

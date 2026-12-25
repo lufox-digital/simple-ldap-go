@@ -354,16 +354,7 @@ func (l *LDAP) withExpirySearch(ctx context.Context, read func(conn *ldap.Conn, 
 	if err != nil {
 		return matchBothContextErrors(err)
 	}
-	defer func() {
-		if ctx.Err() != nil {
-			// A search the server has not answered may still be on the
-			// wire, and Put's health check would wait up to five seconds on
-			// the same server; a closed connection fails that check and is
-			// dropped (see unlockPpolicy).
-			_ = closeBounded(conn)
-		}
-		l.logConnectionReleaseError("PasswordExpiryFor", l.ReleaseConnection(conn))
-	}()
+	defer func() { l.logConnectionReleaseError("PasswordExpiryFor", l.releaseConnectionContext(ctx, conn)) }()
 
 	return matchBothContextErrors(read(conn, boundedSearch(ctx, conn)))
 }

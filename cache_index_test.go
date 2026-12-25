@@ -94,3 +94,16 @@ func TestCache_IndexStaysBounded(t *testing.T) {
 		})
 	}
 }
+
+// A write to one entry keeps the cached entries of another one whose DN
+// differs only in an escaped separator.
+func TestCache_InvalidationTellsEscapedSeparatorsApart(t *testing.T) {
+	t.Parallel()
+
+	cache := newIndexedCache(t)
+	require.NoError(t, cache.SetWithPrimaryKey("escaped", "a", time.Minute, `CN=a\,OU=b,DC=example`))
+	require.NoError(t, cache.SetWithPrimaryKey("nested", "b", time.Minute, "CN=a,OU=b,DC=example"))
+
+	assert.Equal(t, 1, cache.InvalidateByPrimaryKey("CN=a,OU=b,DC=example"), "entries dropped")
+	assert.Equal(t, []string{"escaped"}, cache.GetRelatedKeys(`CN=a\,OU=b,DC=example`))
+}

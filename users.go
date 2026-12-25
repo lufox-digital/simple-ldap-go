@@ -1556,7 +1556,8 @@ func (l *LDAP) DeleteUserContext(ctx context.Context, dn string) (err error) {
 //
 // Returns:
 //   - []WorkResult[FullUser]: Results for each user creation attempt, including success/failure status
-//   - error: Critical error that prevented the operation from starting
+//   - error: Not nil when the operation could not start, or when its timeout of 5 minutes left an
+//     item without a result. The results of the other items are returned with it
 //
 // This method uses a worker pool to create users concurrently for improved performance.
 // Each user creation is attempted independently, so some may succeed while others fail.
@@ -1574,9 +1575,9 @@ func (l *LDAP) BulkCreateUsers(users []FullUser, password string) ([]WorkResult[
 //
 // Returns:
 //   - []WorkResult[FullUser]: Results for each user creation attempt
-//   - error: Critical error that prevented the operation from starting, or an error when an item has
-//     no result: the context's error when ctx or config.Timeout ended the call, another one when
-//     config.FailFast did
+//   - error: Not nil when the operation could not start, or when an item has no result: the context's
+//     error when ctx or config.Timeout ended the call, another one when config.FailFast did. The
+//     results of the other items are returned with it
 func (l *LDAP) BulkCreateUsersContext(ctx context.Context, users []FullUser, password string, config *WorkerPoolConfig) ([]WorkResult[FullUser], error) {
 	if !l.config.EnableBulkOps {
 		return nil, fmt.Errorf("bulk operations are not enabled")
@@ -1667,7 +1668,8 @@ type UserModification struct {
 //
 // Returns:
 //   - []WorkResult[UserModification]: Results for each modification attempt
-//   - error: Critical error that prevented the operation from starting
+//   - error: Not nil when the operation could not start, or when its timeout of 5 minutes left an
+//     item without a result. The results of the other items are returned with it
 func (l *LDAP) BulkModifyUsers(modifications []UserModification) ([]WorkResult[UserModification], error) {
 	return l.BulkModifyUsersContext(context.Background(), modifications, nil)
 }
@@ -1681,9 +1683,9 @@ func (l *LDAP) BulkModifyUsers(modifications []UserModification) ([]WorkResult[U
 //
 // Returns:
 //   - []WorkResult[UserModification]: Results for each modification attempt
-//   - error: Critical error that prevented the operation from starting, or an error when an item has
-//     no result: the context's error when ctx or config.Timeout ended the call, another one when
-//     config.FailFast did
+//   - error: Not nil when the operation could not start, or when an item has no result: the context's
+//     error when ctx or config.Timeout ended the call, another one when config.FailFast did. The
+//     results of the other items are returned with it
 func (l *LDAP) BulkModifyUsersContext(ctx context.Context, modifications []UserModification, config *WorkerPoolConfig) ([]WorkResult[UserModification], error) {
 	if !l.config.EnableBulkOps {
 		return nil, fmt.Errorf("bulk operations are not enabled")
@@ -1743,7 +1745,8 @@ func bulkModifyUser(ctx context.Context, client *LDAP, data UserModification) (e
 //
 // Returns:
 //   - []WorkResult[string]: Results for each deletion attempt
-//   - error: Critical error that prevented the operation from starting
+//   - error: Not nil when the operation could not start, or when its timeout of 5 minutes left an
+//     item without a result. The results of the other items are returned with it
 //
 // Warning: This operation is irreversible. Ensure you have proper backups before deletion.
 func (l *LDAP) BulkDeleteUsers(dns []string) ([]WorkResult[string], error) {
@@ -1759,9 +1762,9 @@ func (l *LDAP) BulkDeleteUsers(dns []string) ([]WorkResult[string], error) {
 //
 // Returns:
 //   - []WorkResult[string]: Results for each deletion attempt
-//   - error: Critical error that prevented the operation from starting, or an error when an item has
-//     no result: the context's error when ctx or config.Timeout ended the call, another one when
-//     config.FailFast did
+//   - error: Not nil when the operation could not start, or when an item has no result: the context's
+//     error when ctx or config.Timeout ended the call, another one when config.FailFast did. The
+//     results of the other items are returned with it
 func (l *LDAP) BulkDeleteUsersContext(ctx context.Context, dns []string, config *WorkerPoolConfig) ([]WorkResult[string], error) {
 	if !l.config.EnableBulkOps {
 		return nil, fmt.Errorf("bulk operations are not enabled")

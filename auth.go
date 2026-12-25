@@ -89,7 +89,8 @@ func buildDummyBindDN(identifier, baseDN string) string {
 // normalizeDNKey folds a DN to a stable rate-limit key. It canonicalises via
 // ldap.ParseDN so case and insignificant whitespace variants of one DN (LDAP DN
 // equality ignores both) share a lockout counter; a malformed DN falls back to a
-// plain case-fold (#216).
+// plain case-fold (#216). Values are escaped, so a separator inside a value
+// cannot pass for one between two parts.
 func normalizeDNKey(dn string) string {
 	parsed, err := ldap.ParseDN(dn)
 	if err != nil {
@@ -106,7 +107,7 @@ func normalizeDNKey(dn string) string {
 			}
 			b.WriteString(strings.ToLower(attr.Type))
 			b.WriteByte('=')
-			b.WriteString(strings.ToLower(attr.Value))
+			b.WriteString(ldap.EscapeDN(strings.ToLower(attr.Value)))
 		}
 	}
 	return b.String()

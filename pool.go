@@ -33,7 +33,11 @@ const closedCheckInterval = 100 * time.Millisecond
 type PoolConfig struct {
 	// MaxConnections is the maximum number of concurrent connections (default: 10)
 	MaxConnections int
-	// MinConnections is the minimum number of idle connections to maintain (default: 2)
+	// MinConnections is the number of connections that the pool opens at its
+	// start and keeps when it closes idle ones (default: 2). The pool can hold
+	// fewer: a connection that is closed because the context of its caller
+	// ended is not replaced until a later call opens one or a health check
+	// closes another.
 	MinConnections int
 	// MaxIdleTime is the maximum time a connection can remain idle before cleanup (default: 5min)
 	MaxIdleTime time.Duration
