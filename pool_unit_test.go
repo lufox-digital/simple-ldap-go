@@ -23,7 +23,11 @@ func newTestPool(config *PoolConfig) *ConnectionPool {
 	}
 	logger := slog.Default()
 
+	background, cancelBackground := context.WithCancel(context.Background())
 	return &ConnectionPool{
+		background:       background,
+		cancelBackground: cancelBackground,
+
 		config:          config,
 		ldapConfig:      Config{Server: "ldap://127.0.0.1:1", BaseDN: "dc=test,dc=com"},
 		user:            "cn=admin,dc=test,dc=com",
