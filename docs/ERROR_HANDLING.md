@@ -422,15 +422,24 @@ built itself.
 ### 4. Batch Error Handling
 
 `BulkCreateUsers` reports per item rather than failing as a whole: it returns one
-`WorkResult[FullUser]` per input, each carrying its own `Error`. The returned
-error is non-nil only when the batch could not run at all, so the per-item errors
-have to be read even on success.
+`WorkResult[FullUser]` per processed input, each carrying its own `Error`, in the
+order in which the items finished. The per-item errors have to be read even when
+the returned error is nil.
+
+The returned error is not nil in two cases:
+
+- The batch could not start, because bulk operations are not enabled. There are
+  no results then.
+- Some items have no result, because the timeout, the context or `FailFast` ended
+  the call before their turn. The results of the other items come with the error,
+  so read them first: the users they report as created exist. Send only the items
+  without a result again, not the whole batch.
+
+An item whose own `Error` is a context error may have reached the directory, which
+may still create the user. Look the user up before you try again.
 
 ```go
 results, err := client.BulkCreateUsers(users, initialPassword)
-if err != nil {
-    return fmt.Errorf("bulk create could not run: %w", err)
-}
 
 var failed int
 for _, r := range results {
@@ -445,6 +454,10 @@ for _, r := range results {
     }
 }
 
+if err != nil {
+    return fmt.Errorf("bulk create incomplete: %d of %d users created, %d failed: %w",
+        len(results)-failed, len(users), failed, err)
+}
 if failed > 0 {
     return fmt.Errorf("bulk operation partially failed: %d of %d succeeded",
         len(results)-failed, len(results))

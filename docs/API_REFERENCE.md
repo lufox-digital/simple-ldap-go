@@ -315,7 +315,7 @@ Resolves several accounts in one search rather than one round trip each.
 func (l *LDAP) BulkCreateUsers(users []FullUser, password string) ([]WorkResult[FullUser], error)
 func (l *LDAP) BulkCreateUsersContext(ctx context.Context, users []FullUser, password string, config *WorkerPoolConfig) ([]WorkResult[FullUser], error)
 ```
-Creates users through a worker pool. Each `WorkResult` carries its own error, so a partial failure does not discard the successes.
+Creates users through a worker pool. Each `WorkResult` carries its own error, so a partial failure does not discard the successes. The returned error is also not nil when items have no result; the results of the other items come with it, see [Batch Error Handling](ERROR_HANDLING.md#4-batch-error-handling). The same holds for the other two bulk calls below.
 
 #### `BulkModifyUsers` / `BulkModifyUsersContext`
 ```go
