@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A health check refills the pool up to `MinConnections`.** A connection closed because the context of its caller had ended was not replaced until a later call opened one, or a health check closed another. A health check that closes none now opens the missing connections, one after the other, and stops at the first failure ([#336](https://github.com/lufox-digital/simple-ldap-go/issues/336)).
+
 ## [v1.23.1] - 2026-12-26
 
 ### Fixed
