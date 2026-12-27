@@ -35,9 +35,8 @@ type PoolConfig struct {
 	MaxConnections int
 	// MinConnections is the number of connections that the pool opens at its
 	// start and keeps when it closes idle ones (default: 2). The pool can hold
-	// fewer: a connection that is closed because the context of its caller
-	// ended is not replaced until a later call opens one or a health check
-	// closes another.
+	// fewer for a while: a connection that is closed because the context of its
+	// caller ended is replaced by a later call or by the next health check.
 	MinConnections int
 	// MaxIdleTime is the maximum time a connection can remain idle before cleanup (default: 5min)
 	MaxIdleTime time.Duration
@@ -1041,7 +1040,8 @@ func (p *ConnectionPool) runEvery(interval time.Duration, stop <-chan struct{}, 
 }
 
 // performHealthChecks checks the connections that are idle when it starts, one
-// at a time, and replaces the unhealthy ones up to MinConnections. It asks the
+// at a time, and replaces the unhealthy ones up to MinConnections. A check that
+// closes none opens the connections that the pool lost in another way. It asks the
 // server without holding p.mu, so the other connections stay available. The
 // one that is being checked still counts towards MaxConnections and as idle.
 func (p *ConnectionPool) performHealthChecks() {
@@ -1066,11 +1066,14 @@ func (p *ConnectionPool) performHealthChecks() {
 		p.replaceBelowMinimum()
 	}
 
-	if removed > 0 {
-		p.logger.Debug("health_check_completed",
-			slog.Int("unhealthy_removed", removed),
-			slog.Int("total_connections", int(atomic.LoadInt32(&p.stats.TotalConnections))))
+	if removed == 0 {
+		p.refillToMinimum()
+		return
 	}
+
+	p.logger.Debug("health_check_completed",
+		slog.Int("unhealthy_removed", removed),
+		slog.Int("total_connections", int(atomic.LoadInt32(&p.stats.TotalConnections))))
 }
 
 // takeForCheck takes the connection that has been idle longest out of
@@ -1090,24 +1093,57 @@ func (p *ConnectionPool) takeForCheck() *pooledConnection {
 	}
 }
 
-// replaceBelowMinimum opens an idle connection in the background when the pool
-// holds fewer than MinConnections.
-func (p *ConnectionPool) replaceBelowMinimum() {
+// missingBelowMinimum is the number of connections that the pool holds or opens
+// fewer than MinConnections.
+func (p *ConnectionPool) missingBelowMinimum() int {
 	p.mu.RLock()
-	missing := !p.closed && len(p.connections)+p.opening < p.config.MinConnections
-	p.mu.RUnlock()
-	if !missing {
+	defer p.mu.RUnlock()
+
+	if p.closed {
+		return 0
+	}
+	return max(0, p.config.MinConnections-len(p.connections)-p.opening)
+}
+
+// refillToMinimum opens the missing connections in the background, one after
+// the other. It stops at the first failure, so a server that is down costs one
+// dial for each health check.
+func (p *ConnectionPool) refillToMinimum() {
+	missing := p.missingBelowMinimum()
+	if missing == 0 {
 		return
 	}
 
 	go func() {
-		ctx, cancel := context.WithTimeout(p.background, p.config.ConnectionTimeout)
-		defer cancel()
-		if err := p.addIdleConnection(ctx); err != nil {
-			p.logger.Debug("health_check_replacement_failed",
-				slog.String("error", err.Error()))
+		for range missing {
+			if p.missingBelowMinimum() == 0 || !p.openIdleConnection() {
+				return
+			}
 		}
 	}()
+}
+
+// replaceBelowMinimum opens an idle connection in the background when the pool
+// holds fewer than MinConnections.
+func (p *ConnectionPool) replaceBelowMinimum() {
+	if p.missingBelowMinimum() == 0 {
+		return
+	}
+
+	go p.openIdleConnection()
+}
+
+// openIdleConnection opens one idle connection within ConnectionTimeout and
+// reports whether that worked.
+func (p *ConnectionPool) openIdleConnection() bool {
+	ctx, cancel := context.WithTimeout(p.background, p.config.ConnectionTimeout)
+	defer cancel()
+	if err := p.addIdleConnection(ctx); err != nil {
+		p.logger.Debug("health_check_replacement_failed",
+			slog.String("error", err.Error()))
+		return false
+	}
+	return true
 }
 
 // addIdleConnection opens a connection and makes it available to the next
