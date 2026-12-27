@@ -36,7 +36,10 @@ type PoolConfig struct {
 	// MinConnections is the number of connections that the pool opens at its
 	// start and keeps when it closes idle ones (default: 2). The pool can hold
 	// fewer for a while: a connection that is closed because the context of its
-	// caller ended is replaced by a later call or by the next health check.
+	// caller ended is replaced by a later call or by the next health check. When
+	// the directory refuses the credentials of the pool, the pool opens none on
+	// its own until Get has opened one, because repeated refusals can lock the
+	// account.
 	MinConnections int
 	// MaxIdleTime is the maximum time a connection can remain idle before cleanup (default: 5min)
 	MaxIdleTime time.Duration
@@ -112,6 +115,7 @@ type ConnectionCredentials struct {
 // pooledConnection wraps an LDAP connection with metadata for pool management
 type pooledConnection struct {
 	conn         *ldap.Conn
+	openTime     time.Duration // what the dial, the TLS handshake and the bind took
 	createdAt    time.Time
 	lastUsed     time.Time
 	checkedOutAt time.Time // Time when connection was marked as in-use (for leak detection)
@@ -143,6 +147,20 @@ type ConnectionPool struct {
 	// freed is closed, and replaced, when a place below MaxConnections becomes
 	// free, so that every caller that waits at the maximum tries again.
 	freed chan struct{}
+	// fills are the connections that the pool is opening on its own.
+	fills []*fill
+	// fastestOpen is the shortest time that a connection took to open, zero
+	// before the first one. An outage can only make an opening longer.
+	fastestOpen time.Duration
+	// refill is the last connection of the refill that is running, nil when none
+	// is. There is one refill at a time.
+	refill *fill
+	// refillFailed is set when a refill has failed since the last health check
+	// began. The next one tries again.
+	refillFailed bool
+	// loginRefused is set when the directory refuses a login for Get or for the
+	// pool itself, until the next such login that succeeds.
+	loginRefused bool
 
 	// Statistics (atomic counters for thread safety)
 	stats PoolStats
@@ -360,7 +378,7 @@ func (p *ConnectionPool) endedWait(ctx context.Context, err error) error {
 // set and there is one. Otherwise it reserves a place for a connection that is
 // about to be opened, and returns nothing. At MaxConnections, where lent
 // connections that are closed do not count, it returns the channel that is
-// closed when a place becomes free. All of it happens under one lock, so callers
+// closed when a place becomes free, and limits the dials of the pool itself. All of it happens under one lock, so callers
 // that open connections at the same time stay within the maximum, and a caller
 // waits only while the pool is at it.
 func (p *ConnectionPool) next(creds *ConnectionCredentials, preferIdle bool) (idle *pooledConnection, freed <-chan struct{}, err error) {
@@ -379,6 +397,7 @@ func (p *ConnectionPool) next(creds *ConnectionCredentials, preferIdle bool) (id
 		p.dropClosedLocked()
 	}
 	if p.fullLocked() {
+		p.limitFillsLocked()
 		return nil, p.freed, nil
 	}
 	p.opening++
@@ -781,7 +800,7 @@ func (p *ConnectionPool) createConnection(ctx context.Context) (*ldap.Conn, erro
 	return p.createConnectionWithCredentials(ctx, nil)
 }
 
-// openReserved opens a connection in the place that next reserved, and gives
+// openReserved opens a connection in the place that is reserved for it, and gives
 // the place back at once when that fails or ctx ends. The connection is bound with creds, or with
 // the credentials of the pool when creds is nil, and is checked out.
 func (p *ConnectionPool) openReserved(ctx context.Context, creds *ConnectionCredentials) (*ldap.Conn, error) {
@@ -790,6 +809,9 @@ func (p *ConnectionPool) openReserved(ctx context.Context, creds *ConnectionCred
 	if err != nil {
 		p.mu.Lock()
 		p.opening--
+		if creds == nil && refusesLogin(err) {
+			p.loginRefused = true
+		}
 		p.placeFreedLocked()
 		p.mu.Unlock()
 		return nil, err
@@ -797,6 +819,7 @@ func (p *ConnectionPool) openReserved(ctx context.Context, creds *ConnectionCred
 
 	pooledConn := &pooledConnection{
 		conn:         conn,
+		openTime:     time.Since(start),
 		credentials:  creds,
 		createdAt:    time.Now(),
 		lastUsed:     time.Now(),
@@ -937,13 +960,19 @@ func (p *ConnectionPool) isConnectionHealthyContext(ctx context.Context, conn *p
 }
 
 // track adds a connection the pool has just created to p.connections, in the
-// place that next reserved for it. When
+// place that is reserved for it. When
 // Close ran while the connection was being dialled, it closes the connection
 // instead and returns false: Close has already closed every connection it
 // knew of, so nothing would close this one.
 func (p *ConnectionPool) track(conn *pooledConnection) bool {
 	p.mu.Lock()
 	p.opening--
+	if p.fastestOpen == 0 || conn.openTime < p.fastestOpen {
+		p.fastestOpen = conn.openTime
+	}
+	if conn.credentials == nil {
+		p.loginRefused = false
+	}
 	if !p.closed {
 		p.connections = append(p.connections, conn)
 		p.mu.Unlock()
@@ -1040,14 +1069,15 @@ func (p *ConnectionPool) runEvery(interval time.Duration, stop <-chan struct{}, 
 }
 
 // performHealthChecks checks the connections that are idle when it starts, one
-// at a time, and replaces the unhealthy ones up to MinConnections. A check that
-// closes none opens the connections that the pool lost in another way. It asks the
-// server without holding p.mu, so the other connections stay available. The
-// one that is being checked still counts towards MaxConnections and as idle.
+// at a time, closes the unhealthy ones and refills the pool up to
+// MinConnections. It asks the server without holding p.mu, so the other
+// connections stay available. The one that is being checked still counts towards
+// MaxConnections and as idle.
 func (p *ConnectionPool) performHealthChecks() {
-	p.mu.RLock()
+	p.mu.Lock()
 	idle := len(p.available)
-	p.mu.RUnlock()
+	p.refillFailed = false
+	p.mu.Unlock()
 
 	removed := 0
 	for range idle {
@@ -1063,17 +1093,15 @@ func (p *ConnectionPool) performHealthChecks() {
 		p.closeConnection(conn)
 		atomic.AddInt32(&p.stats.IdleConnections, -1)
 		removed++
-		p.replaceBelowMinimum()
+		p.refillToMinimum() // the rest of the check can wait for a silent server
 	}
+	p.refillToMinimum()
 
-	if removed == 0 {
-		p.refillToMinimum()
-		return
+	if removed > 0 {
+		p.logger.Debug("health_check_completed",
+			slog.Int("unhealthy_removed", removed),
+			slog.Int("total_connections", int(atomic.LoadInt32(&p.stats.TotalConnections))))
 	}
-
-	p.logger.Debug("health_check_completed",
-		slog.Int("unhealthy_removed", removed),
-		slog.Int("total_connections", int(atomic.LoadInt32(&p.stats.TotalConnections))))
 }
 
 // takeForCheck takes the connection that has been idle longest out of
@@ -1093,73 +1121,164 @@ func (p *ConnectionPool) takeForCheck() *pooledConnection {
 	}
 }
 
-// missingBelowMinimum is the number of connections that the pool holds or opens
-// fewer than MinConnections.
-func (p *ConnectionPool) missingBelowMinimum() int {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
+// fillPatience is how long a dial of the pool itself at least keeps its place
+// after its start when a caller waits for one (see limitFillsLocked). It leaves
+// room for one lost packet, which TCP sends again after a second.
+const fillPatience = 3 * time.Second
 
-	if p.closed {
-		return 0
-	}
-	return max(0, p.config.MinConnections-len(p.connections)-p.opening)
+// fill is a connection that the pool opens on its own, while no caller asked
+// for it: a refill of the health check or the replacement of a leaked one.
+type fill struct {
+	ctx     context.Context // ends the dial, the bind and the health check
+	cancel  context.CancelFunc
+	started time.Time
+	limit   *time.Timer // calls cancel, nil as long as no caller has waited
 }
 
-// refillToMinimum opens the missing connections in the background, one after
-// the other. It stops at the first failure, so a server that is down costs one
-// dial for each health check.
-func (p *ConnectionPool) refillToMinimum() {
-	missing := p.missingBelowMinimum()
-	if missing == 0 {
-		return
-	}
-
-	go func() {
-		for range missing {
-			if p.missingBelowMinimum() == 0 || !p.openIdleConnection() {
-				return
-			}
-		}
-	}()
+// startFillLocked reserves a place for a connection that the pool opens on its
+// own until ctx ends, which cancel ends early; openFill opens it. The caller
+// holds p.mu and has checked that a place is free.
+func (p *ConnectionPool) startFillLocked(ctx context.Context, cancel context.CancelFunc) *fill {
+	f := &fill{ctx: ctx, cancel: cancel, started: time.Now()}
+	p.opening++
+	p.fills = append(p.fills, f)
+	return f
 }
 
-// replaceBelowMinimum opens an idle connection in the background when the pool
-// holds fewer than MinConnections.
-func (p *ConnectionPool) replaceBelowMinimum() {
-	if p.missingBelowMinimum() == 0 {
-		return
-	}
+// openFill opens the connection of f and makes it available to the next caller.
+// openReserved hands out a connection that is checked out, as Get needs it;
+// checkIn gives it back. A connection that fails the health check there is
+// closed, which is ErrConnectionUnhealthy.
+func (p *ConnectionPool) openFill(f *fill) error {
+	defer p.endFill(f)
 
-	go p.openIdleConnection()
-}
-
-// openIdleConnection opens one idle connection within ConnectionTimeout and
-// reports whether that worked.
-func (p *ConnectionPool) openIdleConnection() bool {
-	ctx, cancel := context.WithTimeout(p.background, p.config.ConnectionTimeout)
-	defer cancel()
-	if err := p.addIdleConnection(ctx); err != nil {
-		p.logger.Debug("health_check_replacement_failed",
-			slog.String("error", err.Error()))
-		return false
-	}
-	return true
-}
-
-// addIdleConnection opens a connection and makes it available to the next
-// caller, within ctx. createConnection hands out a connection that is checked
-// out, as Get needs it; checkIn gives it back. A connection that fails the
-// health check there is closed, which is ErrConnectionUnhealthy.
-func (p *ConnectionPool) addIdleConnection(ctx context.Context) error {
-	conn, err := p.createConnection(ctx)
+	conn, err := p.openReserved(f.ctx, nil)
 	if err != nil {
 		return err
 	}
-	idle, err := p.checkIn(ctx, conn)
+	idle, err := p.checkIn(f.ctx, conn)
 	if err == nil && !idle {
 		return ErrConnectionUnhealthy
 	}
 	return err
+}
+
+// endFill releases what f holds and takes it out of p.fills.
+func (p *ConnectionPool) endFill(f *fill) {
+	f.cancel()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if f.limit != nil {
+		f.limit.Stop()
+	}
+	if i := slices.Index(p.fills, f); i >= 0 {
+		p.fills = slices.Delete(p.fills, i, i+1)
+	}
+}
+
+// limitFillsLocked limits the dials of the pool itself, because a caller waits
+// for a place: each ends after fillPatience, or after twice the shortest time
+// that a connection took to open, if that is longer. Without that limit, a dial
+// that the server never answers holds its place until ConnectionTimeout. The
+// limit stays when the caller has gone. The dials of other callers have none.
+//
+// The time that the caller has left does not count: a caller in a hurry would
+// end a dial that is about to succeed, and have less time for its own.
+//
+// The caller of limitFillsLocked holds p.mu.
+func (p *ConnectionPool) limitFillsLocked() {
+	patience := max(fillPatience, 2*p.fastestOpen)
+	for _, f := range p.fills {
+		if f.limit == nil {
+			f.limit = time.AfterFunc(patience-time.Since(f.started), f.cancel)
+		}
+	}
+}
+
+// refillToMinimum opens the connections that are missing below MinConnections
+// in the background, one after the other. After a failure it opens none until
+// the next health check, so a server that is down costs at most one dial for
+// each check.
+func (p *ConnectionPool) refillToMinimum() {
+	f := p.nextRefill(nil, nil)
+	if f == nil {
+		return
+	}
+
+	go func() {
+		for f != nil {
+			err := p.openFill(f)
+			if err != nil {
+				p.logger.Debug("health_check_replacement_failed",
+					slog.String("error", err.Error()))
+			}
+			f = p.nextRefill(f, err)
+		}
+	}()
+}
+
+// nextRefill reserves the place for the next connection of a refill. last is
+// the one before it, which ended with err, and nil for the first. It returns
+// nil when the refill is over or another one runs.
+//
+// After a refused login there is no refill until a caller has logged in: a
+// directory can lock the account after a few refusals, for everybody who uses
+// it. A growing pause between the attempts would only delay that.
+func (p *ConnectionPool) nextRefill(last *fill, err error) *fill {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.refill != last {
+		return nil // another refill runs
+	}
+	p.refill = nil
+	if err != nil {
+		p.refillFailed = true
+	}
+	missing := p.config.MinConnections - len(p.connections) - p.opening
+	if p.closed || p.loginRefused || p.refillFailed || missing <= 0 {
+		return nil
+	}
+	p.refill = p.startFillLocked(context.WithTimeout(p.background, p.config.ConnectionTimeout))
+	return p.refill
+}
+
+// refusesLogin reports whether err, from a bind, is the refusal of an account
+// or its password by the directory, with the result codes that
+// IsAuthenticationError names for the bind of a user. An answer such as busy or
+// unavailable is none.
+func refusesLogin(err error) bool {
+	return isLDAPCodeMatch(err, uint16(ldap.LDAPResultInvalidCredentials), uint16(ldap.LDAPResultInappropriateAuthentication),
+		uint16(ldap.LDAPResultUnwillingToPerform), uint16(ldap.LDAPResultConstraintViolation))
+}
+
+// errLoginRefused ends the replacement of a leaked connection after a refused
+// login (see nextRefill).
+var errLoginRefused = errors.New("the directory refused the credentials of the pool")
+
+// addIdleConnection opens a connection and makes it available to the next
+// caller, within ctx. It returns ErrPoolExhausted when no place is free, and
+// errLoginRefused after a refused login.
+func (p *ConnectionPool) addIdleConnection(ctx context.Context) error {
+	p.mu.Lock()
+	var err error
+	switch {
+	case p.closed:
+		err = ErrPoolClosed
+	case p.loginRefused:
+		err = errLoginRefused
+	case p.fullLocked():
+		err = ErrPoolExhausted
+	}
+	if err != nil {
+		p.mu.Unlock()
+		return err
+	}
+	f := p.startFillLocked(context.WithCancel(ctx))
+	p.mu.Unlock()
+
+	return p.openFill(f)
 }
 
 // cleanupIdleConnections removes connections that have been idle too long
@@ -1287,6 +1406,10 @@ func (p *ConnectionPool) recoverFromLeak(conn *pooledConnection) error {
 		case errors.Is(err, ErrPoolExhausted):
 			// Callers have opened connections in the free places meanwhile.
 			p.logger.Debug("self_healing_replacement_not_needed")
+		case errors.Is(err, errLoginRefused):
+			// A caller that needs a connection opens one.
+			p.logger.Debug("self_healing_replacement_skipped",
+				slog.String("reason", err.Error()))
 		case err != nil:
 			p.logger.Error("self_healing_replacement_failed",
 				slog.String("error", err.Error()))

@@ -584,10 +584,25 @@ func (l *LDAP) GetUserWithFallback(username string) (*User, error) {
 
 ### 2. Connection Recovery
 
-Recovery is not something a caller drives. With a pool configured, a broken
-connection is detected by the health check on `HealthCheckInterval` and closed
-(`pool.go`), and one that a caller never returned is evicted after
-`LeakEvictionThreshold` (`pool.go`). The next `Get` dials a replacement.
+Except after a refused login, recovery is not something a caller drives. With a
+pool configured, a broken connection is detected by the health check on
+`HealthCheckInterval` and closed (`pool.go`). The health check then opens what is
+missing below `MinConnections`, in the background; above that, the next `Get`
+dials. With `EnableSelfHealing`, a connection that a caller never returned is
+evicted after `LeakEvictionThreshold` (`pool.go`) and replaced at once.
+
+When the directory refuses the login for one of these connections or for a `Get`,
+the pool opens no more connections on its own, because repeated refusals can lock
+the account. It starts again when a `Get` has opened a connection. Until then,
+each `Get` that finds no idle connection sends such a login itself and returns the
+refusal, also the `Get` of a health endpoint.
+
+After the credentials work again, the pool can therefore stay below
+`MinConnections` until more callers need a connection at the same time than are
+idle. An application without requests opens none, so a readiness probe that reads
+`TotalConnections` can stay negative. Restart the application in that case, but
+only after a login with these credentials has succeeded elsewhere: each start with
+refused credentials sends refused logins as well.
 
 What a caller owns is returning the connection, so the pool can tell a busy
 connection from a lost one:
@@ -595,8 +610,9 @@ connection from a lost one:
 ```go
 conn, err := pool.Get(ctx)
 if err != nil {
-    // ErrPoolExhausted means every connection is checked out and GetTimeout
-    // elapsed - a sizing or a leak problem, not a server problem.
+    // ErrPoolExhausted means that no place became free within GetTimeout. Either
+    // every connection is checked out, which is a sizing or a leak problem, or
+    // dials that a silent server does not answer hold the places.
     return fmt.Errorf("no pooled connection: %w", err)
 }
 defer func() {
