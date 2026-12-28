@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -188,30 +189,33 @@ func TestGenericCacheGetWithRefresh(t *testing.T) {
 		assert.False(t, refreshCalled)
 	})
 
+	// The fake clock keeps a busy machine from letting the entry expire.
 	t.Run("stale entry with refresh disabled returns cached", func(t *testing.T) {
-		cache, err := NewGenericLRUCache[string](&CacheConfig{
-			Enabled:         true,
-			TTL:             100 * time.Millisecond,
-			MaxSize:         100,
-			RefreshOnAccess: false, // Disabled
-		}, nil)
-		require.NoError(t, err)
-		defer func() { _ = cache.Close() }()
+		synctest.Test(t, func(t *testing.T) {
+			cache, err := NewGenericLRUCache[string](&CacheConfig{
+				Enabled:         true,
+				TTL:             100 * time.Millisecond,
+				MaxSize:         100,
+				RefreshOnAccess: false, // Disabled
+			}, nil)
+			require.NoError(t, err)
+			defer func() { _ = cache.Close() }()
 
-		err = cache.Set("key", "cached", 100*time.Millisecond)
-		require.NoError(t, err)
+			err = cache.Set("key", "cached", 100*time.Millisecond)
+			require.NoError(t, err)
 
-		// Wait for stale threshold
-		time.Sleep(80 * time.Millisecond)
+			// Wait for stale threshold
+			time.Sleep(80 * time.Millisecond)
 
-		refreshCalled := false
-		val, err := cache.GetWithRefresh("key", func() (string, error) {
-			refreshCalled = true
-			return "refreshed", nil
+			refreshCalled := false
+			val, err := cache.GetWithRefresh("key", func() (string, error) {
+				refreshCalled = true
+				return "refreshed", nil
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, "cached", val)
+			assert.False(t, refreshCalled)
 		})
-		assert.NoError(t, err)
-		assert.Equal(t, "cached", val)
-		assert.False(t, refreshCalled)
 	})
 }
 

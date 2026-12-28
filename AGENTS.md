@@ -1,4 +1,4 @@
-<!-- Managed by agent: keep sections and order; edit content, not structure. Last updated: 2026-09-17 -->
+<!-- Managed by agent: keep sections and order; edit content, not structure. Last updated: 2026-12-28 -->
 
 # AGENTS.md (root)
 
@@ -15,7 +15,7 @@ This file explains repo-wide conventions and where to find scoped rules.
 ## Minimal pre-commit checks
 - Typecheck (all packages): `go build -v ./...`
 - Lint/format (file scope): `gofmt -w <file.go>` and `~/go/bin/golangci-lint run ./...`
-- Unit tests (fast): `go test -v -race -short -timeout=10s ./...`
+- Unit tests (about one minute, no Docker): `go test -race -short -timeout=300s ./...`
 - Both supported Go releases: `make test-compat` (mirrors the `go-compat` CI job)
 
 ## Index of scoped AGENTS.md
@@ -28,7 +28,7 @@ This file explains repo-wide conventions and where to find scoped rules.
 - **`RateLimiter.CheckLimit` increments the attempt counter itself; `RecordFailure` only records a metric.** A code path that calls `CheckLimit` but not `RecordFailure` (e.g. the not-found branch of `CheckPasswordForDN`) is still rate-limited — do not conclude otherwise from the absence of `RecordFailure`.
 - **Identifier validation is per directory type.** `validateAccountIdentifier` applies the strict sAMAccountName rules only when `IsActiveDirectory`; otherwise `ValidateUID` (relaxed uid rules). The `UserBuilder`/`Validator` surfaces differ by intent — the builder is permissive (creation path), the standalone `Validator` stays strict (advisory threat gate).
 - **A Go version check needs `GOTOOLCHAIN=local` on every command.** `go.mod` carries a `toolchain` line above the `go` directive, so an older toolchain silently upgrades itself and reports the newer version. Without the pin, a "1.26" run is a 1.27 run wearing a label.
-- **`*ldap.Conn` is a concrete type with no injection seam.** `GetConnection` dials for real, and `LDAP`'s fields are unexported, so unit tests can only reach the pre-dial portion of an operation (validation, cache hits, context cancellation, early returns). Everything past the dial is covered by the integration tier (`-tags=integration`, OpenLDAP testcontainer), not by unit tests. Do not add a seam to production code to move a coverage number.
+- **`*ldap.Conn` is a concrete type with no injection seam.** `GetConnection` dials for real, and `LDAP`'s fields are unexported. Unit tests reach the code past the dial through `newFakeLDAPServer` (`ranged_attributes_test.go`), a server on 127.0.0.1 in the test process that answers bind, search and modify with the results the test chooses. Behavior that a real directory decides (schema, access rules, password policy) is covered by the integration tier (`-tags=integration`, OpenLDAP testcontainer). Do not add a seam to production code to move a coverage number.
 - **Docs are checked against the API for call shape and member names.** `scripts/check-docs-api.py` (CI job `docs-api`) verifies that every `l.`/`client.`/`ldapClient.` call in `docs/*.md` and `README.md` names a real `*LDAP` method with an acceptable argument count, and that every `user.`/`group.`/`computer.` reference names a real member of `User`/`Group`/`Computer` — called if it is a method, not called if it is a field. It does not type-check arguments or compile the snippets, so a wrong *type* still slips through. Run it after renaming or re-signing anything on those types.
 
 ## When instructions conflict
