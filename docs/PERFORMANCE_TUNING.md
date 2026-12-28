@@ -201,7 +201,10 @@ func calculateOptimalPoolSize() int {
 
 The health check runs inside the pool on the `HealthCheckInterval` ticker
 (`pool.go`); `isConnectionHealthy` decides per connection and unhealthy ones
-are closed rather than replaced in place. What a caller does is read the result:
+are closed. The same check then opens the connections that are missing below
+`MinConnections`, one after the other, and stops at the first failure. After a
+refused login it opens none until a `Get` has opened one. What a caller does is
+read the result:
 
 ```go
 stats := pool.Stats()
