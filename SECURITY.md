@@ -573,7 +573,7 @@ gh attestation verify checksums.txt \
 sha256sum -c checksums.txt
 ```
 
-Releases published before the organisation rename (2026-12-04) carry the old signer identity `https://github.com/netresearch/…`, so the signer filter above rejects them. Do not widen the pattern to the old name: `netresearch` is now another organisation. Verify such a release with `gh attestation verify <file> --owner netresearch --format json` and check that `.[].verificationResult.signature.certificate.sourceRepositoryOwnerIdentifier` is `151247`, the immutable ID of our organisation (path derived from the sigstore-go source, not yet tried on a real release).
+Releases published before the organisation rename (2026-12-04) carry the old signer identity `https://github.com/netresearch/…`, so the signer filter above rejects them. Do not widen the pattern to the old name. Verify such a release with `gh attestation verify <file> --owner netresearch --format json` and check that `.[].verificationResult.signature.certificate.sourceRepositoryOwnerIdentifier` is `151247`, the immutable ID of our organisation (path derived from the sigstore-go source, not yet tried on a real release).
 
 ### Cosign signatures
 
@@ -590,7 +590,7 @@ cosign verify-blob \
   checksums.txt
 ```
 
-Releases published before the organisation rename (2026-12-04) carry the old signer identity `https://github.com/netresearch/…`, so this regex rejects them. Do not widen the pattern to the old name: `netresearch` is now another organisation. For a pre-rename bundle, verify the release instead with `gh attestation verify <file> --owner netresearch --format json` and check that `.[].verificationResult.signature.certificate.sourceRepositoryOwnerIdentifier` is `151247`, the immutable ID of our organisation (path derived from the sigstore-go source, not yet tried on a real release).
+Releases published before the organisation rename (2026-12-04) carry the old signer identity `https://github.com/netresearch/…`, so this regex rejects them. Do not widen the pattern to the old name. For a pre-rename bundle, verify the release instead with `gh attestation verify <file> --owner netresearch --format json` and check that `.[].verificationResult.signature.certificate.sourceRepositoryOwnerIdentifier` is `151247`, the immutable ID of our organisation (path derived from the sigstore-go source, not yet tried on a real release).
 
 The identity is the **reusable** workflow, not this repository: keyless signing
 inside a called workflow carries that workflow's `job_workflow_ref`. Verifying
