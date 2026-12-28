@@ -5,7 +5,9 @@
 # Supported Go releases. Mirrors the go-compat matrix in .github/workflows/ci.yml;
 # the oldest entry must match the `go` directive in go.mod. Consumed by test-compat.
 GO_VERSIONS := 1.26 1.27
-TIMEOUT_UNIT := 10s
+# The limit of the unit test job in .github/workflows/ci.yml. The short tier
+# with the race detector takes about one minute.
+TIMEOUT_UNIT := 300s
 TIMEOUT_ALL := 300s
 # Every tagged pass reads this: test-integration, test-integration-parallel,
 # test-all's second pass and test-ci's local branch. Each starts one OpenLDAP
@@ -18,7 +20,6 @@ TIMEOUT_ALL_INTEGRATION := 1200s
 PARALLEL := 4
 
 # Test patterns
-UNIT_PATTERN := -run="^Test.*[^(Integration|Benchmark)]$$"
 BENCHMARK_PATTERN := -run="Benchmark"
 
 # Build flags
@@ -37,7 +38,7 @@ test-fast: ## Run only fast unit tests (no containers)
 
 test-unit: ## Run all unit tests
 	@echo "Running unit tests..."
-	go test $(TEST_FLAGS) -timeout=$(TIMEOUT_UNIT) -parallel=$(PARALLEL) $(UNIT_PATTERN) ./...
+	go test $(TEST_FLAGS) -timeout=$(TIMEOUT_UNIT) -parallel=$(PARALLEL) ./...
 
 # The build tag is the selector. Pairing it with -run="Test.*Integration" as
 # this target used to also drop 14 of the 42 integration test functions, whose
@@ -126,7 +127,7 @@ test-performance: ## Run performance-focused test suite
 
 test-ci: ## Run tests optimized for CI environment
 	@echo "Running CI-optimized test suite..."
-	go test $(TEST_FLAGS) -short -timeout=60s -parallel=4 ./...
+	go test $(TEST_FLAGS) -short -timeout=$(TIMEOUT_UNIT) -parallel=4 ./...
 	@if [ "$$CI" != "true" ]; then \
 		echo "Running integration tests..."; \
 		go test $(TEST_FLAGS) -tags=integration -timeout=$(TIMEOUT_ALL_INTEGRATION) -parallel=2 ./...; \
@@ -210,9 +211,9 @@ clean: ## Clean up build artifacts and test files
 
 # Time-based test targets
 
-test-quick: ## Quick test run (< 30 seconds)
+test-quick: ## Short unit tests without the race detector
 	@echo "Running quick tests..."
-	go test -short -timeout=30s -parallel=8 ./...
+	go test -short -timeout=$(TIMEOUT_UNIT) -parallel=8 ./...
 
 test-medium: ## Unit tier plus the full integration tier (requires Docker, ~12 minutes)
 	@echo "Running medium test suite..."
