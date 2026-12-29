@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v1.23.3] - 2026-12-29
+
+### Fixed
+
+- **`New` sent a refused login twice when a connection pool was configured** ([#343](https://github.com/lufox-digital/simple-ldap-go/issues/343)). When the directory refused the login of the pool, `New` tried it again over a direct connection. `WithCredentials` takes over the pool settings, so a wrong password of a user was sent twice as well. A directory that counts refused logins could lock the account after half of the attempts. `New` now returns the refusal of the first connection of the pool. After any other error, when the directory refuses only a later connection, and with `SkipConnectionCheck`, it still works without the pool.
+
+### Documentation
+
+- **The commands that verify a release name the repository and the release workflow.** Before, a file of another repository of the organisation could pass, and the command for releases from before 2026-12-04 did not work ([#345](https://github.com/lufox-digital/simple-ldap-go/pull/345)).
+
 ## [v1.23.2] - 2026-12-28
 
 ### Fixed
