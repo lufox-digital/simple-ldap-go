@@ -763,6 +763,10 @@ closeDirect:
 	return nil
 }
 
+// errLaterConnection marks the failure of a connection that the pool opened
+// after another one: the credentials have worked before.
+var errLaterConnection = errors.New("opening another connection")
+
 // warmPool pre-populates the pool with minimum connections
 func (p *ConnectionPool) warmPool(ctx context.Context) error {
 	for i := range p.config.MinConnections {
@@ -771,6 +775,9 @@ func (p *ConnectionPool) warmPool(ctx context.Context) error {
 			p.logger.Error("pool_warm_connection_failed",
 				slog.Int("attempt", i+1),
 				slog.String("error", err.Error()))
+			if i > 0 {
+				return fmt.Errorf("%w: %w", errLaterConnection, err)
+			}
 			return err
 		}
 
