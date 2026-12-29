@@ -562,26 +562,26 @@ one file and then the checksums establishes the whole set. Finding a single
 signature next to several artifacts is the expected shape, not a gap.
 
 ```bash
-gh release download v1.14.0 --repo lufox-digital/simple-ldap-go
+gh release download v1.23.2 --repo lufox-digital/simple-ldap-go
 
 # Build provenance for the checksum file.
 gh attestation verify checksums.txt \
-  --owner lufox-digital \
+  --repo lufox-digital/simple-ldap-go \
   --signer-workflow lufox-digital/.github/.github/workflows/golib-create-release.yml
 
 # It vouches for the SBOMs.
 sha256sum -c checksums.txt
 ```
 
-Releases published before the organisation rename (2026-12-04) carry the old signer identity `https://github.com/netresearch/…`, so the signer filter above rejects them. Do not widen the pattern to the old name. Verify such a release against the immutable ID of our organisation (`151247`) and a signing time before the rename instead (tested on 2026-12-28 with gh 2.108.0 on `checksums.txt` of v1.18.1):
+Releases published before the organisation rename (2026-12-04) carry the old signer identity `https://github.com/netresearch/…`, so the signer filter above rejects them. Do not widen the pattern to the old name. Verify such a release against the old repository name, the immutable ID of our organisation (`151247`) and a signing time before the rename instead (tested on 2026-12-29 with gh 2.108.0 on `checksums.txt` of v1.18.1):
 
 ```bash
 set -o pipefail
 FILE=checksums.txt
 gh attestation download "$FILE" --owner lufox-digital
-BUNDLE="sha256:$(sha256sum "$FILE" | cut -d' ' -f1).jsonl"   # the download wrote this file; on Windows: sha256-…
+BUNDLE=$(ls sha256?"$(sha256sum "$FILE" | cut -d' ' -f1)".jsonl)   # the download wrote this file
 TZ=UTC gh attestation verify "$FILE" \
-  --bundle "$BUNDLE" --owner netresearch \
+  --bundle "$BUNDLE" --repo netresearch/simple-ldap-go \
   --signer-workflow netresearch/.github/.github/workflows/golib-create-release.yml --format json \
   | jq -e 'length > 0 and all(.[]; .verificationResult.signature.certificate.sourceRepositoryOwnerIdentifier == "151247"
       and (.verificationResult.verifiedTimestamps | length > 0 and all(.[]; (.timestamp | sub("\\.[0-9]+"; "") | fromdateiso8601) < ("2026-12-04T07:05:24Z" | fromdateiso8601))))'
