@@ -24,7 +24,17 @@ func returnWithEndedContext(t *testing.T, pool *ConnectionPool, count int) {
 	ended, cancel := context.WithCancel(context.Background())
 	cancel()
 	for _, conn := range conns {
-		require.NoError(t, pool.putContext(ended, conn))
+		// The answer of the server can be there before the pool looks at the
+		// context, and then the connection stays.
+		for idle := true; idle; {
+			var err error
+			idle, err = pool.checkIn(ended, conn)
+			require.NoError(t, err)
+			if idle {
+				conn, err = pool.Get(context.Background())
+				require.NoError(t, err)
+			}
+		}
 	}
 }
 
