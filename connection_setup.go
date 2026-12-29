@@ -3,6 +3,7 @@ package ldap
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -207,8 +208,10 @@ func (l *LDAP) bind(ctx context.Context, conn *ldap.Conn, bindDN, bindPassword s
 // than the pool's ConnectionTimeout.
 //
 // A client whose pool cannot be created works with direct connections, so the
-// error is logged only.
-func (l *LDAP) openPool(ctx context.Context, start time.Time) {
+// error is logged only. It is returned when the directory refused the login: a
+// direct connection would send the same login again, and the directory can lock
+// the account after a few refusals.
+func (l *LDAP) openPool(ctx context.Context, start time.Time) error {
 	// The limit below goes into a copy: config.Pool belongs to the caller.
 	poolConfig := poolConfigFor(l.config.Pool)
 	if poolConfig.ConnectionTimeout <= 0 {
@@ -224,11 +227,14 @@ func (l *LDAP) openPool(ctx context.Context, start time.Time) {
 			slog.String("server", l.config.Server),
 			slog.String("error", err.Error()),
 			slog.Duration("duration", time.Since(start)))
+		if refusesLogin(err) && !errors.Is(err, errLaterConnection) && !l.config.SkipConnectionCheck {
+			return l.clientBindError(err)
+		}
 		// Log error but continue without pool - fallback to direct connections
 		l.logger.Warn("continuing_without_connection_pool",
 			slog.String("server", l.config.Server),
 			slog.String("reason", "pool initialization failed"))
-		return
+		return nil
 	}
 
 	l.connPool = pool
@@ -236,11 +242,17 @@ func (l *LDAP) openPool(ctx context.Context, start time.Time) {
 		slog.String("server", l.config.Server),
 		slog.Int("max_connections", pool.config.MaxConnections),
 		slog.Int("min_connections", pool.config.MinConnections))
+	return nil
 }
 
 // checkConnection verifies within ctx that the server accepts the client's
-// credentials, and gives the connection back.
-func (l *LDAP) checkConnection(ctx context.Context) error {
+// credentials, and gives the connection back. refused is the refusal that
+// openPool returned, which is the answer already.
+func (l *LDAP) checkConnection(ctx context.Context, refused error) error {
+	if refused != nil {
+		return refused
+	}
+
 	if l.connPool == nil {
 		conn, err := l.createDirectConnection(ctx)
 		if err != nil {

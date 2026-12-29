@@ -267,8 +267,9 @@ func New(config Config, username, password string, opts ...Option) (*LDAP, error
 	defer cancel()
 
 	// Initialize connection pool if configured
+	var refused error
 	if config.Pool != nil {
-		client.openPool(ctx, start)
+		refused = client.openPool(ctx, start)
 	}
 
 	// Initialize performance monitor if metrics are enabled
@@ -293,7 +294,7 @@ func New(config Config, username, password string, opts ...Option) (*LDAP, error
 
 	// Verify the server answers, unless the caller asked not to.
 	if !config.SkipConnectionCheck {
-		if err := client.checkConnection(ctx); err != nil {
+		if err := client.checkConnection(ctx, refused); err != nil {
 			logger.Error("ldap_client_initialization_failed",
 				slog.String("server", config.Server),
 				slog.String("error", err.Error()),
